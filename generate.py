@@ -162,6 +162,16 @@ footer{text-align:center;color:var(--muted);padding:30px;font-size:.85rem}
 
 # Topic item text -> deep-dive page (relative to the topic folder)
 LINKS = {
+    "Agents and tool calling": "tool-calling.html",
+    "RAG chatbot wrong on 20% of questions": "advanced-rag.html",
+    "Hybrid search and reranking": "hybrid-search-reranking.html",
+    "RAG: chunking, embeddings, vector DBs": "rag-pipeline-chunking.html",
+    "Prompt engineering": "prompt-engineering.html",
+    "Supervised vs unsupervised": "ml-fundamentals.html",
+    "Bias/variance, overfitting": "ml-fundamentals.html",
+    "Metrics: precision, recall, F1, AUC": "ml-fundamentals.html",
+    "Feature engineering": "ml-fundamentals.html",
+    "LLM fundamentals, tokens, context": "llm-fundamentals.html",
     "Self-service BI over data lake without copies": "../12-dremio-iceberg/dremio-semantic-layer.html",
     "Choosing Iceberg vs Delta for a multi-engine platform": "../12-dremio-iceberg/iceberg-internals.html",
     "Spark job went from 20 min to 4 hours": "../13-data-engineering/data-engineering-scenarios.html",

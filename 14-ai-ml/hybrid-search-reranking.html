@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hybrid Search and Reranking: BM25, Vector Search, Reciprocal Rank Fusion, Cross-Encoders, NDCG</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #ea580c; --c-soft: #ffedd5; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #431407; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; }
+  .cols { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .col { border: 1px solid var(--border); border-radius: 10px; padding: 8px; background: var(--bg); }
+  .col h4 { margin: 0 0 6px; font-size: .84rem; }
+  .col h4 small { display: block; color: var(--muted); font-weight: 400; font-size: .72rem; }
+  .col ol { margin: 0; padding-left: 18px; font-size: .76rem; }
+  .col li { margin-bottom: 3px; }
+  .col li.g2 { color: var(--ok); font-weight: 700; } .col li.g1 { color: var(--ok); }
+  .col li small { color: var(--muted); font-weight: 400; }
+  .col .m { margin-top: 6px; font: .72rem Consolas, monospace; color: var(--muted); }
+  .col.best { border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok); }
+  @media (max-width: 960px) { .cols { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>
+</head>
+<body style="--accent:#ea580c">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← AI &amp; ML topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔀 Hybrid search &amp; reranking</h1>
+    <p>Part 6 of the AI Engineering series. Why neither keyword nor vector search is enough on its own, how BM25 scores documents, how to fuse result lists with reciprocal rank fusion, how cross-encoder rerankers fix the final ordering, and how to measure retrieval with recall@k, MRR and NDCG. With a search lab running real BM25 on an IT help-desk corpus</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#two">1. Keyword vs vector</a>
+    <a href="#bm25">2. How BM25 scores</a>
+    <a href="#fusion">3. Fusing result lists</a>
+    <a href="#lab">4. Search lab ▶</a>
+    <a href="#rerank">5. Reranking</a>
+    <a href="#config">6. Hybrid search on Azure and AWS</a>
+    <a href="#tune">7. Measuring and tuning</a>
+    <a href="#qa">8. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="two">
+    <h2>1. Keyword vs vector</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Keyword (BM25)</th><th>Vector (embeddings)</th></tr>
+      <tr><td>Matches</td><td>Exact terms</td><td>Meaning, paraphrases, other languages</td></tr>
+      <tr><td>Strong at</td><td>Error codes, product names, ids, rare terms, acronyms</td><td>Natural questions, synonyms (“laptop won’t start” ≈ “PC doesn’t boot”)</td></tr>
+      <tr><td>Weak at</td><td>Vocabulary mismatch: “hack” vs “security”</td><td>Exact identifiers (ERR-4012 ≈ ERR-4021), negation, very short queries</td></tr>
+      <tr><td>Explainability</td><td>High: which terms matched</td><td>Low: a similarity number</td></tr>
+    </table></div>
+    <p>Real user queries mix both kinds, so production retrieval runs both and combines them: <b>hybrid search</b>. Benchmarks and vendor studies consistently show hybrid plus reranking beating either method alone.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="bm25">
+    <h2>2. How BM25 scores</h2>
+    <p>For each query term present in a document, BM25 adds:</p>
+<pre>IDF(term) × tf × (k1 + 1) / (tf + k1 × (1 − b + b × docLength / avgDocLength))
+
+IDF  = ln(1 + (N − n + 0.5) / (n + 0.5))      <span class="kw"># rare terms count more</span>
+tf   = term frequency in the document           <span class="kw"># saturates: the 10th mention adds little (k1 ≈ 1.2)</span>
+b    ≈ 0.75                                     <span class="kw"># long documents are penalized</span></pre>
+    <p>So a rare term like <code>err-4012</code> that appears in one document dominates, while common words like “how” or “my” contribute almost nothing (and are often removed as stop words). Analyzers matter: tokenization, lowercasing, stemming (“connecting” → “connect”) and language-specific rules.</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="fusion">
+    <h2>3. Fusing result lists</h2>
+    <p>BM25 scores (0 to 20+) and cosine similarities (0.7 to 0.9) are on different scales, so adding them directly doesn’t work.</p>
+    <ul>
+      <li><b>Reciprocal rank fusion (RRF)</b>: score = Σ 1 / (k + rank) over the lists, with k ≈ 60. Uses only ranks, needs no tuning, robust. Default in Azure AI Search, OpenSearch, Elasticsearch and others.</li>
+      <li><b>Weighted score fusion</b>: normalize each list’s scores (min–max or z-score), then α × vector + (1 − α) × keyword. Can beat RRF when tuned on labelled queries, but is sensitive to score distributions.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="lab">
+    <h2>4. Search lab ▶</h2>
+    <p class="lead">Twelve help-desk articles. Keyword scores are computed with real BM25; vector similarities and reranker scores are set to behave like typical models. Green items are relevant (bold = highly relevant). Compare the four result lists and their metrics.</p>
+    <div class="form">
+      <label><span>Query</span><select id="hs-q"></select></label>
+      <label><span>Fusion</span><select id="hs-f"><option value="rrf">Reciprocal rank fusion (k = 60)</option><option value="lin">Weighted, normalized scores</option></select></label>
+      <label><span>Vector weight α (weighted only) <b id="hs-av"></b></span><input type="range" id="hs-a" min="0" max="1" step="0.1" value="0.5"></label>
+      <label><span>Reranker candidates <b id="hs-nv"></b></span><input type="range" id="hs-n" min="3" max="12" step="1" value="8"></label>
+    </div>
+    <div class="cols" id="hs-cols"></div>
+    <div class="simnote" id="hs-note"></div>
+    <div class="tablewrap"><table id="hs-avg"></table></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="rerank">
+    <h2>5. Reranking</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Bi-encoder (embedding search)</th><th>Cross-encoder (reranker)</th></tr>
+      <tr><td>How</td><td>Query and document embedded separately; compare vectors</td><td>Query and document read <i>together</i> by one model, which outputs a relevance score</td></tr>
+      <tr><td>Speed</td><td>Document vectors precomputed: millions per query</td><td>One model call per pair: tens to hundreds per query</td></tr>
+      <tr><td>Accuracy</td><td>Good recall</td><td>Much better precision at the top</td></tr>
+    </table></div>
+    <p>So the standard pattern is <b>retrieve broadly, rerank narrowly</b>: hybrid search returns 20–50 candidates, a reranker orders them, and the top 3–10 go to the LLM. Options: Azure AI Search <b>semantic ranker</b>, Cohere Rerank (Azure, Bedrock), Amazon Bedrock rerank models, open-source cross-encoders (bge-reranker, ms-marco MiniLM), or an LLM as a listwise reranker for small candidate sets. A reranker can only reorder what retrieval found: if a relevant document is not among the candidates, it can’t be recovered.</p>
+    <p>Reranker scores are also a useful <b>relevance threshold</b>: drop chunks below a cut-off so weakly related text doesn’t reach the prompt, and answer “not found” when nothing passes.</p>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="config">
+    <h2>6. Hybrid search on Azure and AWS</h2>
+<pre><span class="kw">// Azure AI Search: keyword + vector + semantic reranker in one request</span>
+POST /indexes/kb/docs/search?api-version=2024-07-01
+{
+  "search": "vpn won't connect at the hotel",
+  "vectorQueries": [{ "kind": "text", "text": "vpn won't connect at the hotel", "fields": "contentVector", "k": 50 }],
+  "queryType": "semantic", "semanticConfiguration": "kb-semantic",
+  "filter": "groups/any(g: search.in(g, 'sales,all-staff'))",
+  "top": 5, "select": "title,chunk,url"
+}</pre>
+<pre><span class="kw">// Amazon OpenSearch: hybrid query with a normalization search pipeline</span>
+GET /kb/_search?search_pipeline=hybrid-rrf
+{ "query": { "hybrid": { "queries": [
+    { "match": { "chunk": "vpn won't connect at the hotel" } },
+    { "neural": { "chunk_vector": { "query_text": "vpn won't connect at the hotel", "model_id": "…", "k": 50 } } } ] } } }</pre>
+    <p>Bedrock Knowledge Bases can run hybrid search over OpenSearch and apply a reranking model; Databricks Vector Search and pgvector (with PostgreSQL full-text search and an RRF query) support hybrid retrieval too.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="tune">
+    <h2>7. Measuring and tuning</h2>
+    <ul>
+      <li>Build a <b>labelled query set</b>: 50–200 real queries (from logs, support tickets, SMEs) with the relevant documents graded (2 = answers it, 1 = related).</li>
+      <li>Measure <b>recall@k</b> for the candidate set you feed the reranker or LLM, and <b>NDCG@k</b> / <b>MRR</b> for the final ordering.</li>
+      <li>Change one thing at a time: analyzer, chunking, embedding model, fusion, k, reranker, filters. Keep the experiments and numbers.</li>
+      <li>Segment results by query type (codes, how-to, troubleshooting, other languages); averages hide failures.</li>
+      <li>Watch latency: each stage adds time. Typical budget: retrieval 50–150 ms, reranking 100–300 ms.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Interview Q&amp;A</h2>
+    <details><summary>Why use hybrid search instead of only vector search?</summary>Vector search handles paraphrases and natural questions but is weak at exact tokens such as error codes, product names and ids; keyword search is the opposite. Running both and fusing the results (usually with RRF) gives better recall across query types, and a reranker then fixes the top of the list.</details>
+    <details><summary>Explain reciprocal rank fusion.</summary>Each document gets Σ 1 / (k + rank) across the result lists, with k around 60. It ignores raw scores, so it needs no normalization, rewards documents ranked well by several methods, and dampens the influence of any single list. It is simple and hard to beat without labelled data.</details>
+    <details><summary>Bi-encoder vs cross-encoder?</summary>A bi-encoder embeds query and documents independently, so document vectors can be precomputed and searched at scale, but interaction between query and document is limited to vector similarity. A cross-encoder reads the pair together and scores relevance much more accurately, but needs a model call per pair, so it is used to rerank a few dozen candidates.</details>
+    <details><summary>Users search for error codes and get the wrong article. How do you fix it?</summary>Make sure keyword search participates (hybrid), use an analyzer that keeps codes as single tokens (“err-4012” not “err” + “4012”), consider a dedicated field or exact-match filter for codes, add a boost when the query contains an identifier, and evaluate on a query set that includes such cases.</details>
+    <details><summary>What metrics do you use to evaluate retrieval?</summary>Recall@k (did the relevant passages make it into the candidate set), precision@k, MRR (how high the first relevant result is) and NDCG@k (graded relevance with position discount). For RAG, recall@k of what the LLM sees is the most important; then measure answer quality separately.</details>
+    <details><summary>How many chunks should you send to the LLM?</summary>Enough to contain the answer with high probability, few enough to keep cost, latency and distraction low — typically 3–10 after reranking, chosen by measuring answer quality versus k on your evaluation set. A reranker score threshold avoids padding the prompt with irrelevant chunks.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const DOCS = [
+    ['ERR-4012: sign-in fails after a password change', 'Error ERR-4012 appears when cached credentials are out of date after a password change. Clear saved credentials in Credential Manager and sign in again.'],
+    ['ERR-4021: storage quota exceeded', 'Error ERR-4021 means your OneDrive or home drive quota is full. Delete old files or request more storage.'],
+    ['Can’t sign in to your laptop', 'If you can’t sign in, check Caps Lock, make sure you are connected to the network, and reset your password from the self-service portal.'],
+    ['Set up multi-factor authentication', 'Protect your account with multi-factor authentication. Install the Authenticator app and register your phone as a second factor.'],
+    ['Keep your account secure', 'Use a long passphrase, turn on MFA, never share one-time codes, and report suspicious emails. These steps stop most account takeovers.'],
+    ['Connect to the VPN', 'Open the VPN client, choose your region and sign in. The VPN is required for internal apps when working remotely.'],
+    ['VPN fails on hotel or public Wi-Fi', 'Captive portals on hotel and airport Wi-Fi block the VPN until you accept the network terms in a browser. Open any website, accept the terms, then reconnect the VPN client.'],
+    ['Wi-Fi troubleshooting', 'Forget the network and reconnect, restart the wireless adapter, and move closer to the access point if the signal is weak.'],
+    ['Request new software', 'Request software through the IT portal. Licensed software needs manager approval before installation.'],
+    ['Set up a printer', 'Add a printer from Settings, choose the office location, and install the driver offered by the print server.'],
+    ['Password policy', 'Passwords must be at least 14 characters and expire every 180 days. Reusing any of your last 10 passwords is blocked.'],
+    ['Recognise phishing emails', 'Phishing emails create urgency, ask for passwords or codes, and use look-alike domains. Report them with the Report button.']
+  ].map(([t, b], i) => ({ id: 'D' + (i + 1), t, b }));
+  // hand-set vector similarities (behave like a typical embedding model) and reranker scores; grades = relevance labels
+  const QUERIES = [
+    { q: 'ERR-4012', vec: [0.83, 0.84, 0.80, 0.70, 0.71, 0.66, 0.64, 0.62, 0.63, 0.61, 0.72, 0.65], rr: [0.97, 0.08, 0.35, 0.05, 0.06, 0.02, 0.02, 0.02, 0.01, 0.01, 0.12, 0.03], grade: { D1: 2, D3: 1 } },
+    { q: 'how do I make my account harder to hack', vec: [0.66, 0.58, 0.71, 0.84, 0.88, 0.62, 0.60, 0.57, 0.59, 0.55, 0.79, 0.80], rr: [0.05, 0.02, 0.10, 0.88, 0.95, 0.03, 0.02, 0.02, 0.02, 0.01, 0.62, 0.55], grade: { D5: 2, D4: 2, D11: 1, D12: 1 } },
+    { q: 'vpn won’t connect at the hotel', vec: [0.60, 0.55, 0.70, 0.58, 0.57, 0.88, 0.86, 0.80, 0.54, 0.56, 0.55, 0.53], rr: [0.04, 0.02, 0.12, 0.03, 0.03, 0.45, 0.97, 0.38, 0.02, 0.03, 0.02, 0.02], grade: { D7: 2, D6: 1, D8: 1 } },
+    { q: 'login broken since I changed my password yesterday', vec: [0.80, 0.63, 0.86, 0.70, 0.72, 0.62, 0.58, 0.60, 0.57, 0.56, 0.81, 0.66], rr: [0.94, 0.04, 0.58, 0.10, 0.12, 0.03, 0.02, 0.03, 0.02, 0.02, 0.30, 0.05], grade: { D1: 2, D3: 1 } },
+    { q: 'printer', vec: [0.55, 0.57, 0.66, 0.52, 0.51, 0.56, 0.54, 0.73, 0.62, 0.71, 0.53, 0.50], rr: [0.01, 0.02, 0.03, 0.01, 0.01, 0.02, 0.01, 0.04, 0.10, 0.96, 0.01, 0.01], grade: { D10: 2 } }
+  ];
+  // ---------- real BM25 ----------
+  const STOP = new Set('a an the to of and or in on at for is are be my i me you your it its how do does what why can can’t cant won’t wont since with from this that these as by any if then not won t'.split(' '));
+  const tokens = s => (s.toLowerCase().replace(/’/g, '\'').match(/[a-z0-9]+(?:-[a-z0-9]+)*/g) || []).map(w => /\d/.test(w) || w.length <= 4 ? w : w.replace(/(ing|ed|es|s)$/, '').replace(/e$/, '')).filter(w => !STOP.has(w));
+  const DT = DOCS.map(d => tokens(d.t + ' ' + d.b));
+  const AVG = DT.reduce((a, t) => a + t.length, 0) / DT.length;
+  function bm25(query, k1 = 1.2, b = 0.75) {
+    const qt = [...new Set(tokens(query))], N = DOCS.length;
+    return DT.map(dt => qt.reduce((s, term) => {
+      const n = DT.filter(x => x.includes(term)).length; if (!n) return s;
+      const tf = dt.filter(x => x === term).length; if (!tf) return s;
+      const idf = Math.log(1 + (N - n + 0.5) / (n + 0.5));
+      return s + idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dt.length / AVG));
+    }, 0));
+  }
+  const rankOf = scores => scores.map((s, i) => [s, i]).sort((a, b) => b[0] - a[0] || a[1] - b[1]).map(x => x[1]);
+  function fuse(kw, vec, method, alpha) {
+    if (method === 'rrf') {
+      const rk = rankOf(kw), rv = rankOf(vec), s = Array(kw.length).fill(0);
+      rk.forEach((d, r) => { if (kw[d] > 0) s[d] += 1 / (60 + r + 1); });
+      rv.forEach((d, r) => { s[d] += 1 / (60 + r + 1); });
+      return s;
+    }
+    const nrm = a => { const mn = Math.min(...a), mx = Math.max(...a); return a.map(x => mx > mn ? (x - mn) / (mx - mn) : 0); };
+    const nk = nrm(kw), nv = nrm(vec);
+    return nk.map((x, i) => alpha * nv[i] + (1 - alpha) * x);
+  }
+  function metrics(order, grade, k = 3) {
+    const rel = Object.keys(grade).length, top = order.slice(0, k);
+    const recall = top.filter(i => grade[DOCS[i].id]).length / rel;
+    const first = order.findIndex(i => grade[DOCS[i].id]);
+    const mrr = first < 0 ? 0 : 1 / (first + 1);
+    const dcg = top.reduce((a, i, r) => a + ((2 ** (grade[DOCS[i].id] || 0)) - 1) / Math.log2(r + 2), 0);
+    const ideal = Object.values(grade).sort((a, b) => b - a).slice(0, k).reduce((a, g, r) => a + ((2 ** g) - 1) / Math.log2(r + 2), 0);
+    return { recall, mrr, ndcg: ideal ? dcg / ideal : 0 };
+  }
+  function run(qi, method, alpha, n) {
+    const Q = QUERIES[qi], kw = bm25(Q.q);
+    const kwOrder = rankOf(kw).filter(i => kw[i] > 0), vecOrder = rankOf(Q.vec), fused = fuse(kw, Q.vec, method, alpha), hyOrder = rankOf(fused);
+    const cand = hyOrder.slice(0, n), rrOrder = cand.slice().sort((a, b) => Q.rr[b] - Q.rr[a]).concat(hyOrder.slice(n));
+    const L = { kw: { order: kwOrder, sc: kw }, vec: { order: vecOrder, sc: Q.vec }, hy: { order: hyOrder, sc: fused }, rr: { order: rrOrder, sc: Q.rr } };
+    Object.values(L).forEach(l => { l.m = metrics(l.order, Q.grade); });
+    return L;
+  }
+  $('hs-q').innerHTML = QUERIES.map((q, i) => '<option value="' + i + '">“' + esc(q.q) + '”</option>').join('');
+  function draw() {
+    const qi = +$('hs-q').value || 0, method = $('hs-f').value || 'rrf', alpha = +$('hs-a').value, n = +$('hs-n').value || 8;
+    $('hs-av').textContent = alpha.toFixed(1); $('hs-nv').textContent = n; $('hs-a').disabled = method !== 'lin';
+    const L = run(qi, method, alpha, n), Q = QUERIES[qi];
+    const titles = { kw: ['Keyword (BM25)', 'real BM25, k1 1.2, b 0.75'], vec: ['Vector', 'cosine similarity'], hy: ['Hybrid', method === 'rrf' ? 'RRF, k = 60' : 'α = ' + alpha.toFixed(1)], rr: ['Hybrid + reranker', 'top ' + n + ' reordered'] };
+    const best = Object.keys(L).reduce((b, k) => L[k].m.ndcg > L[b].m.ndcg + 1e-9 ? k : b, 'kw');
+    $('hs-cols').innerHTML = Object.entries(L).map(([k, l]) => '<div class="col' + (k === best ? ' best' : '') + '"><h4>' + titles[k][0] + '<small>' + titles[k][1] + '</small></h4><ol>' +
+      (l.order.length ? l.order.slice(0, 5).map(i => '<li class="' + (Q.grade[DOCS[i].id] ? 'g' + Q.grade[DOCS[i].id] : '') + '">' + esc(DOCS[i].t) + ' <small>' + (k === 'hy' && method === 'rrf' ? l.sc[i].toFixed(4) : l.sc[i].toFixed(2)) + '</small></li>').join('') : '<li><small>no keyword matches</small></li>') +
+      '</ol><div class="m">NDCG@3 ' + l.m.ndcg.toFixed(2) + ' · R@3 ' + l.m.recall.toFixed(2) + ' · MRR ' + l.m.mrr.toFixed(2) + '</div></div>').join('');
+    const notes = ['The exact code ERR-4012 is rare, so BM25 ranks the right article first. The embedding model sees ERR-4012 and ERR-4021 as near-identical and puts the storage-quota article on top.',
+      '“Hack” appears in no article, so keyword search matches only on “account” and pulls in the generic sign-in article. Vector search understands the intent, and here fusion actually makes the list slightly worse: hybrid is better on average, not on every query. The reranker restores the best order.',
+      'Vector search prefers the general “Connect to the VPN” article; keyword search finds “hotel” and ranks the captive-portal article first. The reranker reads the query and article together and settles on the hotel Wi-Fi article.',
+      'Vector search prefers the generic sign-in article; keyword matches on “password” and “changed”. The reranker reads query and article together and puts the ERR-4012 article (caused by password changes) first.',
+      'A one-word query: keyword search is precise, while vector similarities are all close together and a Wi-Fi article edges ahead. Short queries are a known weak spot of embeddings; fusion fixes it.'];
+    $('hs-note').innerHTML = notes[qi] + (n < 4 && L.rr.m.recall < L.hy.m.recall + 1e-9 && L.rr.m.ndcg < 0.99 ? ' With only ' + n + ' candidates the reranker can’t recover documents that hybrid search ranked lower.' : '');
+    // average over all queries
+    const avg = { kw: [0, 0], vec: [0, 0], hy: [0, 0], rr: [0, 0] };
+    QUERIES.forEach((_, i) => { const r = run(i, method, alpha, n); Object.keys(avg).forEach(k => { avg[k][0] += r[k].m.ndcg / QUERIES.length; avg[k][1] += r[k].m.recall / QUERIES.length; }); });
+    $('hs-avg').innerHTML = '<tr><th>All 5 queries (average)</th>' + Object.keys(avg).map(k => '<th>' + titles[k][0] + '</th>').join('') + '</tr><tr><td>NDCG@3</td>' + Object.values(avg).map(v => '<td>' + v[0].toFixed(2) + '</td>').join('') + '</tr><tr><td>Recall@3</td>' + Object.values(avg).map(v => '<td>' + v[1].toFixed(2) + '</td>').join('') + '</tr>';
+    return { L, avg };
+  }
+  ['hs-q', 'hs-f', 'hs-a', 'hs-n'].forEach(id => $(id).oninput = $(id).onchange = draw);
+  draw();
+
+  window.__hybridSim = { bm25, fuse, metrics, run, tokens, DOCS, QUERIES };
+})();
+</script>
+</body>
+</html>

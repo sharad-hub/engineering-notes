@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tool Calling and Structured Actions: Function Calling Loop, Tool Design, Parallel Calls, Approvals, Safety</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #b45309; --c-soft: #fef3c7; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #451a03; } }
+  .opts2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 6px 12px; margin: 10px 0; }
+  .opts2 label { display: flex; gap: 8px; align-items: flex-start; font-size: .84rem; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; background: var(--card); cursor: pointer; }
+  .opts2 label small { display: block; color: var(--muted); font-size: .74rem; }
+  .log { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; max-height: 620px; overflow: auto; padding-right: 4px; }
+  .msg { border: 1px solid var(--border); border-left: 5px solid var(--idle); border-radius: 8px; padding: 6px 10px; font-size: .8rem; background: var(--bg); }
+  .msg .who { font-size: .7rem; text-transform: uppercase; letter-spacing: .05em; font-weight: 700; color: var(--muted); display: flex; justify-content: space-between; }
+  .msg pre { margin: 4px 0 0; padding: 6px 8px; font-size: .76rem; white-space: pre-wrap; }
+  .msg.user { border-left-color: #2563eb; } .msg.assistant { border-left-color: var(--c); } .msg.tool { border-left-color: var(--ok); }
+  .msg.err { border-left-color: var(--bad); background: var(--bad-soft); } .msg.wait { border-left-color: var(--warn); background: var(--warn-soft); }
+  .msg.app { border-left-color: var(--info); background: var(--info-soft); }
+  .msg.new { box-shadow: 0 0 0 2px var(--c); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .seq { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0; margin: 12px 0; font-size: .8rem; text-align: center; }
+  .seq b { padding: 6px; border-bottom: 2px solid var(--c); }
+  .seq .a { grid-column: 1 / -1; padding: 5px 8px; border-bottom: 1px dashed var(--border); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#b45309">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← AI &amp; ML topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🛠️ Tool calling &amp; structured actions</h1>
+    <p>Part 8 of the AI Engineering series. How an LLM uses your APIs: the tool-calling loop, writing tool definitions the model uses correctly, parallel calls and tool choice, handling errors, approvals for actions with side effects, and executing tools safely. With a step-by-step simulator of a real tool-calling conversation</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#loop">1. The tool-calling loop</a>
+    <a href="#design">2. Designing tools</a>
+    <a href="#sim">3. Tool loop stepper ▶</a>
+    <a href="#exec">4. Executing tools safely</a>
+    <a href="#options">5. Parallel calls, tool choice, streaming</a>
+    <a href="#code">6. Code: Python and C#</a>
+    <a href="#qa">7. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="loop">
+    <h2>1. The tool-calling loop</h2>
+    <p>The model never executes anything. It only <b>asks</b> your application to call a function by returning a structured tool call; your code decides whether and how to run it.</p>
+    <div class="seq">
+      <b>Your app</b><b>LLM</b><b>Your APIs</b>
+      <div class="a">① app → LLM: messages + tool definitions (name, description, JSON schema)</div>
+      <div class="a">② LLM → app: <code>tool_calls: [{ name: "search_rooms", arguments: {"capacity": 6, …} }]</code></div>
+      <div class="a">③ app validates arguments, checks permissions, calls the API</div>
+      <div class="a">④ app → LLM: the result as a <code>tool</code> message linked by call id</div>
+      <div class="a">⑤ repeat ②–④ until the LLM returns a normal answer (or a limit is hit)</div>
+    </div>
+    <ul>
+      <li>Each round trip is a full LLM call with the <b>whole conversation so far</b>, so tokens and latency grow with every step.</li>
+      <li>Tool definitions are part of the prompt: 20 detailed tools can add thousands of input tokens to every call (prompt caching helps).</li>
+      <li>Tool calling is also the most reliable way to get structured data out of a model: a “tool” can simply be a schema you want filled.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="design">
+    <h2>2. Designing tools</h2>
+<pre>{
+  "name": "search_rooms",
+  "description": "Find meeting rooms free for the whole time range. Times are ISO 8601 in the office time zone (Europe/London). Returns at most 5 rooms, smallest suitable first.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "capacity": { "type": "integer", "minimum": 1, "description": "Number of attendees" },
+      "start":    { "type": "string", "format": "date-time", "description": "e.g. 2026-12-11T10:00:00" },
+      "end":      { "type": "string", "format": "date-time" },
+      "building": { "type": "string", "enum": ["HQ", "North"], "description": "Default HQ" }
+    },
+    "required": ["capacity", "start", "end"],
+    "additionalProperties": false
+  }
+}</pre>
+    <ul>
+      <li><b>Descriptions are prompts</b>: say what the tool does, when to use it (and when not), formats, units, defaults and what it returns. Most tool misuse is a vague description.</li>
+      <li><b>Strong schemas</b>: required fields, enums, formats, <code>additionalProperties: false</code>, and strict mode where available.</li>
+      <li><b>Few, task-level tools</b> beat many low-level ones: <code>book_meeting</code> is easier to use correctly than five CRUD endpoints. Accuracy drops as the tool list grows; route to tool subsets if you have dozens.</li>
+      <li><b>Concise, useful results</b>: return only the fields the model needs, with ids for follow-up calls. Don’t dump 200 KB of JSON into the context.</li>
+      <li><b>Actionable errors</b>: “start must be ISO 8601, e.g. 2026-12-11T10:00:00” lets the model fix its call; a stack trace does not.</li>
+      <li>Give the model facts it can’t know, such as the current date and the user’s time zone, in the system prompt or via a tool.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="sim">
+    <h2>3. Tool loop stepper ▶</h2>
+    <p class="lead">A workplace assistant with five tools: <code>get_current_date</code>, <code>find_contact</code>, <code>search_rooms</code>, <code>book_room</code> and <code>send_email</code>. Choose the conditions, then step through the conversation message by message and watch round trips and tokens add up.</p>
+    <div class="opts2" id="tl-opts"></div>
+    <div class="row"><button class="btn" id="tl-step">Next message</button><button class="btn sec" id="tl-all">Run to the end</button><button class="btn sec" id="tl-reset">Restart</button></div>
+    <div class="kpis" id="tl-kpis"></div>
+    <div class="log" id="tl-log"></div>
+    <div class="simnote" id="tl-note"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="exec">
+    <h2>4. Executing tools safely</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Risk</th><th>Control</th></tr>
+      <tr><td>Malformed or malicious arguments</td><td>Validate against the schema and business rules in code; never pass model output into SQL, shell or file paths unescaped</td></tr>
+      <tr><td>Acting beyond the user’s rights</td><td>Execute tools <b>as the user</b> (on-behalf-of tokens, row-level security), not with a powerful service account</td></tr>
+      <tr><td>Irreversible side effects</td><td><b>Human approval</b> for sends, payments, deletions, external posts; show exactly what will happen</td></tr>
+      <tr><td>Duplicate actions on retry</td><td><b>Idempotency keys</b> per tool call id; check before re-executing</td></tr>
+      <tr><td>Prompt injection via tool results</td><td>Treat tool output as untrusted data; limit what tools can do; separate read and write tools; require approval for writes triggered after reading external content</td></tr>
+      <tr><td>Runaway loops and cost</td><td>Max iterations, total token and time budgets, per-tool rate limits</td></tr>
+      <tr><td>Huge outputs</td><td>Truncate, paginate or summarize results; return ids instead of whole documents</td></tr>
+      <tr><td>Auditability</td><td>Log every call: model, prompt version, tool, arguments, result, user, approval</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="options">
+    <h2>5. Parallel calls, tool choice, streaming</h2>
+    <ul>
+      <li><b>Parallel tool calls</b>: the model can request several independent calls in one turn (get the date and look up a contact). Run them concurrently and return all results, saving round trips. Disable when calls must be ordered.</li>
+      <li><b>Tool choice</b>: <code>auto</code> (model decides), <code>required</code> / <code>any</code> (must call some tool), a <b>specific tool</b> (forced — useful for structured extraction), or <code>none</code>.</li>
+      <li><b>Streaming</b>: tool-call arguments stream as JSON fragments; accumulate them per call id before parsing. Stream the final text answer to the user and show progress (“Searching rooms…”) during tool calls.</li>
+      <li><b>Code execution</b> as a tool (sandboxed Python) lets the model do exact calculations and data analysis instead of guessing.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="code">
+    <h2>6. Code: Python and C#</h2>
+<pre><span class="kw"># Python: the loop by hand (OpenAI-compatible API, e.g. Azure OpenAI)</span>
+messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": question}]
+for _ in range(MAX_STEPS):
+    resp = client.chat.completions.create(model=DEPLOYMENT, messages=messages, tools=TOOLS)
+    msg = resp.choices[0].message
+    messages.append(msg)
+    if not msg.tool_calls:
+        return msg.content                                   <span class="kw"># final answer</span>
+    for call in msg.tool_calls:                              <span class="kw"># may be several (parallel)</span>
+        args = json.loads(call.function.arguments)
+        result = run_tool(call.function.name, args, user)    <span class="kw"># validate, authorize, execute</span>
+        messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result)[:4000]})
+raise TooManySteps()</pre>
+<pre><span class="kw">// C#: Microsoft.Extensions.AI with automatic function invocation</span>
+IChatClient client = new ChatClientBuilder(azureOpenAIClient.GetChatClient(deployment).AsIChatClient())
+    .UseFunctionInvocation(configure: o =&gt; o.MaximumIterationsPerRequest = 8)
+    .Build();
+
+var options = new ChatOptions { Tools = [
+    AIFunctionFactory.Create(roomService.SearchRoomsAsync, "search_rooms", "Find meeting rooms free for the whole time range…"),
+    AIFunctionFactory.Create(roomService.BookRoomAsync,    "book_room",    "Book a room returned by search_rooms…") ] };
+
+ChatResponse answer = await client.GetResponseAsync(history, options);</pre>
+    <p>Semantic Kernel (<code>[KernelFunction]</code> plugins with auto function calling), LangChain (<code>@tool</code>, <code>bind_tools</code>) and the provider SDKs all wrap the same loop. Automatic invocation is convenient, but keep control over approvals, limits and logging.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="qa">
+    <h2>7. Interview Q&amp;A</h2>
+    <details><summary>How does function calling work?</summary>You send tool definitions (name, description, JSON schema) with the messages. The model may respond with one or more tool calls containing a name and JSON arguments instead of text. Your application validates and executes them, appends the results as tool messages with the matching call ids, and calls the model again. The loop ends when the model answers in text or a step limit is reached. The model never executes code itself.</details>
+    <details><summary>The model keeps calling a tool with wrong arguments. What do you do?</summary>Improve the tool description (formats, examples, when to use it), tighten the schema (enums, required fields, strict mode), return clear error messages the model can act on, give it missing context (current date, defaults), reduce the number of similar tools, and add evaluation cases for that tool. Validate in code regardless.</details>
+    <details><summary>How do you prevent an agent from doing something harmful through tools?</summary>Least privilege: only the tools the use case needs, executed with the user’s own permissions; validation of every argument; human approval for irreversible or external actions; idempotency; budgets and step limits; treating tool outputs as untrusted (prompt injection); and full audit logging.</details>
+    <details><summary>What are parallel tool calls?</summary>The model can return several independent tool calls in one response. The application runs them concurrently and returns all results before the next model call, cutting latency and round trips. Disable them when calls depend on each other or must not run concurrently.</details>
+    <details><summary>Why do multi-step tool conversations get expensive?</summary>Each round trip resends the system prompt, tool definitions and the entire conversation including all previous tool results, so input tokens grow roughly quadratically with the number of steps. Keep results small, use prompt caching, combine steps into task-level tools, and summarize or drop old tool output.</details>
+    <details><summary>How do you test tool-calling behaviour?</summary>With an evaluation set of user requests and expected tool sequences or final states: check the right tool was chosen, arguments are correct, no forbidden tools were called, approvals were requested, and the final answer is right. Run tools against mocks or a sandbox, and include error and edge cases (tool failure, ambiguous request, missing permissions).</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const OPTS = [
+    { k: 'parallel', t: 'Parallel tool calls', d: 'Independent calls in one round trip' },
+    { k: 'vague', t: 'Vague tool description', d: 'No date format stated for search_rooms' },
+    { k: 'conflict', t: 'Room taken while booking', d: 'book_room fails, model must recover' },
+    { k: 'approval', t: 'Approval before send_email', d: 'Human-in-the-loop for side effects' },
+    { k: 'nodate', t: 'Current date in system prompt', d: 'Saves the get_current_date call' }
+  ];
+  const SYS_TOK = 650; // system prompt + 5 tool definitions
+  function build(o) {
+    const S = [];
+    const call = (calls) => S.push({ role: 'assistant', llm: true, out: 25 * calls.length, body: calls.map(c => c[0] + '(' + JSON.stringify(c[1]) + ')').join('\n') });
+    const tool = (name, res, err) => S.push({ role: err ? 'err' : 'tool', who: 'tool · ' + name, body: res, tok: Math.round(res.length / 4) + 6 });
+    S.push({ role: 'user', body: 'Book a room for 6 people tomorrow 10–11am and email the invite to Priya.', tok: 25 });
+    const first = [];
+    if (!o.nodate) first.push(['get_current_date', {}]);
+    first.push(['find_contact', { name: 'Priya' }]);
+    if (o.parallel) { call(first); first.forEach(c => c[0] === 'get_current_date' ? tool('get_current_date', '"2026-12-10"') : tool('find_contact', '{"name":"Priya Shah","email":"priya.shah@contoso.com"}')); }
+    else first.forEach(c => { call([c]); c[0] === 'get_current_date' ? tool('get_current_date', '"2026-12-10"') : tool('find_contact', '{"name":"Priya Shah","email":"priya.shah@contoso.com"}'); });
+    if (o.vague) { call([['search_rooms', { capacity: 6, start: 'tomorrow 10am', end: 'tomorrow 11am' }]]); tool('search_rooms', 'Error: start must be ISO 8601, e.g. 2026-12-11T10:00:00', true); }
+    call([['search_rooms', { capacity: 6, start: '2026-12-11T10:00:00', end: '2026-12-11T11:00:00' }]]);
+    tool('search_rooms', '[{"id":"elm","name":"Elm","capacity":6},{"id":"oak","name":"Oak","capacity":8}]');
+    call([['book_room', { room_id: 'elm', start: '2026-12-11T10:00:00', end: '2026-12-11T11:00:00' }]]);
+    if (o.conflict) { tool('book_room', 'Error: room elm was booked by someone else 2 seconds ago. Search again or choose another room.', true); call([['book_room', { room_id: 'oak', start: '2026-12-11T10:00:00', end: '2026-12-11T11:00:00' }]]); }
+    const room = o.conflict ? 'Oak' : 'Elm';
+    tool('book_room', '{"booking_id":"BK-88213","room":"' + room + '"}');
+    call([['send_email', { to: 'priya.shah@contoso.com', subject: 'Meeting tomorrow 10:00, ' + room + ' room', body: 'Hi Priya, I booked ' + room + ' for 10–11am tomorrow…' }]]);
+    if (o.approval) S.push({ role: 'wait', who: 'app · approval', body: 'Send this email to priya.shah@contoso.com? [Approve] [Edit] [Cancel] → user approved', tok: 0, approval: true });
+    tool('send_email', '{"status":"sent","message_id":"m-5531"}');
+    S.push({ role: 'assistant', llm: true, final: true, out: 45, body: 'Done: ' + room + ' is booked for tomorrow (11 Dec) 10–11am (booking BK-88213), and I emailed the details to Priya Shah.' });
+    // token accounting: each LLM call input = system + all previous messages
+    let ctx = SYS_TOK, totalIn = 0, totalOut = 0, calls = 0, tools = 0, ms = 0;
+    S.forEach(m => {
+      if (m.llm) { calls++; totalIn += ctx; totalOut += m.out; m.inTok = ctx; ms += 350 + m.out * 25; ctx += m.out; }
+      else { ctx += m.tok || 0; if (m.role === 'tool' || m.role === 'err') { tools++; ms += 150; } if (m.approval) ms += 0; }
+    });
+    return { steps: S, calls, tools, totalIn, totalOut, ms };
+  }
+  let opts = {}, shown = 1;
+  $('tl-opts').innerHTML = OPTS.map(o => '<label><input type="checkbox" id="tl-' + o.k + '"' + (o.k === 'parallel' ? '' : '') + '><span>' + o.t + '<small>' + o.d + '</small></span></label>').join('');
+  function read() { OPTS.forEach(o => { opts[o.k] = !!$('tl-' + o.k).checked; }); }
+  function draw() {
+    const r = build(opts), S = r.steps.slice(0, shown);
+    let calls = 0, tin = 0, tout = 0, tools = 0;
+    S.forEach(m => { if (m.llm) { calls++; tin += m.inTok; tout += m.out; } if (m.role === 'tool' || m.role === 'err') tools++; });
+    $('tl-log').innerHTML = S.map((m, i) => '<div class="msg ' + (m.role === 'wait' ? 'wait' : m.role) + (i === S.length - 1 ? ' new' : '') + '"><div class="who"><span>' + (m.who || (m.role === 'assistant' ? (m.final ? 'assistant · final answer' : 'assistant · tool call') : m.role)) + '</span><span>' + (m.llm ? 'LLM call ' + r.steps.slice(0, i + 1).filter(x => x.llm).length + ' · input ' + m.inTok + ' tok' : '') + '</span></div><pre>' + esc(m.body) + '</pre></div>').join('');
+    const done = shown >= r.steps.length;
+    $('tl-kpis').innerHTML = '<div class="kpi"><small>LLM round trips</small><b>' + calls + (done ? '' : '…') + '</b></div><div class="kpi"><small>Tool executions</small><b>' + tools + '</b></div><div class="kpi"><small>Input tokens so far</small><b>' + tin + '</b><i>each call resends everything</i></div><div class="kpi"><small>Estimated latency</small><b>' + (done ? (r.ms / 1000).toFixed(1) + ' s' : '…') + '</b><i>' + (opts.approval ? '+ human approval time' : '') + '</i></div>';
+    $('tl-step').disabled = done; $('tl-all').disabled = done;
+    const last = S[S.length - 1];
+    $('tl-note').innerHTML = !done ? (last.role === 'err' ? 'The tool returned an error. Because the message says exactly what is wrong, the model can correct its next call instead of giving up.' : last.role === 'wait' ? 'The app paused before a side effect. The model proposed the email; a person decides. The tool runs only after approval.' : last.llm && last.body.includes('\n') ? 'Parallel tool calls: two independent calls in one response, executed concurrently, one round trip saved.' : last.llm ? 'The model returned a tool call, not text. Your code validates and executes it.' : last.role === 'user' ? 'The user request goes to the model together with the system prompt and five tool definitions (~' + SYS_TOK + ' tokens on every call).' : 'The tool result is appended to the conversation; the next LLM call sees everything so far.') :
+      'Finished in ' + r.calls + ' LLM round trips and ' + r.tools + ' tool executions, ' + r.totalIn + ' input tokens in total. ' + (!opts.parallel ? 'Parallel calls would save a round trip. ' : '') + (!opts.nodate ? 'Putting the current date in the system prompt removes a tool call. ' : '') + (opts.vague ? 'The vague description cost an extra failed call: state formats in the description. ' : '') + (opts.approval ? '' : 'Sending email on behalf of a user without approval is risky: turn on approval.');
+    return r;
+  }
+  OPTS.forEach(o => $('tl-' + o.k).onchange = () => { read(); shown = 1; draw(); });
+  $('tl-step').onclick = () => { shown++; draw(); };
+  $('tl-all').onclick = () => { shown = 999; draw(); shown = build(opts).steps.length; };
+  $('tl-reset').onclick = () => { shown = 1; draw(); };
+  read(); draw();
+
+  window.__toolSim = { build };
+})();
+</script>
+</body>
+</html>

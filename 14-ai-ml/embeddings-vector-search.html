@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Embeddings and Vector Search: Cosine Similarity, HNSW, IVF, Quantization, Filtering and Vector Databases</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #059669; --c-soft: #d1fae5; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #022c22; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+  svg { width: 100%; height: auto; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; }
+  svg text { fill: var(--muted); font: 9px sans-serif; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  table.hits td { font-size: .8rem; }
+  tr.miss td { opacity: .45; text-decoration: line-through; }
+  @media (max-width: 860px) { .split { grid-template-columns: 1fr; } .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#059669">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← AI &amp; ML topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🧭 Embeddings &amp; vector search</h1>
+    <p>Part 4 of the AI Engineering series. The retrieval engine underneath RAG and semantic search: what embeddings capture, cosine vs dot product vs Euclidean distance, approximate nearest-neighbour indexes (HNSW, IVF, quantization) and their recall / speed trade-offs, metadata filtering, and how to choose a vector store on Azure and AWS. With a semantic search map and an HNSW-style index simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#what">1. What an embedding is</a>
+    <a href="#metrics">2. Similarity metrics</a>
+    <a href="#map">3. Semantic search ▶</a>
+    <a href="#ann">4. Approximate nearest neighbours</a>
+    <a href="#hnsw">5. HNSW search ▶</a>
+    <a href="#stores">6. Vector stores on Azure and AWS</a>
+    <a href="#prod">7. Production concerns</a>
+    <a href="#qa">8. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="what">
+    <h2>1. What an embedding is</h2>
+    <p>An <b>embedding model</b> turns a piece of text (or an image, or audio) into a fixed-length vector of numbers — typically 384 to 3,072 dimensions — such that texts with similar <i>meaning</i> end up close together. “How do I reset my password?” and “I forgot my login credentials” share almost no words but have nearby vectors.</p>
+    <ul>
+      <li>Embedding models are separate, much smaller and cheaper models than chat LLMs (e.g. OpenAI text-embedding-3, Cohere Embed, Amazon Titan Embeddings, open models such as BGE, E5, GTE, Nomic).</li>
+      <li>Documents and queries must be embedded with the <b>same model</b> (and version). Changing the model means re-embedding the whole corpus.</li>
+      <li>Embeddings capture topic and meaning well, but are weak at exact matches: product codes, error numbers, names, negation (“not compatible”). That is why production systems combine them with keyword search (next lessons).</li>
+      <li>Some models produce vectors whose prefix is also useful (Matryoshka embeddings), so you can store fewer dimensions to save cost.</li>
+      <li>Multilingual models place “invoice” and “Rechnung” close together, enabling cross-language search.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="metrics">
+    <h2>2. Similarity metrics</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Metric</th><th>Formula</th><th>Notes</th></tr>
+      <tr><td><b>Cosine similarity</b></td><td>a·b / (|a|·|b|)</td><td>Angle between vectors, ignores length. The default for text embeddings.</td></tr>
+      <tr><td><b>Dot product</b></td><td>a·b</td><td>Cosine × lengths; longer vectors score higher. Identical to cosine when vectors are normalized to length 1 (most embedding APIs return normalized vectors), and cheaper to compute.</td></tr>
+      <tr><td><b>Euclidean (L2) distance</b></td><td>|a − b|</td><td>Straight-line distance; on normalized vectors it ranks results the same as cosine.</td></tr>
+    </table></div>
+    <p>Use the metric the embedding model was trained for. If vectors are not normalized, dot product can favour long documents regardless of relevance — the simulator shows this.</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="map">
+    <h2>3. Semantic search ▶</h2>
+    <p class="lead">Support articles as 2-D vectors (real embeddings have hundreds of dimensions, but the geometry works the same). Direction encodes topic. Pick a query, a metric and a filter and see which articles come back.</p>
+    <div class="form">
+      <label><span>Query</span><select id="vs-q"></select></label>
+      <label><span>Metric</span><select id="vs-m"><option value="cos">cosine similarity</option><option value="dot">dot product (not normalized)</option><option value="l2">Euclidean distance</option></select></label>
+      <label><span>Top k <b id="vs-kv"></b></span><input type="range" id="vs-k" min="1" max="8" value="4"></label>
+      <label><span>Metadata filter</span><select id="vs-f"><option value="none">none</option><option value="pre">updated in 2026, pre-filter</option><option value="post">updated in 2026, post-filter</option></select></label>
+    </div>
+    <div class="split"><div id="vs-plot"></div><div class="tablewrap"><table class="hits" id="vs-hits"></table></div></div>
+    <div class="simnote" id="vs-note"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="ann">
+    <h2>4. Approximate nearest neighbours</h2>
+    <p>Exact search compares the query with every vector: fine for 100k vectors, too slow and expensive for 100M at low latency. <b>Approximate nearest neighbour (ANN)</b> indexes trade a little <b>recall</b> (finding, say, 95–99% of the true top-k) for orders of magnitude less work.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Index</th><th>How it works</th><th>Trade-offs</th></tr>
+      <tr><td><b>Flat / exhaustive</b></td><td>Compare with everything</td><td>100% recall; cost grows linearly. Good for small sets, filtered subsets, and as ground truth for measuring recall.</td></tr>
+      <tr><td><b>HNSW</b></td><td>Multi-layer graph: each vector links to its near neighbours; search walks the graph greedily from an entry point</td><td>Excellent recall/latency; memory-hungry (vectors + links in RAM); slower builds. Parameters: M (links per node), efConstruction, efSearch.</td></tr>
+      <tr><td><b>IVF</b></td><td>Cluster vectors (k-means); search only the nearest nprobe clusters</td><td>Less memory than HNSW; recall depends on nprobe; needs training and re-clustering as data shifts.</td></tr>
+      <tr><td><b>Quantization</b> (scalar int8, binary, product quantization)</td><td>Store compressed vectors (4–32× smaller); often rescore the top candidates with full vectors</td><td>Large memory and cost savings with small recall loss; combine with HNSW or IVF.</td></tr>
+      <tr><td><b>DiskANN</b> and disk-based graphs</td><td>Graph index on SSD with compressed vectors in memory</td><td>Billions of vectors at low cost; used by several managed services.</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="hnsw">
+    <h2>5. HNSW search ▶</h2>
+    <p class="lead">300 vectors linked to their nearest neighbours (the bottom layer of an HNSW graph). The search starts at a fixed entry point and greedily follows links toward the query, keeping a candidate list of size ef. Compare its top 10 with exact search.</p>
+    <div class="form">
+      <label><span>Links per node M <b id="hn-mv"></b></span><input type="range" id="hn-m" min="2" max="16" value="6"></label>
+      <label><span>Search list size ef <b id="hn-ev"></b></span><input type="range" id="hn-e" min="10" max="120" step="5" value="20"></label>
+      <label><span>Query <b id="hn-qv"></b></span><input type="range" id="hn-q" min="0" max="19" value="0"></label>
+    </div>
+    <div class="split"><div id="hn-plot"></div><div><div class="kpis" id="hn-kpis" style="grid-template-columns:repeat(2,1fr)"></div><div class="simnote" id="hn-note"></div></div></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="stores">
+    <h2>6. Vector stores on Azure and AWS</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Option</th><th>Good fit</th></tr>
+      <tr><td><b>Azure AI Search</b></td><td>RAG on Azure: vector + keyword (BM25) hybrid search, semantic reranker, filters, integrated vectorization and indexers for Blob, SQL, Cosmos DB</td></tr>
+      <tr><td><b>Azure Cosmos DB</b> (NoSQL / MongoDB vCore vector search), <b>Azure Database for PostgreSQL</b> + pgvector / DiskANN</td><td>Vectors next to the operational data; transactional updates</td></tr>
+      <tr><td><b>Amazon OpenSearch Service / Serverless</b></td><td>AWS equivalent of AI Search: k-NN plus full-text hybrid; backs Bedrock Knowledge Bases</td></tr>
+      <tr><td><b>Aurora / RDS PostgreSQL</b> + pgvector</td><td>Moderate scale, SQL joins and filters, one less system to run</td></tr>
+      <tr><td><b>Amazon S3 Vectors</b>, <b>Bedrock Knowledge Bases</b></td><td>Cheap storage for large, infrequently queried vector sets; managed RAG pipeline</td></tr>
+      <tr><td><b>Databricks Vector Search</b></td><td>Index synced from Delta tables, governed by Unity Catalog</td></tr>
+      <tr><td>Dedicated vector DBs (Pinecone, Qdrant, Weaviate, Milvus)</td><td>Very large scale, advanced features, multi-cloud</td></tr>
+    </table></div>
+    <p>Choose on: hybrid search support, filtering performance, scale and cost model, latency, security (private endpoints, RBAC, per-document permissions), how data is kept in sync, and what your team already operates. For most enterprise RAG on Azure, AI Search is the default; on AWS, OpenSearch or pgvector.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="prod">
+    <h2>7. Production concerns</h2>
+    <ul>
+      <li><b>Metadata</b>: store source, title, URL, section, date, language, tenant and access groups with every vector, for filtering, citations and security trimming.</li>
+      <li><b>Filtering</b>: pre-filtering (restrict, then search) returns k results but can be slow with very selective filters; post-filtering (search, then drop) can return fewer than k. Good engines filter during graph traversal.</li>
+      <li><b>Security trimming</b>: filter by the user’s groups at query time so retrieval never returns documents they can’t open.</li>
+      <li><b>Freshness</b>: incremental indexing on document change and deletion (CDC from the source, change feeds, indexer schedules); re-embed changed chunks only.</li>
+      <li><b>Cost</b>: memory ≈ vectors × dimensions × 4 bytes (float32) plus graph overhead. 10M chunks × 1,536 dims ≈ 61 GB before quantization. Fewer dimensions or int8/binary quantization cut this sharply.</li>
+      <li><b>Model changes</b>: version the embedding model in the index name, build the new index side by side, switch with an alias, then drop the old one.</li>
+      <li><b>Measure recall</b>: compare ANN results with exact search on a sample of queries; tune ef / nprobe until recall@k meets your target.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Interview Q&amp;A</h2>
+    <details><summary>What is an embedding?</summary>A dense vector representation of text (or other data) produced by a model trained so that semantically similar inputs have nearby vectors. It lets you search by meaning with nearest-neighbour search instead of keyword overlap.</details>
+    <details><summary>Cosine similarity vs dot product?</summary>Cosine measures only the angle; dot product also grows with vector length. For normalized vectors they produce identical rankings, and dot product is cheaper. For unnormalized vectors dot product favours long vectors, which can push generic documents to the top. Use what the embedding model was trained with.</details>
+    <details><summary>How does HNSW work and what do M and ef control?</summary>HNSW builds a layered proximity graph: upper layers have few nodes with long links for coarse navigation, the bottom layer contains every vector linked to its nearest neighbours. A search descends the layers greedily, then explores the bottom layer with a candidate list of size efSearch. M (links per node) and efConstruction raise graph quality and memory; efSearch raises recall and latency per query.</details>
+    <details><summary>Your vector search misses obvious results for product codes. Why?</summary>Embeddings capture meaning, not exact tokens; “ERR-4012” and “ERR-4021” look almost identical to an embedding model. Add keyword search (BM25) and combine scores (hybrid search with reciprocal rank fusion), and put identifiers into filterable metadata fields.</details>
+    <details><summary>How do you handle document permissions in vector search?</summary>Store access-control metadata (groups, tenant) with every chunk and filter at query time using the caller’s identity, ideally as a pre-filter in the engine. Never rely on the LLM to hide content it has been given. Keep ACLs in sync with the source system.</details>
+    <details><summary>How much memory does a vector index need?</summary>Roughly number of vectors × dimensions × bytes per value, plus index overhead (HNSW links add tens of percent). 10M × 1,536 × 4 bytes ≈ 61 GB. Reduce with lower-dimensional or Matryoshka embeddings, int8 (4×) or binary (32×) quantization with rescoring, or disk-based indexes.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const rad = d => d * Math.PI / 180;
+  const V = (deg, r) => [Math.cos(rad(deg)) * r, Math.sin(rad(deg)) * r];
+  // ---------- semantic map ----------
+  const DOCS = [
+    ['Why was I charged twice?', 'billing', 14, 0.8, 2026], ['Update your payment card', 'billing', 28, 0.7, 2025], ['Download invoices as PDF', 'billing', 6, 0.75, 2026], ['Refund policy', 'billing', 40, 0.85, 2024], ['Billing FAQ (all topics, very long)', 'billing', 22, 1.6, 2023], ['Change billing currency', 'billing', 33, 0.6, 2026],
+    ['Track your parcel', 'shipping', 100, 0.8, 2026], ['Parcel marked delivered but not received', 'shipping', 114, 0.75, 2025], ['Delivery times by country', 'shipping', 92, 0.7, 2024], ['Late delivery compensation', 'shipping', 76, 0.8, 2026], ['Change delivery address', 'shipping', 124, 0.65, 2025],
+    ['Reset your password', 'account', 200, 0.8, 2026], ['Enable two-factor authentication', 'account', 214, 0.75, 2025], ['Locked out after failed logins', 'account', 190, 0.7, 2024], ['Delete your account', 'account', 226, 0.65, 2026], ['Sign in with Microsoft or Google', 'account', 206, 0.6, 2023],
+    ['Export reports to Excel', 'product', 290, 0.8, 2026], ['Create a dashboard', 'product', 304, 0.75, 2025], ['Share a report with your team', 'product', 280, 0.7, 2024], ['API rate limits', 'product', 316, 0.7, 2026], ['Keyboard shortcuts', 'product', 296, 0.55, 2023]
+  ].map(([t, cat, deg, r, year], i) => ({ i, t, cat, v: V(deg, r), year }));
+  const QUERIES = [
+    ['I was billed two times this month', 18, 0.7], ['My package never showed up', 110, 0.7], ['I forgot my login', 198, 0.7], ['Can I get my data into a spreadsheet?', 292, 0.7], ['Refund because my order arrived late', 58, 0.7]
+  ].map(([t, deg, r]) => ({ t, v: V(deg, r) }));
+  const COL = { billing: '#d97706', shipping: '#2563eb', account: '#db2777', product: '#059669' };
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1], norm = a => Math.hypot(a[0], a[1]);
+  const score = (m, q, d) => m === 'cos' ? dot(q, d) / norm(q) / norm(d) : m === 'dot' ? dot(q, d) : -Math.hypot(q[0] - d[0], q[1] - d[1]);
+  function search(qi, m, k, filter) {
+    const q = QUERIES[qi].v;
+    let pool = DOCS.map(d => ({ d, s: score(m, q, d.v) }));
+    const keep = x => x.d.year === 2026;
+    if (filter === 'pre') pool = pool.filter(keep);
+    pool.sort((a, b) => b.s - a.s);
+    let top = pool.slice(0, k);
+    if (filter === 'post') top = top.map(x => Object.assign({}, x, { dropped: !keep(x) }));
+    return top;
+  }
+  $('vs-q').innerHTML = QUERIES.map((q, i) => '<option value="' + i + '">“' + q.t + '”</option>').join('');
+  function drawMap() {
+    const qi = +$('vs-q').value || 0, m = $('vs-m').value || 'cos', k = +$('vs-k').value || 4, f = $('vs-f').value || 'none';
+    $('vs-kv').textContent = k;
+    const top = search(qi, m, k, f), ids = new Set(top.filter(x => !x.dropped).map(x => x.d.i));
+    const W = 340, S = 98, X = v => W / 2 + v[0] * S, Y = v => W / 2 - v[1] * S, q = QUERIES[qi].v;
+    $('vs-plot').innerHTML = '<svg viewBox="0 0 ' + W + ' ' + W + '">' +
+      '<line x1="0" y1="' + W / 2 + '" x2="' + W + '" y2="' + W / 2 + '" stroke="var(--border)"/><line x1="' + W / 2 + '" y1="0" x2="' + W / 2 + '" y2="' + W + '" stroke="var(--border)"/>' +
+      (m !== 'l2' ? '<line x1="' + W / 2 + '" y1="' + W / 2 + '" x2="' + X([q[0] * 2.3, q[1] * 2.3]) + '" y2="' + Y([q[0] * 2.3, q[1] * 2.3]) + '" stroke="var(--text)" stroke-dasharray="3 3"/>' : '') +
+      DOCS.map(d => '<circle cx="' + X(d.v) + '" cy="' + Y(d.v) + '" r="' + (ids.has(d.i) ? 7 : 4.5) + '" fill="' + COL[d.cat] + '" opacity="' + (f !== 'none' && d.year !== 2026 ? .3 : 1) + '" stroke="' + (ids.has(d.i) ? 'var(--text)' : 'none') + '" stroke-width="2"/>').join('') +
+      '<rect x="' + (X(q) - 6) + '" y="' + (Y(q) - 6) + '" width="12" height="12" fill="var(--text)" transform="rotate(45 ' + X(q) + ' ' + Y(q) + ')"/>' +
+      Object.entries(COL).map(([c, col], i) => '<text x="8" y="' + (14 + i * 12) + '" style="fill:' + col + '">● ' + c + '</text>').join('') + '<text x="' + (W - 70) + '" y="14">◆ query</text></svg>';
+    $('vs-hits').innerHTML = '<tr><th>#</th><th>Article</th><th>Year</th><th>' + (m === 'l2' ? 'Distance' : 'Score') + '</th></tr>' + top.map((x, i) => '<tr class="' + (x.dropped ? 'miss' : '') + '"><td>' + (i + 1) + '</td><td><span style="color:' + COL[x.d.cat] + '">●</span> ' + esc(x.d.t) + '</td><td>' + x.d.year + '</td><td>' + (m === 'l2' ? (-x.s).toFixed(2) : x.s.toFixed(2)) + '</td></tr>').join('');
+    const got = top.filter(x => !x.dropped).length, faq = top.findIndex(x => x.d.i === 4);
+    $('vs-note').innerHTML = (m === 'dot' && faq >= 0 && faq < 2 ? 'The long, generic “Billing FAQ” has a large vector and wins on dot product for any billing-like query. Normalize vectors (or use cosine) so length doesn’t beat relevance. ' : '') +
+      (m === 'l2' ? 'Euclidean distance on unnormalized vectors also depends on length: short and long vectors in the same direction are far apart. ' : '') +
+      (qi === 4 ? 'This query mixes two topics, so results come from both billing and shipping: the query vector points between the clusters. ' : '') +
+      (f === 'post' ? 'Post-filtering took the top ' + k + ' and then removed older articles: only ' + got + ' of ' + k + ' results are left. ' : f === 'pre' ? 'Pre-filtering searched only 2026 articles, so all ' + got + ' results satisfy the filter. ' : '') +
+      (m === 'cos' && f === 'none' ? 'Cosine similarity compares directions only: the nearest articles in angle are returned whatever their length.' : '');
+    return top;
+  }
+  ['vs-q', 'vs-m', 'vs-k', 'vs-f'].forEach(id => $(id).oninput = $(id).onchange = drawMap);
+  drawMap();
+
+  // ---------- HNSW-style graph search ----------
+  let s0 = 11; const rnd = () => { s0 = (s0 * 1664525 + 1013904223) % 4294967296; return s0 / 4294967296; };
+  const PTS = [];
+  const centers = [[0.25, 0.3], [0.7, 0.25], [0.5, 0.7], [0.2, 0.8], [0.85, 0.75]];
+  for (let i = 0; i < 300; i++) { const c = centers[i % 5]; const a = rnd() * 6.283, r = Math.sqrt(rnd()) * 0.17 + (i % 7 === 0 ? rnd() * 0.25 : 0); PTS.push([Math.min(0.98, Math.max(0.02, c[0] + Math.cos(a) * r)), Math.min(0.98, Math.max(0.02, c[1] + Math.sin(a) * r))]); }
+  const QS = []; for (let i = 0; i < 20; i++) QS.push([0.05 + rnd() * 0.9, 0.05 + rnd() * 0.9]);
+  const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const graphs = {};
+  function graph(M) {
+    if (graphs[M]) return graphs[M];
+    const nb = PTS.map(() => new Set());
+    PTS.forEach((p, i) => { PTS.map((q, j) => [j, dist(p, q)]).filter(x => x[0] !== i).sort((a, b) => a[1] - b[1]).slice(0, M).forEach(([j]) => { nb[i].add(j); nb[j].add(i); }); });
+    return (graphs[M] = nb.map(s => [...s]));
+  }
+  const ENTRY = 0;
+  function annSearch(q, M, ef, k) {
+    const g = graph(M), visited = new Set([ENTRY]);
+    let comps = 1;
+    const d0 = dist(PTS[ENTRY], q);
+    let cand = [[d0, ENTRY]], res = [[d0, ENTRY]];
+    while (cand.length) {
+      cand.sort((a, b) => a[0] - b[0]);
+      const [dc, c] = cand.shift();
+      const worst = res[res.length - 1][0];
+      if (res.length >= ef && dc > worst) break;
+      for (const n of g[c]) {
+        if (visited.has(n)) continue;
+        visited.add(n); comps++;
+        const dn = dist(PTS[n], q);
+        if (res.length < ef || dn < res[res.length - 1][0]) {
+          cand.push([dn, n]); res.push([dn, n]); res.sort((a, b) => a[0] - b[0]); if (res.length > ef) res.pop();
+        }
+      }
+    }
+    return { ids: res.slice(0, k).map(x => x[1]), visited: [...visited], comps };
+  }
+  function exact(q, k) { return PTS.map((p, i) => [dist(p, q), i]).sort((a, b) => a[0] - b[0]).slice(0, k).map(x => x[1]); }
+  function recallAt(M, ef, qi) { const q = QS[qi], r = annSearch(q, M, ef, 10), t = new Set(exact(q, 10)); return { recall: r.ids.filter(i => t.has(i)).length / 10, comps: r.comps, r, truth: t }; }
+  function avg(M, ef) { let rs = 0, cs = 0; QS.forEach((_, i) => { const x = recallAt(M, ef, i); rs += x.recall; cs += x.comps; }); return { recall: rs / QS.length, comps: cs / QS.length }; }
+  function drawHnsw() {
+    const M = +$('hn-m').value || 6, ef = +$('hn-e').value || 20, qi = +$('hn-q').value || 0;
+    $('hn-mv').textContent = M; $('hn-ev').textContent = ef; $('hn-qv').textContent = qi + 1;
+    const x = recallAt(M, ef, qi), a = avg(M, ef), g = graph(M), q = QS[qi], vis = new Set(x.r.visited), found = new Set(x.r.ids);
+    const W = 340, X = v => 10 + v * (W - 20);
+    let edges = '';
+    x.r.visited.forEach(i => g[i].forEach(j => { if (vis.has(j) && i < j) edges += 'M' + X(PTS[i][0]).toFixed(1) + ' ' + X(PTS[i][1]).toFixed(1) + 'L' + X(PTS[j][0]).toFixed(1) + ' ' + X(PTS[j][1]).toFixed(1); }));
+    $('hn-plot').innerHTML = '<svg viewBox="0 0 ' + W + ' ' + W + '"><path d="' + edges + '" stroke="var(--c)" stroke-opacity=".25" fill="none"/>' +
+      PTS.map((p, i) => '<circle cx="' + X(p[0]).toFixed(1) + '" cy="' + X(p[1]).toFixed(1) + '" r="' + (found.has(i) || x.truth.has(i) ? 4.5 : 2.2) + '" fill="' + (found.has(i) ? 'var(--c)' : x.truth.has(i) ? 'var(--bad)' : vis.has(i) ? 'var(--warn)' : 'var(--idle)') + '"/>').join('') +
+      '<circle cx="' + X(PTS[ENTRY][0]) + '" cy="' + X(PTS[ENTRY][1]) + '" r="6" fill="none" stroke="var(--text)" stroke-width="1.5"/>' +
+      '<rect x="' + (X(q[0]) - 5) + '" y="' + (X(q[1]) - 5) + '" width="10" height="10" fill="var(--text)" transform="rotate(45 ' + X(q[0]) + ' ' + X(q[1]) + ')"/>' +
+      '<text x="6" y="12">◆ query ○ entry  <tspan style="fill:var(--warn)">● visited</tspan>  <tspan style="fill:var(--c)">● found</tspan>  <tspan style="fill:var(--bad)">● missed</tspan></text></svg>';
+    $('hn-kpis').innerHTML =
+      '<div class="kpi"><small>Recall@10 (this query)</small><b>' + (x.recall * 100).toFixed(0) + '%</b></div>' +
+      '<div class="kpi"><small>Distance computations</small><b>' + x.comps + '</b><i>exact search: 300</i></div>' +
+      '<div class="kpi"><small>Average recall@10, 20 queries</small><b>' + (a.recall * 100).toFixed(0) + '%</b></div>' +
+      '<div class="kpi"><small>Average work, 20 queries</small><b>' + a.comps.toFixed(0) + '</b><i>' + (a.comps / 3).toFixed(0) + '% of exact</i></div>';
+    $('hn-note').innerHTML = a.recall < 0.85 ? (M <= 3 ? 'With very few links the graph falls apart into islands: the search can’t reach the query’s neighbourhood. Raise M.' : 'The candidate list is too small: the search stops at a local optimum and misses true neighbours (red). Raise ef.') :
+      a.recall > 0.98 && a.comps > 200 ? 'Near-perfect recall, but the search now touches most of the graph: at this size exact search would be as cheap. ANN pays off at millions of vectors.' :
+      'Good trade-off: high recall while computing distances to only part of the data. In production you tune efSearch until recall@k on a sample of queries meets your target, then watch latency.';
+    return { x, a };
+  }
+  ['hn-m', 'hn-e', 'hn-q'].forEach(id => $(id).oninput = drawHnsw);
+  drawHnsw();
+
+  window.__vecSim = { search, annSearch, exact, avg, recallAt, DOCS, QUERIES };
+})();
+</script>
+</body>
+</html>

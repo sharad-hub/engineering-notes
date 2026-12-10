@@ -230,6 +230,31 @@ COURSES = [
                   'Build reliable incremental pipelines: CDC, backfills, orchestration, data quality', 'Design lakehouse platforms on Azure and AWS'],
         'upcoming': [],
     },
+    {
+        'id': 'ai', 'dir': 'ai', 'title': 'AI Engineering', 'icon': '🤖', 'abbr': 'AI',
+        'desc': 'Build production AI applications: how LLMs work, ML fundamentals, prompting and structured output, embeddings '
+                'and vector search, RAG, tool calling and agents, evaluation, guardrails and security, cost and latency, LLMOps, '
+                'Azure AI Foundry and AWS Bedrock, fine-tuning and self-hosting. Simulators in every lesson.',
+        'lessons': [
+            ('14-ai-ml/llm-fundamentals.html', '01-llm-fundamentals.html', 'How LLMs work'),
+            ('14-ai-ml/ml-fundamentals.html', '02-ml-fundamentals.html', 'ML fundamentals for AI engineers'),
+            ('14-ai-ml/prompt-engineering.html', '03-prompt-engineering.html', 'Prompt engineering & structured output'),
+            ('14-ai-ml/embeddings-vector-search.html', '04-embeddings-vector-search.html', 'Embeddings & vector search'),
+            ('14-ai-ml/rag-pipeline-chunking.html', '05-rag-pipeline-chunking.html', 'RAG pipeline & chunking'),
+            ('14-ai-ml/hybrid-search-reranking.html', '06-hybrid-search-reranking.html', 'Hybrid search & reranking'),
+            ('14-ai-ml/advanced-rag.html', '07-advanced-rag.html', 'Advanced RAG patterns'),
+            ('14-ai-ml/tool-calling.html', '08-tool-calling.html', 'Tool calling & structured actions'),
+        ],
+        'chapters': [('Foundations', 1), ('RAG', 5), ('Agents', 8)],
+        'learn': ['Explain tokens, attention, context windows, KV cache and sampling', 'Pick the right metric and threshold for a model',
+                  'Write prompts that pass a test set and return valid JSON every time', 'Choose embeddings, similarity metrics and ANN indexes',
+                  'Build RAG with hybrid search, reranking and citations', 'Design tool-calling agents that are safe and debuggable',
+                  'Evaluate, secure, monitor and cost-optimize LLM applications', 'Choose between prompting, RAG, fine-tuning and self-hosting'],
+        'upcoming': [
+                     'AI agents & orchestration', 'Agent frameworks & MCP', 'Evaluating LLM applications', 'Guardrails & AI security',
+                     'Cost & latency optimization', 'LLMOps & observability', 'Azure AI Foundry & AWS Bedrock', 'Fine-tuning vs RAG vs prompting',
+                     'Self-hosting & inference', 'MLOps: MLflow, registry & drift', 'AI system design', 'AI engineering scenarios'],
+    },
 ]
 
 HEAD_SCRIPT = ("<script>(function(){var d=document.documentElement,s;try{s=window.localStorage;"

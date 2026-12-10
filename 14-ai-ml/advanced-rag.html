@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Advanced RAG Patterns: Query Rewriting, HyDE, Decomposition, Contextual Retrieval, GraphRAG, Agentic RAG, Text-to-SQL</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0d9488; --c-soft: #ccfbf1; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #042f2e; } }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+  .opts2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 6px 12px; margin: 10px 0; }
+  .opts2 label { display: flex; gap: 8px; align-items: flex-start; font-size: .84rem; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; background: var(--card); cursor: pointer; }
+  .opts2 label small { display: block; color: var(--muted); font-size: .74rem; }
+  .trace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
+  .tr { border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; background: var(--bg); font-size: .82rem; }
+  .tr h4 { margin: 0 0 6px; font-size: .86rem; }
+  .tr .st { font-size: .7rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-top: 6px; }
+  .tr .ans { margin-top: 4px; padding: 6px 8px; border-radius: 6px; }
+  .tr .ans.bad { background: var(--bad-soft); } .tr .ans.good { background: var(--ok-soft); }
+  .tr ul { margin: 2px 0 0; padding-left: 18px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .q { font-weight: 600; } .hist { color: var(--muted); font-size: .8rem; }
+  @media (max-width: 860px) { .trace { grid-template-columns: 1fr; } .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#0d9488">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← AI &amp; ML topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🕸️ Advanced RAG patterns</h1>
+    <p>Part 7 of the AI Engineering series. What to do when basic retrieve-then-generate is not enough: follow-up questions, vocabulary mismatch, multi-hop questions, chunks without context, stale versions, “summarize everything” questions and numeric questions over structured data. Query rewriting, HyDE, decomposition, contextual retrieval, self-query filters, GraphRAG, agentic RAG and text-to-SQL — and a RAG failure doctor that shows which fix each failure needs and what it costs</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#fail">1. How basic RAG fails</a>
+    <a href="#query">2. Query-side techniques</a>
+    <a href="#index">3. Index-side techniques</a>
+    <a href="#sim">4. RAG failure doctor ▶</a>
+    <a href="#graph">5. GraphRAG</a>
+    <a href="#agentic">6. Agentic RAG and routing</a>
+    <a href="#sql">7. Structured data</a>
+    <a href="#qa">8. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="fail">
+    <h2>1. How basic RAG fails</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Failure</th><th>Example</th><th>Fix</th></tr>
+      <tr><td>Follow-up depends on history</td><td>“And for contractors?”</td><td>Condense the conversation into a standalone query</td></tr>
+      <tr><td>Vocabulary mismatch</td><td>User says “home internet”, docs say “broadband contribution”</td><td>Multi-query, HyDE, synonyms, hybrid search</td></tr>
+      <tr><td>Multi-hop</td><td>“Who owns the service that caused the March outage?”</td><td>Decompose into steps, iterative / agentic retrieval</td></tr>
+      <tr><td>Chunk lacks context</td><td>“Revenue grew 12%” — which company, which year?</td><td>Contextual chunk headers, parent–child</td></tr>
+      <tr><td>Wrong version or scope</td><td>2023 policy returned for a 2026 question</td><td>Metadata filters extracted from the query, recency boost</td></tr>
+      <tr><td>Global questions</td><td>“Main themes in this year’s complaints?”</td><td>GraphRAG / hierarchical summaries, map-reduce</td></tr>
+      <tr><td>Aggregations over data</td><td>“How many orders over $500 in May?”</td><td>Route to text-to-SQL or an API tool</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="query">
+    <h2>2. Query-side techniques</h2>
+    <ul>
+      <li><b>Conversation condensing</b>: a small LLM call rewrites the latest message plus history into a self-contained query (“Are contractors eligible for the remote-work equipment allowance?”). Essential for any chat-based RAG.</li>
+      <li><b>Multi-query</b>: generate 3–5 paraphrases, retrieve for each, fuse the results (RRF). Improves recall for vague or oddly worded questions.</li>
+      <li><b>HyDE</b> (hypothetical document embeddings): ask the LLM to write a plausible answer, embed <i>that</i>, and search with it; the fake answer uses document-like vocabulary.</li>
+      <li><b>Decomposition</b>: split a complex question into sub-questions, answer each with retrieval, then combine. <b>Step-back</b> prompting asks a more general question first to retrieve background.</li>
+      <li><b>Self-query</b>: extract filters from the question (“2026”, “Germany”, “HR policies”) into structured metadata filters.</li>
+    </ul>
+    <p>Each technique adds at least one LLM call and latency. Apply them when evaluation shows the failure, or behind a router.</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="index">
+    <h2>3. Index-side techniques</h2>
+    <ul>
+      <li><b>Contextual retrieval</b>: at ingestion, prepend each chunk with a short LLM-generated context (“From Contoso’s FY2025 annual report, section on European revenue…”) before embedding and keyword indexing. Large recall gains for chunks full of pronouns; ingestion cost only (prompt caching makes it cheap).</li>
+      <li><b>Parent–child and sentence-window</b> retrieval: match small units, return their surrounding section.</li>
+      <li><b>Summaries and hypothetical questions</b>: index a summary or “questions this chunk answers” alongside the chunk.</li>
+      <li><b>Rich metadata</b>: document type, product, region, version, effective date, owner — enables filters and recency.</li>
+      <li><b>Deduplication and versioning</b>: keep only current versions in the default index, or mark superseded documents.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="sim">
+    <h2>4. RAG failure doctor ▶</h2>
+    <p class="lead">Seven questions that basic RAG gets wrong. Pick one, read the trace, then switch on techniques until it is answered correctly. The KPIs show how many failure types you fix across all traffic and what the techniques cost — and what a router saves.</p>
+    <div class="tabs" id="rd-tabs"></div>
+    <div class="opts2" id="rd-opts"></div>
+    <div class="kpis" id="rd-kpis"></div>
+    <div class="trace" id="rd-trace"></div>
+    <div class="simnote" id="rd-note"></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="graph">
+    <h2>5. GraphRAG</h2>
+    <p>Top-k retrieval answers “local” questions about a few passages. It can’t answer “What are the main themes?” or “How are these suppliers connected?” because no single chunk holds the answer.</p>
+    <ul>
+      <li><b>Ingestion</b>: an LLM extracts entities and relationships from every chunk into a knowledge graph; community detection groups related entities; the LLM writes summaries for each community at several levels.</li>
+      <li><b>Local search</b>: start from entities in the question, walk relationships, gather connected facts — good for multi-hop questions about entities.</li>
+      <li><b>Global search</b>: map-reduce over community summaries to answer corpus-wide questions.</li>
+      <li><b>Trade-offs</b>: expensive ingestion (LLM calls over the whole corpus), harder updates, and only worth it when relationship or global questions are common. Microsoft GraphRAG, LightRAG and graph databases (Neo4j, Cosmos DB for Apache Gremlin, Neptune) are common building blocks.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="agentic">
+    <h2>6. Agentic RAG and routing</h2>
+    <ul>
+      <li><b>Router</b>: a cheap classifier or small LLM decides per question: answer directly, retrieve from which index, call SQL, or ask a clarifying question. Most traffic takes the cheap path.</li>
+      <li><b>Retrieval as a tool</b>: the LLM calls <code>search(query, filters)</code> itself, can search again with a refined query, and stops when it has enough — handles multi-hop questions naturally (covered further in the agents lessons).</li>
+      <li><b>Corrective / self-reflective RAG</b>: grade retrieved chunks for relevance before generating; if they are poor, rewrite the query or fall back to another source; check that the answer is supported by the sources.</li>
+      <li><b>Costs</b>: every loop adds LLM calls and seconds of latency, and makes behaviour less predictable. Cap iterations, log every step, and evaluate end to end.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="sql">
+    <h2>7. Structured data</h2>
+    <p>Counting, summing and filtering over tables should not go through embeddings. Route such questions to <b>text-to-SQL</b> (the LLM writes a query against a described schema, run with a read-only account, results summarized), or better, to a <b>semantic layer</b> or metrics API with governed definitions (“revenue”, “active customer”). Validate generated SQL (allow-listed tables, row limits, timeouts), show the query to the user, and evaluate on questions with known answers. Platforms such as Databricks Genie, Fabric data agents and Amazon Q in QuickSight package this pattern.</p>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Interview Q&amp;A</h2>
+    <details><summary>How do you handle follow-up questions in a RAG chatbot?</summary>Before retrieval, condense the latest user message and the relevant history into a standalone query with a small, fast model, and retrieve with that. Keep the original conversation for the final answer. Without condensing, “what about contractors?” retrieves nothing useful.</details>
+    <details><summary>What is HyDE and when does it help?</summary>Hypothetical document embeddings: the LLM writes a short hypothetical answer, which is embedded and used as the search vector. It helps when user wording differs from document wording or queries are very short. It adds an LLM call, and if the hypothetical answer is wrong in a misleading way it can retrieve the wrong documents, so combine with the original query.</details>
+    <details><summary>What is contextual retrieval?</summary>Enriching each chunk at ingestion with a short description of its place in the document (title, section, entity, period) generated by an LLM, then embedding and keyword-indexing the enriched text. Chunks that say “it grew 12%” become findable for “Contoso revenue growth 2025”. Costs are at ingestion, not per query.</details>
+    <details><summary>When would you use GraphRAG?</summary>When users ask global questions across the corpus (themes, trends) or multi-hop questions about relationships between entities (people, systems, suppliers). For ordinary look-up questions, hybrid search with reranking is cheaper and simpler; GraphRAG’s ingestion cost and update complexity must pay off.</details>
+    <details><summary>A user asks “total sales in Germany last quarter”. RAG gives a wrong number. Why and what do you do?</summary>Retrieval returns a few text chunks; the LLM can’t aggregate millions of rows and will estimate or pick a number from some report. Route numeric and aggregate questions to a text-to-SQL tool or a governed metrics API, execute the query, and let the LLM explain the result with the query shown.</details>
+    <details><summary>How do you avoid making the pipeline slow and expensive with all these techniques?</summary>Add techniques only where evaluation shows a failure; use a router so simple questions take the basic path; use small models for rewriting and grading; move work to ingestion when possible (contextual retrieval, summaries); cache rewrites and retrievals; and set iteration limits on agentic loops. Track latency and cost per request type.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const TECH = [
+    { k: 'condense', name: 'Condense conversation', d: 'Standalone query from chat history', ms: 300, calls: 1 },
+    { k: 'expand', name: 'Multi-query / HyDE', d: 'Paraphrases or a hypothetical answer', ms: 550, calls: 1 },
+    { k: 'decompose', name: 'Decompose / agentic retrieval', d: 'Sub-questions, search again with what was found', ms: 1800, calls: 3 },
+    { k: 'context', name: 'Contextual chunk headers', d: 'Done at ingestion, no query latency', ms: 0, calls: 0, ingest: true },
+    { k: 'filter', name: 'Self-query filters + recency', d: 'Extract year, region, doc type into filters', ms: 250, calls: 1 },
+    { k: 'graph', name: 'GraphRAG global search', d: 'Community summaries, map-reduce', ms: 2500, calls: 4, ingest: true },
+    { k: 'sql', name: 'Route to text-to-SQL', d: 'Query the database instead of text', ms: 700, calls: 1 }
+  ];
+  const SCEN = [
+    { name: 'Follow-up question', hist: 'Earlier: “Is there an equipment allowance for remote work?” → “Yes, £400 one-off.”', q: 'And for contractors?', need: 'condense',
+      bad: { query: 'And for contractors?', ret: ['Contractor onboarding checklist', 'Contractor invoicing process'], ans: 'Contractors submit invoices monthly through the supplier portal.' },
+      good: { query: 'Are contractors eligible for the remote-work equipment allowance?', ret: ['Travel and Remote Work Policy › 3. Remote work'], ans: 'No. Contractors are not eligible for the equipment allowance; they use their own equipment under their contract [1].' } },
+    { name: 'Vocabulary mismatch', q: 'Can I expense my home internet?', need: 'expand',
+      bad: { query: 'Can I expense my home internet?', ret: ['Expense report how-to', 'Internet usage policy'], ans: 'Expenses must be submitted within 30 days with receipts. Home internet is not mentioned in the sources.' },
+      good: { query: '+ “broadband reimbursement for remote workers”, “monthly internet allowance home office”', ret: ['Remote work › broadband contribution', 'Expense report how-to'], ans: 'Yes, employees get a monthly broadband contribution of £25; no expense claim is needed [1].' } },
+    { name: 'Multi-hop question', q: 'Which team owns the service that caused the March outage?', need: 'decompose',
+      bad: { query: 'Which team owns the service that caused the March outage?', ret: ['Incident review: March 14 outage (root cause: payments-gateway)', 'Outage communication template'], ans: 'The March outage was caused by the payments-gateway service. The sources don’t say which team owns it.' },
+      good: { query: '1) What service caused the March outage? → payments-gateway  2) Who owns payments-gateway?', ret: ['Incident review: March 14 outage', 'Service catalogue: payments-gateway (owner: Team Falcon)'], ans: 'The March 14 outage was caused by payments-gateway [1], which is owned by Team Falcon [2].' } },
+    { name: 'Chunk without context', q: 'How much did Contoso’s European revenue grow in FY2025?', need: 'context',
+      bad: { query: 'Contoso European revenue growth FY2025', ret: ['FY2024 annual report › Europe: “Revenue in the region grew 7%…”', 'Press release: Contoso opens Berlin office'], ans: 'European revenue grew 7%.' },
+      good: { query: 'Contoso European revenue growth FY2025', ret: ['[Context: Contoso FY2025 annual report, Europe segment] “Revenue in the region grew 12%…”'], ans: 'European revenue grew 12% in FY2025 [1].' } },
+    { name: 'Outdated version', q: 'What is the hotel limit in London under the current policy?', need: 'filter',
+      bad: { query: 'hotel limit London', ret: ['Travel policy 2023 › Hotels: London £180', 'Travel policy 2026 › Hotels: London £220'], ans: 'The hotel limit in London is £180 per night.' },
+      good: { query: 'hotel limit London  · filter: status = current, effective ≤ today', ret: ['Travel policy 2026 › Hotels: London £220'], ans: 'Under the current (2026) policy the London hotel limit is £220 per night [1].' } },
+    { name: 'Global question', q: 'What were the main themes in customer complaints this year?', need: 'graph',
+      bad: { query: 'main themes customer complaints', ret: ['Complaint #4411 (late delivery)', 'Complaint #9120 (app login)', 'Complaint #2203 (late delivery)'], ans: 'Customers complained about late delivery and app login problems. (Based on 3 of 4,800 complaints.)' },
+      good: { query: 'global search over community summaries', ret: ['Community: delivery delays (31%)', 'Community: billing errors (22%)', 'Community: app sign-in (18%)', '…'], ans: 'Main themes: delivery delays (31%), billing errors after the March price change (22%), app sign-in problems (18%), and support wait times (11%).' } },
+    { name: 'Aggregate over data', q: 'How many orders over $500 did we get in May?', need: 'sql',
+      bad: { query: 'orders over $500 May', ret: ['Monthly sales summary April', 'Large order approval process'], ans: 'In April there were about 1,200 large orders.' },
+      good: { query: 'SELECT COUNT(*) FROM orders WHERE amount > 500 AND order_date >= \'2026-05-01\' AND order_date < \'2026-06-01\'', ret: ['orders table (read-only, row limit 10,000)'], ans: 'There were 1,347 orders over $500 in May 2026 (query shown).' } }
+  ];
+  const SIMPLE_SHARE = 0.6, BASE_MS = 1200, ROUTER_MS = 150;
+  function stats(on, router) {
+    const solved = SCEN.filter(s => on[s.need]).length;
+    const qt = TECH.filter(t => on[t.k] && !(t.ingest && t.k === 'context'));
+    const share = (1 - SIMPLE_SHARE) / SCEN.length;
+    let ms, calls;
+    if (!router) { ms = BASE_MS + qt.reduce((a, t) => a + t.ms, 0); calls = 1 + qt.reduce((a, t) => a + t.calls, 0); }
+    else {
+      ms = BASE_MS + ROUTER_MS; calls = 1 + 0.3;
+      SCEN.forEach(s => { const t = TECH.find(x => x.k === s.need); if (on[s.need] && !(t.k === 'context')) { ms += share * t.ms; calls += share * t.calls; } });
+    }
+    const ingest = TECH.filter(t => on[t.k] && t.ingest).map(t => t.name);
+    return { solved, ms: Math.round(ms), calls: +calls.toFixed(1), ingest };
+  }
+  let cur = 0;
+  const on = { router: false };
+  $('rd-tabs').innerHTML = SCEN.map((s, i) => '<button data-i="' + i + '"' + (i === 0 ? ' class="on"' : '') + '>' + s.name + '</button>').join('');
+  $('rd-tabs').querySelectorAll('button').forEach(b => b.onclick = () => { cur = +b.dataset.i; $('rd-tabs').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b)); draw(); });
+  $('rd-opts').innerHTML = TECH.map(t => '<label><input type="checkbox" id="rd-' + t.k + '"><span>' + t.name + '<small>' + t.d + (t.ms ? ' · +' + t.ms + ' ms' : '') + '</small></span></label>').join('') +
+    '<label><input type="checkbox" id="rd-router"><span>Router<small>Classify each question, apply only what it needs · +150 ms</small></span></label>';
+  const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  function traceBox(title, t, good) {
+    return '<div class="tr"><h4>' + title + '</h4><div class="st">Search query</div>' + esc(t.query) + '<div class="st">Retrieved</div><ul>' + t.ret.map(r => '<li>' + esc(r) + '</li>').join('') + '</ul><div class="st">Answer</div><div class="ans ' + (good ? 'good' : 'bad') + '">' + esc(t.ans) + '</div></div>';
+  }
+  function draw() {
+    TECH.forEach(t => { on[t.k] = !!$('rd-' + t.k).checked; }); on.router = !!$('rd-router').checked;
+    const s = SCEN[cur], fixed = !!on[s.need], st = stats(on, on.router), need = TECH.find(t => t.k === s.need);
+    $('rd-tabs').querySelectorAll('button').forEach((b, i) => { b.textContent = SCEN[i].name + (on[SCEN[i].need] ? ' ✓' : ''); });
+    $('rd-kpis').innerHTML = '<div class="kpi"><small>Failure types fixed</small><b>' + st.solved + ' / 7</b></div>' +
+      '<div class="kpi"><small>Average latency per question</small><b>' + (st.ms / 1000).toFixed(1) + ' s</b><i>basic RAG: 1.2 s</i></div>' +
+      '<div class="kpi"><small>LLM calls per question</small><b>' + st.calls + '</b><i>basic RAG: 1</i></div>' +
+      '<div class="kpi"><small>Extra ingestion work</small><b>' + (st.ingest.length ? st.ingest.length : 'none') + '</b><i>' + (st.ingest.join(', ') || '—') + '</i></div>';
+    $('rd-trace').innerHTML = '<div style="grid-column:1/-1"><div class="hist">' + esc(s.hist || '') + '</div><div class="q">User: ' + esc(s.q) + '</div></div>' +
+      traceBox('Basic RAG', s.bad, false) + (fixed ? traceBox('With ' + need.name.toLowerCase(), s.good, true) : '<div class="tr"><h4>Your pipeline</h4>Same as basic RAG: the answer is still wrong. Which technique addresses this failure?</div>');
+    const noRouterMs = stats(on, false).ms;
+    $('rd-note').innerHTML = (fixed ? '<b>Fixed.</b> ' : '<b>Still failing.</b> ') + ['Without history the query “and for contractors?” is meaningless to the search engine.', 'The user’s words don’t appear in the document; paraphrases or a hypothetical answer bridge the vocabulary gap.', 'The second fact can only be searched for after the first is known: one retrieval round can’t do it.', 'The right chunk exists but says “the region grew 12%” without naming the year or company, so the FY2024 chunk wins.', 'Both versions are similar; without a filter on current documents the older one can win.', 'Top-k retrieval sees 3 of 4,800 complaints; corpus-wide questions need pre-computed summaries.', 'Counting rows is a database job; text retrieval returns documents about orders, not the count.'][cur] +
+      (st.solved >= 5 && !on.router ? ' With many techniques always on, every simple question pays ' + ((noRouterMs - BASE_MS) / 1000).toFixed(1) + ' s extra: switch on the router.' : '') +
+      (on.router && st.solved >= 5 ? ' The router keeps the 60% of simple questions on the fast path, so average latency stays low.' : '');
+    return { st, fixed };
+  }
+  TECH.forEach(t => $('rd-' + t.k).onchange = draw); $('rd-router').onchange = draw;
+  draw();
+
+  window.__ragDoc = { stats, SCEN, TECH };
+})();
+</script>
+</body>
+</html>

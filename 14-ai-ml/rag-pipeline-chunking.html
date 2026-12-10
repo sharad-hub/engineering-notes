@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RAG Pipeline and Chunking: Ingestion, Parsing, Chunking Strategies, Grounded Prompts and Citations</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #2563eb; --c-soft: #dbeafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #172554; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .pipe { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; align-items: stretch; }
+  .pipe div { flex: 1 1 110px; border: 1px solid var(--c); background: var(--c-soft); border-radius: 10px; padding: 7px 9px; font-size: .78rem; }
+  .pipe div b { display: block; font-size: .84rem; }
+  .pipe .ar { flex: 0 0 auto; border: none; background: none; align-self: center; color: var(--c); font-weight: 700; padding: 0; }
+  .split { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 12px; }
+  .chunks { display: flex; flex-direction: column; gap: 6px; max-height: 560px; overflow: auto; padding-right: 4px; }
+  .chunk { border: 1px solid var(--border); border-left: 5px solid var(--c); border-radius: 8px; padding: 6px 9px; font-size: .76rem; background: var(--bg); white-space: pre-wrap; }
+  .chunk .meta { font-size: .7rem; color: var(--muted); margin-bottom: 2px; white-space: normal; }
+  .chunk mark { background: var(--warn-soft); color: inherit; padding: 0 1px; border-radius: 3px; }
+  .chunk.hit { border-left-color: var(--ok); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  table.qs td { font-size: .8rem; vertical-align: top; }
+  td.ok { color: var(--ok); font-weight: 700; } td.no { color: var(--bad); font-weight: 700; }
+  @media (max-width: 860px) { .split { grid-template-columns: 1fr; } .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#2563eb">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← AI &amp; ML topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>📚 RAG pipeline &amp; chunking</h1>
+    <p>Part 5 of the AI Engineering series. Retrieval-augmented generation end to end: why RAG, the ingestion and query pipelines, parsing real documents, chunking strategies and how they decide whether a question is answerable at all, grounded prompts with citations, and keeping the index fresh and secure. With a chunking lab that tests strategies against real questions</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. Why RAG</a>
+    <a href="#pipeline">2. The two pipelines</a>
+    <a href="#parse">3. Parsing documents</a>
+    <a href="#chunking">4. Chunking strategies</a>
+    <a href="#lab">5. Chunking lab ▶</a>
+    <a href="#prompt">6. Grounded prompts and citations</a>
+    <a href="#ops">7. Keeping the index right</a>
+    <a href="#qa">8. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. Why RAG</h2>
+    <p>An LLM knows only its training data: nothing private, nothing recent, and it may invent what it doesn’t know. <b>Retrieval-augmented generation</b> retrieves relevant passages from your own content at question time and puts them in the prompt, so the model answers from sources you control and can cite them.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Need</th><th>RAG</th><th>Fine-tuning</th><th>Long context (everything in the prompt)</th></tr>
+      <tr><td>Private or changing knowledge</td><td>✅ update the index, live in minutes</td><td>❌ retrain for every change</td><td>⚠️ only if the corpus is small</td></tr>
+      <tr><td>Citations and traceability</td><td>✅ each answer points to sources</td><td>❌</td><td>⚠️ possible, harder</td></tr>
+      <tr><td>Per-user permissions</td><td>✅ filter at retrieval</td><td>❌ knowledge baked into weights</td><td>⚠️ build a prompt per user</td></tr>
+      <tr><td>Style, format, domain behaviour</td><td>⚠️ via prompt</td><td>✅</td><td>⚠️</td></tr>
+      <tr><td>Cost per query</td><td>Low: only top chunks</td><td>Low at inference</td><td>High: whole corpus every call</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="pipeline">
+    <h2>2. The two pipelines</h2>
+    <p><b>Ingestion</b> (offline, on document change):</p>
+    <div class="pipe"><div><b>Load</b>SharePoint, Blob/S3, Confluence, databases</div><span class="ar">→</span><div><b>Parse</b>text, tables, layout, OCR</div><span class="ar">→</span><div><b>Chunk</b>split into retrievable units</div><span class="ar">→</span><div><b>Enrich</b>title, headings, metadata, ACLs</div><span class="ar">→</span><div><b>Embed</b>vector per chunk</div><span class="ar">→</span><div><b>Index</b>vector + keyword + filters</div></div>
+    <p><b>Query</b> (online, per question):</p>
+    <div class="pipe"><div><b>Rewrite</b>standalone query from the conversation</div><span class="ar">→</span><div><b>Retrieve</b>hybrid search, security filter, top 20–50</div><span class="ar">→</span><div><b>Rerank</b>keep the best 3–10</div><span class="ar">→</span><div><b>Assemble</b>prompt with sources and ids</div><span class="ar">→</span><div><b>Generate</b>answer with citations, or “not found”</div></div>
+    <div class="callout info">Most RAG quality problems are retrieval problems: if the right passage is not in the prompt, no model can answer correctly. Evaluate retrieval (recall@k) separately from generation.</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="parse">
+    <h2>3. Parsing documents</h2>
+    <ul>
+      <li><b>PDFs are layout, not text</b>: multi-column pages, headers and footers on every page, tables, scanned images. Naive text extraction mixes columns and flattens tables into unreadable sequences.</li>
+      <li>Use layout-aware parsers: <b>Azure AI Document Intelligence</b> (layout model, outputs Markdown with headings and tables), <b>Amazon Textract</b>, or open-source tools (Unstructured, Docling, PyMuPDF). Convert to Markdown or HTML to keep structure.</li>
+      <li><b>Tables</b>: keep each row together with its header, or convert to sentences (“London: hotel limit £220, meals £60”). Very large tables are often better served from a database via a tool.</li>
+      <li><b>Images and diagrams</b>: describe them with a multimodal model at ingestion, or skip them deliberately.</li>
+      <li><b>Clean</b>: remove boilerplate (navigation, cookie banners, repeated footers), fix hyphenation, normalize whitespace, detect language, drop duplicates and near-duplicates.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="chunking">
+    <h2>4. Chunking strategies</h2>
+    <p>Chunks are the unit of retrieval. Too large: embeddings blur several topics, retrieval is less precise and prompts get expensive. Too small: a chunk lacks the context to be understood or to answer the question. Typical sizes are 200–800 tokens with 10–20% overlap, but the right answer depends on your documents and questions — measure it.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Strategy</th><th>How</th><th>Good for</th></tr>
+      <tr><td><b>Fixed-size</b> with overlap</td><td>Every N tokens, overlap M</td><td>Uniform text; quick baseline. Cuts through sentences, tables and sections.</td></tr>
+      <tr><td><b>Recursive</b></td><td>Split on paragraphs, then sentences, then words, until under the size limit</td><td>General default (LangChain RecursiveCharacterTextSplitter, Azure AI Search text split skill)</td></tr>
+      <tr><td><b>Structure-aware</b></td><td>Split on headings / sections; prefix each chunk with its heading path</td><td>Policies, manuals, wikis, Markdown, HTML</td></tr>
+      <tr><td><b>Semantic</b></td><td>Start a new chunk where embedding similarity between sentences drops</td><td>Long unstructured text with topic shifts; costs embeddings at ingestion</td></tr>
+      <tr><td><b>Parent–child</b> (small-to-big)</td><td>Index small chunks for precise matching, return their parent section to the LLM</td><td>Precise retrieval with enough context to answer</td></tr>
+      <tr><td><b>Contextual chunks</b></td><td>Prepend a short LLM-written summary of where the chunk sits in the document</td><td>Chunks that say “it” or “this policy” without naming it</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="lab">
+    <h2>5. Chunking lab ▶</h2>
+    <p class="lead">A short travel and remote-work policy with headings and a table. Choose a strategy and size; the lab chunks the document and checks whether each test question can be answered from a single retrieved chunk (all the facts it needs, including what section it belongs to, are in the same chunk).</p>
+    <div class="form">
+      <label><span>Strategy</span><select id="ck-s"><option value="fixed">Fixed-size with overlap</option><option value="recursive">Recursive (paragraphs, then sentences)</option><option value="structure" selected>Structure-aware (heading prefix)</option><option value="parent">Parent–child (small chunks, return section)</option></select></label>
+      <label><span>Chunk size (tokens) <b id="ck-zv"></b></span><input type="range" id="ck-z" min="30" max="300" step="10" value="120"></label>
+      <label><span>Overlap (tokens) <b id="ck-ov"></b></span><input type="range" id="ck-o" min="0" max="60" step="5" value="15"></label>
+    </div>
+    <div class="kpis" id="ck-kpis"></div>
+    <div class="split">
+      <div class="chunks" id="ck-chunks"></div>
+      <div><div class="tablewrap"><table class="qs" id="ck-qs"></table></div><div class="simnote" id="ck-note"></div></div>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="prompt">
+    <h2>6. Grounded prompts and citations</h2>
+<pre>[system]
+You answer questions about Contoso HR policies for employees.
+Use ONLY the sources below. Each source has an id in square brackets.
+- Cite the ids you used after each sentence, e.g. [3].
+- If the sources don’t contain the answer, say “I couldn’t find this in the HR policies”
+  and suggest contacting HR. Don’t use outside knowledge.
+- If sources conflict, prefer the most recent and mention the conflict.
+
+[user]
+&lt;sources&gt;
+[1] Travel policy › Hotels (updated 2026-01-10): London: £220 per night …
+[2] Travel policy › Approvals (updated 2026-01-10): Exceptions are approved by …
+&lt;/sources&gt;
+Question: What is the hotel limit in London?</pre>
+    <ul>
+      <li>Give every chunk an id plus title, section and date; the app maps cited ids back to document links.</li>
+      <li>Put the most relevant chunks first (and last): models attend less to the middle of long contexts.</li>
+      <li>Verify citations in code: every cited id must exist; optionally check that cited text supports the claim (a groundedness check).</li>
+      <li>Decide the “no answer” behaviour explicitly and test it: a good RAG system says “I don’t know” for questions outside its sources.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="ops">
+    <h2>7. Keeping the index right</h2>
+    <ul>
+      <li><b>Incremental ingestion</b>: detect new, changed and deleted documents (change feeds, last-modified, webhooks, CDC) and update only their chunks. Deletions are often forgotten — stale chunks keep answering with withdrawn policies.</li>
+      <li><b>Stable ids</b>: chunk id = document id + position (or a content hash) so updates replace instead of duplicating.</li>
+      <li><b>Security trimming</b>: copy ACLs (groups) onto every chunk and filter by the user’s groups at query time; resync when permissions change.</li>
+      <li><b>Metadata</b>: source URL, title, heading path, version, effective date, language, department, document type — for filters, freshness ranking and citations.</li>
+      <li><b>Versioned pipelines</b>: parser, chunker and embedding model versions recorded per chunk; changing any of them means re-indexing, so build a new index and switch with an alias.</li>
+      <li>Managed options: <b>Azure AI Search</b> indexers with integrated vectorization, <b>Azure AI Foundry</b> “on your data”, <b>Amazon Bedrock Knowledge Bases</b> (S3, SharePoint, Confluence connectors), Databricks Vector Search on Delta tables.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Interview Q&amp;A</h2>
+    <details><summary>Walk me through a RAG pipeline.</summary>Ingestion: load documents from sources, parse with a layout-aware parser, clean, chunk (structure-aware with overlap), enrich with metadata and ACLs, embed, and index in a store that supports vector and keyword search. Query: rewrite the user question into a standalone query, run hybrid retrieval with security filters, rerank, assemble a prompt with numbered sources and rules to cite and say “I don’t know”, generate, then validate citations and log everything for evaluation.</details>
+    <details><summary>How do you choose chunk size?</summary>Start from document structure (sections, paragraphs) with a size around 300–800 tokens and 10–20% overlap, then measure: build a set of real questions with the passages that answer them and compare retrieval recall@k and answer quality for several sizes and strategies. Smaller chunks match precisely but lose context; parent–child retrieval gets both.</details>
+    <details><summary>The answer is in the documents but the bot says it can’t find it. What do you check?</summary>Whether the document was ingested and parsed correctly (tables, scanned pages), whether the relevant text ended up split across chunks or without its heading, whether the user has permission, whether retrieval ranks it in the top k (keyword vs vector mismatch, e.g. codes or synonyms), and whether it was cut by the context budget or reranker. Trace the question through each stage.</details>
+    <details><summary>When is RAG the wrong choice?</summary>When the knowledge is small and stable enough to fit in the prompt; when the task is about behaviour or format rather than knowledge (fine-tune or prompt); when answers require aggregations over structured data (use SQL or an analytics tool); and when questions are global (“main themes across all documents”), which need summarization or graph-based approaches rather than top-k retrieval.</details>
+    <details><summary>How do you handle tables in RAG?</summary>Parse them with a layout-aware parser into Markdown or HTML, keep rows with their headers (or convert rows to sentences), avoid chunk boundaries inside a table, and for large numeric tables expose the data through a SQL or API tool instead of retrieval.</details>
+    <details><summary>How do you keep a RAG index in sync with SharePoint?</summary>Use change notifications or delta queries to detect added, changed and deleted files; re-parse and re-chunk only those documents using stable chunk ids; delete chunks of removed documents; copy and refresh permissions on each chunk; and monitor index freshness (age of newest change processed) as an SLO.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const tok = s => Math.max(1, Math.round(s.length / 4));
+  // document as sections of paragraphs
+  const DOC = [
+    { h: 'Contoso Travel and Remote Work Policy', p: ['This policy applies to all employees and contractors of Contoso Ltd from 1 January 2026. It replaces the 2023 policy.'] },
+    { h: '1. Booking travel', p: ['All business travel must be booked through the Contoso travel portal at least 14 days in advance. Economy class is required for flights under 6 hours; premium economy is allowed for longer flights.', 'Trips that are booked late without a business reason will not be reimbursed in full. Managers can approve late bookings for customer emergencies.'] },
+    { h: '2. Hotels and meals', p: ['Nightly hotel limits and daily meal allowances depend on the city.', 'City | Hotel per night | Meals per day\nLondon | £220 | £60\nNew York | $310 | $85\nBerlin | €170 | €50\nOther cities | £140 | £45', 'Receipts are required for all hotel stays. Meal allowances are paid per day without receipts.'] },
+    { h: '3. Remote work', p: ['Full-time employees may work remotely for up to 3 days per week, agreed with their manager. Team days are set by each department.', 'Employees receive a one-off equipment allowance of £400 for a desk, chair or monitor, and a monthly broadband contribution of £25.', 'Contractors are not eligible for these allowances. They use their own equipment under their contract terms.'] },
+    { h: '4. Exceptions', p: ['Exceptions to this policy must be requested in writing. Exceptions are approved by the HR Business Partner of the employee’s department, after the line manager has agreed.'] }
+  ];
+  const QUESTIONS = [
+    { q: 'How many days per week can full-time employees work remotely?', needs: ['Remote work', 'up to 3 days per week'] },
+    { q: 'What is the hotel limit in London?', needs: ['Hotel per night', 'London | £220'] },
+    { q: 'Do contractors get the equipment allowance?', needs: ['equipment allowance of £400', 'Contractors are not eligible'] },
+    { q: 'Who approves exceptions?', needs: ['Exceptions', 'HR Business Partner'] },
+    { q: 'Is premium economy allowed on a 9-hour flight?', needs: ['premium economy is allowed for longer flights', 'Economy class is required for flights under 6 hours'] }
+  ];
+  const sentences = t => t.match(/[^.!?\n]+(?:[.!?]+|\n|$)/g).map(s => s.replace(/^\s+/, '')).filter(Boolean);
+  function chunk(strategy, size, overlap) {
+    const maxC = size * 4, ovC = Math.min(overlap * 4, maxC - 20);
+    const out = [];
+    if (strategy === 'fixed') {
+      const full = DOC.map(s => s.h + '\n' + s.p.join('\n')).join('\n\n');
+      for (let i = 0; i < full.length; i += maxC - ovC) { out.push({ text: full.slice(i, i + maxC) }); if (i + maxC >= full.length) break; }
+      return out;
+    }
+    if (strategy === 'recursive') {
+      let cur = '';
+      const units = [];
+      DOC.forEach(s => { units.push(s.h); s.p.forEach(p => { if (p.length <= maxC) units.push(p); else sentences(p).forEach(x => units.push(x)); }); });
+      units.forEach(u => {
+        if (cur && (cur + '\n' + u).length > maxC) { out.push({ text: cur }); const tail = ovC ? cur.slice(-ovC) : ''; cur = (tail ? tail + '\n' : '') + u; }
+        else cur = cur ? cur + '\n' + u : u;
+      });
+      if (cur) out.push({ text: cur });
+      return out;
+    }
+    if (strategy === 'structure') {
+      DOC.forEach(s => {
+        const prefix = (s.h === DOC[0].h ? '' : DOC[0].h + ' › ') + s.h + '\n';
+        let cur = '';
+        const units = []; s.p.forEach(p => { if (p.length + prefix.length <= maxC || p.includes('|')) units.push(p); else sentences(p).forEach(x => units.push(x)); });
+        units.forEach(u => {
+          if (cur && (prefix + cur + '\n' + u).length > maxC) { out.push({ text: prefix + cur, section: s.h }); cur = u; }
+          else cur = cur ? cur + '\n' + u : u;
+        });
+        if (cur) out.push({ text: prefix + cur, section: s.h });
+      });
+      return out;
+    }
+    // parent-child: children are sentences grouped up to size/3, each points to its section
+    DOC.forEach((s, si) => {
+      const parent = s.h + '\n' + s.p.join('\n');
+      const units = []; s.p.forEach(p => p.includes('|') ? p.split('\n').forEach(r => units.push(r)) : sentences(p).forEach(x => units.push(x)));
+      let cur = '';
+      const childMax = Math.max(80, maxC / 3);
+      units.forEach(u => { if (cur && (cur + ' ' + u).length > childMax) { out.push({ text: cur, parent, section: s.h }); cur = u; } else cur = cur ? cur + ' ' + u : u; });
+      if (cur) out.push({ text: cur, parent, section: s.h });
+    });
+    return out;
+  }
+  function evaluate(strategy, size, overlap) {
+    const chunks = chunk(strategy, size, overlap);
+    const res = QUESTIONS.map(q => {
+      // retrieval proxy: the chunk (or child) that contains the most-specific need
+      const key = q.needs[1];
+      const idx = chunks.findIndex(c => c.text.includes(key));
+      const ctx = idx < 0 ? '' : (chunks[idx].parent || chunks[idx].text);
+      const complete = idx >= 0 && q.needs.every(n => ctx.includes(n));
+      // a chunk that spans several numbered sections has a blurred embedding and ranks poorly
+      const sections = idx < 0 ? 0 : (chunks[idx].text.match(/(^|\n)\d\. [A-Z]/g) || []).length;
+      const ok = complete && sections < 2;
+      const missing = idx < 0 ? 'the key sentence was cut in two' : !complete ? q.needs.filter(n => !ctx.includes(n)).map(n => '“' + n + '”').join(', ') : 'nothing, but the chunk mixes ' + sections + ' sections, so its embedding is diluted and it ranks poorly';
+      return { q: q.q, ok, idx, missing, diluted: complete && sections >= 2 };
+    });
+    const tokens = chunks.reduce((a, c) => a + tok(c.text), 0);
+    const ctxTok = res.filter(r => r.idx >= 0).reduce((a, r) => a + tok(chunks[r.idx].parent || chunks[r.idx].text), 0) / Math.max(1, res.filter(r => r.idx >= 0).length);
+    return { chunks, res, score: res.filter(r => r.ok).length, tokens, ctxTok };
+  }
+  function draw() {
+    const st = $('ck-s').value || 'structure', size = +$('ck-z').value || 120, ov = +$('ck-o').value || 0;
+    $('ck-zv').textContent = size; $('ck-ov').textContent = ov;
+    $('ck-o').disabled = st === 'structure' || st === 'parent';
+    const r = evaluate(st, size, ov);
+    const allNeeds = QUESTIONS.flatMap(q => q.needs).sort((a, b) => b.length - a.length);
+    const hitIdx = new Set(r.res.filter(x => x.ok).map(x => x.idx));
+    const mark = t => { let h = esc(t); allNeeds.forEach(n => { const e = esc(n); h = h.split(e).join('<mark>' + e + '</mark>'); }); return h; };
+    $('ck-chunks').innerHTML = r.chunks.map((c, i) => '<div class="chunk' + (hitIdx.has(i) ? ' hit' : '') + '"><div class="meta">chunk ' + (i + 1) + ' · ~' + tok(c.text) + ' tokens' + (c.parent ? ' · returns parent section “' + esc(c.section) + '” (~' + tok(c.parent) + ' tokens)' : '') + '</div>' + mark(c.text) + '</div>').join('');
+    $('ck-qs').innerHTML = '<tr><th>Question</th><th></th><th>Retrieved chunk</th></tr>' + r.res.map(x => '<tr><td>' + esc(x.q) + '</td><td class="' + (x.ok ? 'ok' : 'no') + '">' + (x.ok ? '✓' : '✗') + '</td><td>' + (x.idx >= 0 ? '#' + (x.idx + 1) : '—') + (x.ok ? '' : '<br><small>missing: ' + esc(x.missing) + '</small>') + '</td></tr>').join('');
+    $('ck-kpis').innerHTML = '<div class="kpi"><small>Answerable questions</small><b>' + r.score + ' / ' + QUESTIONS.length + '</b></div><div class="kpi"><small>Chunks</small><b>' + r.chunks.length + '</b></div><div class="kpi"><small>Indexed tokens</small><b>' + r.tokens + '</b></div><div class="kpi"><small>Context tokens per answer</small><b>~' + Math.round(r.ctxTok) + '</b></div>';
+    const dil = r.res.some(x => x.diluted);
+    $('ck-note').innerHTML = dil && (st === 'fixed' || st === 'recursive') ? 'These chunks are big enough to contain the facts, but each mixes several sections (hotels + remote work + exceptions). One embedding for several topics matches every question a little and none well, and every answer drags unrelated text into the prompt. Smaller or structure-aware chunks fix this.' : st === 'fixed' ? 'Fixed-size chunks cut through sentences, table rows and sections: a chunk can contain “London | £220” without the header saying which column is the hotel limit, or remote-work rules without the “Remote work” heading.' + (ov === 0 ? ' Overlap helps a little with cut sentences.' : '') :
+      st === 'recursive' ? 'Recursive splitting respects paragraphs and sentences, but small chunks still lose their heading and related paragraphs end up apart (equipment allowance vs contractors).' :
+      st === 'structure' ? (r.score === QUESTIONS.length ? 'Every chunk carries its heading path and sections stay together, so all questions are answerable. Watch the size: too small splits related paragraphs; too large blurs the embedding.' : 'The heading prefix keeps context, but at this size related paragraphs are split across chunks. Increase the size or use parent–child.') :
+      'Small child chunks match precisely, and the whole parent section is sent to the LLM, so the answer has full context. The cost is more context tokens per answer.';
+    return r;
+  }
+  ['ck-s', 'ck-z', 'ck-o'].forEach(id => $(id).oninput = $(id).onchange = draw);
+  draw();
+
+  window.__chunkSim = { chunk, evaluate, QUESTIONS };
+})();
+</script>
+</body>
+</html>

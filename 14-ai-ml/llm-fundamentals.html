@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>How LLMs Work: Tokens, Transformers, Context Windows, KV Cache and Sampling</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #4f46e5; --c-soft: #e0e7ff; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #1e1b4b; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select, textarea { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  textarea { width: 100%; box-sizing: border-box; min-height: 80px; font-family: Consolas, monospace; }
+  .toks { display: flex; flex-wrap: wrap; gap: 2px; padding: 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); font: .86rem/1.9 Consolas, monospace; }
+  .toks span { padding: 1px 3px; border-radius: 4px; white-space: pre; }
+  .t0 { background: #c7d2fe; color: #1e1b4b; } .t1 { background: #bbf7d0; color: #052e16; } .t2 { background: #fde68a; color: #451a03; } .t3 { background: #fbcfe8; color: #500724; } .t4 { background: #a5f3fc; color: #083344; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .bars { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; }
+  .bars .r { display: grid; grid-template-columns: 110px 1fr 60px 70px; gap: 8px; align-items: center; font-size: .84rem; }
+  .bars .r .w { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; height: 18px; overflow: hidden; }
+  .bars .r .w div { height: 100%; background: var(--c); }
+  .bars .r.out { opacity: .4; } .bars .r.out .w div { background: var(--idle); }
+  .bars .r code { font-size: .82rem; }
+  .pipe { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+  .pipe div { flex: 1 1 130px; border: 1px solid var(--c); background: var(--c-soft); border-radius: 10px; padding: 8px 10px; font-size: .8rem; }
+  .pipe div b { display: block; font-size: .86rem; }
+  @media (max-width: 760px) { .kpis { grid-template-columns: repeat(2, 1fr); } .bars .r { grid-template-columns: 80px 1fr 50px 60px; } }
+</style>
+</head>
+<body style="--accent:#4f46e5">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← AI &amp; ML topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🧠 How LLMs work</h1>
+    <p>Part 1 of the AI Engineering series. What an engineer needs to know about large language models to build on them: tokens and tokenizers, embeddings and the transformer, how models are trained, context windows and the KV cache, why output tokens are slow and expensive, and how temperature, top-k and top-p shape the output. With a tokenizer and a sampling simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#tokens">1. Text becomes tokens</a>
+    <a href="#tokensim">2. Tokenizer ▶</a>
+    <a href="#transformer">3. The transformer in one page</a>
+    <a href="#training">4. How models are trained</a>
+    <a href="#context">5. Context window, KV cache, latency</a>
+    <a href="#sampling">6. Sampling ▶</a>
+    <a href="#models">7. Choosing a model</a>
+    <a href="#qa">8. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="tokens">
+    <h2>1. Text becomes tokens</h2>
+    <p>An LLM never sees characters or words. A <b>tokenizer</b> splits text into <b>tokens</b> from a fixed vocabulary (typically 50k–250k entries) and maps each one to an integer id. Most tokenizers use <b>byte-pair encoding (BPE)</b> or a variant: start from bytes and repeatedly merge the most frequent adjacent pairs seen in training data, so common words become one token and rare words are split into pieces.</p>
+    <ul>
+      <li><b>English prose</b>: roughly 4 characters or ¾ of a word per token, so 1,000 tokens ≈ 750 words.</li>
+      <li><b>Code, JSON, numbers, URLs</b>: more tokens per character (whitespace, brackets, digits split into groups).</li>
+      <li><b>Other languages</b>: scripts underrepresented in training data (Hindi, Thai, Amharic…) can need 2–5× more tokens for the same meaning, which means higher cost and less effective context.</li>
+      <li>Every model family has its own tokenizer, so the same text gives different token counts on different models. Always count with the provider’s tokenizer or the usage numbers in the API response.</li>
+    </ul>
+    <div class="callout info">Tokens explain many “weird” LLM behaviours: miscounting letters in a word, struggling with reversing strings or exact arithmetic on long numbers. The model sees <code>“straw” + “berry”</code>, not ten letters.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="tokensim">
+    <h2>2. Tokenizer ▶</h2>
+    <p class="lead">Type or pick a sample to see how a BPE-style tokenizer might split it, and what it costs. This is a simplified tokenizer for illustration; real ones differ in detail but show the same patterns.</p>
+    <div class="row" id="tk-presets"></div>
+    <textarea id="tk-text">Tokenization is the first step: the model never sees characters, only token ids.</textarea>
+    <div class="form">
+      <label><span>Input price per 1M tokens <b id="tk-pv"></b></span><input type="range" id="tk-price" min="0.1" max="15" step="0.1" value="2.5"></label>
+      <label><span>Requests per day <b id="tk-rv"></b></span><input type="range" id="tk-req" min="1000" max="1000000" step="1000" value="100000"></label>
+    </div>
+    <div class="toks" id="tk-out"></div>
+    <div class="kpis" id="tk-kpis"></div>
+    <div class="simnote" id="tk-note"></div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="transformer">
+    <h2>3. The transformer in one page</h2>
+    <div class="pipe">
+      <div><b>1. Token ids</b>[3214, 318, 257, …]</div>
+      <div><b>2. Embeddings</b>each id → a vector (e.g. 4,096 numbers) + position information</div>
+      <div><b>3. N transformer layers</b>self-attention mixes information between tokens; feed-forward layers transform each token</div>
+      <div><b>4. Logits</b>a score for every vocabulary entry for the next token</div>
+      <div><b>5. Sampling</b>pick one token, append it, repeat</div>
+    </div>
+    <ul>
+      <li><b>Self-attention</b>: for each token the model computes how relevant every earlier token is (query × key), then takes a weighted mix of their values. This is how “it” gets linked to the right noun 300 tokens earlier. Many attention <b>heads</b> run in parallel and learn different relations.</li>
+      <li><b>Decoder-only, causal</b>: chat LLMs only attend to earlier tokens and generate one token at a time (<b>autoregressive</b>). Each new token requires a full pass through all layers.</li>
+      <li><b>Parameters</b> are the learned weights (billions of them). <b>Mixture-of-experts (MoE)</b> models route each token through only a few expert sub-networks, so they have many parameters but compute per token is lower.</li>
+      <li>Attention cost grows with sequence length (quadratically in the naive form), which is why long contexts are expensive and why there is so much engineering around them.</li>
+    </ul>
+    <div class="callout">The model is a function from “tokens so far” to “probability of each possible next token”. Everything else — chat, tools, JSON, reasoning — is built on top of that loop.</div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="training">
+    <h2>4. How models are trained</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Stage</th><th>Data</th><th>What it gives the model</th></tr>
+      <tr><td><b>Pretraining</b></td><td>Trillions of tokens of web text, books, code</td><td>Language, world knowledge, coding; predicts the next token of any document. Knowledge stops at the <b>training cutoff</b>.</td></tr>
+      <tr><td><b>Supervised fine-tuning (SFT)</b></td><td>Curated instruction → response examples</td><td>Follows instructions, chat format, tool-call format</td></tr>
+      <tr><td><b>Preference tuning</b> (RLHF, DPO, RLAIF)</td><td>Human or AI rankings of responses</td><td>Helpfulness, harmlessness, style, refusing unsafe requests</td></tr>
+      <tr><td><b>Reinforcement learning on verifiable tasks</b></td><td>Math, code, tasks with checkable answers</td><td>“Reasoning” models that think step by step before answering</td></tr>
+    </table></div>
+    <p>Consequences for engineers: the model doesn’t know your private data or anything after its cutoff (→ RAG, tools), it can produce fluent but wrong text (<b>hallucination</b>, because it is trained to produce plausible continuations), and behaviour changes between model versions (→ pin versions and run evals before upgrading).</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="context">
+    <h2>5. Context window, KV cache, latency</h2>
+    <ul>
+      <li><b>Context window</b>: the maximum number of tokens the model can attend to in one request: system prompt + conversation + retrieved documents + tool results + the output. Windows range from 8k to over 1M tokens, but quality often drops for facts buried in the middle of long contexts (“lost in the middle”), and you pay for every input token on every call.</li>
+      <li><b>Statelessness</b>: the API does not remember earlier calls. A chat app resends the whole conversation each turn, so cost per turn grows; long conversations need summarization or trimming.</li>
+      <li><b>Prefill vs decode</b>: the input is processed in parallel in one pass (prefill), then output tokens are generated one by one (decode). So <b>time to first token (TTFT)</b> grows with input length, and total time is dominated by the number of output tokens × time per token.</li>
+      <li><b>KV cache</b>: during decoding the attention keys and values of earlier tokens are kept in GPU memory so they aren’t recomputed. It grows with context length × batch size and is the main limit on how many concurrent long requests a GPU can serve.</li>
+      <li><b>Prompt caching</b>: providers can reuse the KV cache for an identical prompt prefix across requests, giving cheaper and faster input tokens. Put stable content (system prompt, tools, documents) first and variable content last.</li>
+      <li><b>Output tokens cost more</b> than input tokens (often 3–5×) because they are generated sequentially. Asking for concise output is one of the cheapest optimizations.</li>
+    </ul>
+    <div class="tablewrap"><table>
+      <tr><th>Metric</th><th>Meaning</th><th>Driven by</th></tr>
+      <tr><td>TTFT</td><td>Time until the first token is streamed</td><td>Input length, queueing, prompt cache hits, model size</td></tr>
+      <tr><td>Tokens/second (per request)</td><td>Decode speed</td><td>Model size, hardware, batching load</td></tr>
+      <tr><td>End-to-end latency</td><td>TTFT + output tokens ÷ speed</td><td>Mostly output length</td></tr>
+      <tr><td>Throughput</td><td>Tokens per second across all users</td><td>Batching, KV cache memory, quotas (TPM/RPM)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="sampling">
+    <h2>6. Sampling ▶</h2>
+    <p class="lead">The model outputs a score (logit) for each candidate next token. Softmax turns scores into probabilities; temperature, top-k and top-p decide which tokens can be picked. Change the settings and sample 20 times to see the effect.</p>
+    <div class="form">
+      <label><span>Prompt</span><select id="sp-prompt"><option value="fact">“The capital of France is”</option><option value="open">“My favourite weekend activity is”</option></select></label>
+      <label><span>Temperature <b id="sp-tv"></b></span><input type="range" id="sp-t" min="0" max="2" step="0.1" value="1"></label>
+      <label><span>Top-k (0 = off) <b id="sp-kv"></b></span><input type="range" id="sp-k" min="0" max="8" step="1" value="0"></label>
+      <label><span>Top-p <b id="sp-pv"></b></span><input type="range" id="sp-p" min="0.1" max="1" step="0.05" value="1"></label>
+    </div>
+    <div class="row"><button class="btn" id="sp-go">Sample 20 times</button></div>
+    <div class="bars" id="sp-bars"></div>
+    <div class="simnote" id="sp-note"></div>
+    <div class="tablewrap"><table>
+      <tr><th>Use case</th><th>Typical setting</th></tr>
+      <tr><td>Extraction, classification, SQL generation, tool calls</td><td>Temperature 0–0.2 (as deterministic as possible)</td></tr>
+      <tr><td>Chat assistant, RAG answers</td><td>0.2–0.7</td></tr>
+      <tr><td>Brainstorming, creative writing</td><td>0.8–1.2, or top-p 0.9–0.95</td></tr>
+    </table></div>
+    <p>Tune temperature <i>or</i> top-p, not both at once. Even at temperature 0, outputs are not guaranteed identical across calls (batching and floating-point effects), so never rely on exact reproducibility. Some reasoning models fix these parameters and ignore them.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="models">
+    <h2>7. Choosing a model</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Option</th><th>Strengths</th><th>Trade-offs</th></tr>
+      <tr><td>Frontier models via API (Azure OpenAI / AI Foundry, AWS Bedrock, vendor APIs)</td><td>Best quality, reasoning, tool use, multimodal; no GPUs to run</td><td>Cost per token, rate limits, data residency review, version deprecations</td></tr>
+      <tr><td>Small / fast models</td><td>Low latency and cost; great for classification, routing, extraction</td><td>Weaker on complex reasoning and long instructions</td></tr>
+      <tr><td>Reasoning models</td><td>Multi-step problems, planning, math, code</td><td>Slower and more output (thinking) tokens; overkill for simple tasks</td></tr>
+      <tr><td>Open-weight models (Llama, Mistral, Qwen, Phi, …) self-hosted</td><td>Full control, data stays in your network, fine-tuning, fixed cost at high volume</td><td>You run GPUs, scaling, patching and safety; usually behind frontier quality</td></tr>
+    </table></div>
+    <p>Pick with an evaluation set from your own task, not from leaderboards: measure quality, latency (p50/p95), cost per request and failure modes. A common production pattern is <b>routing</b>: a small model for easy requests, a large one for hard ones.</p>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Interview Q&amp;A</h2>
+    <details><summary>What is a token and why does it matter?</summary>A token is a piece of text from the model’s vocabulary, usually a word or part of a word; in English about four characters on average. Pricing, context limits, rate limits (tokens per minute) and latency are all measured in tokens, and tokenization explains weaknesses like spelling or counting characters. Non-English text and code often use more tokens.</details>
+    <details><summary>Why do LLMs hallucinate?</summary>They are trained to produce likely continuations, not to verify facts. When the answer is not in their parameters or context, the most likely continuation is still a fluent, confident-sounding answer. Mitigations: ground the model in retrieved sources (RAG) and require citations, allow “I don’t know”, use tools for facts and calculations, lower temperature, and evaluate faithfulness.</details>
+    <details><summary>What does temperature do? What about top-p?</summary>Temperature divides the logits before softmax: below 1 sharpens the distribution toward the most likely token (0 is greedy), above 1 flattens it so unlikely tokens get picked more often. Top-p (nucleus sampling) keeps the smallest set of tokens whose probabilities add up to p and samples from those; top-k keeps the k most likely. They control randomness, not truthfulness.</details>
+    <details><summary>Why is the first token fast but long answers slow?</summary>The input is processed in parallel (prefill), so time to first token depends mostly on input length. Output tokens are generated one at a time, each needing a pass through the model, so total latency scales with output length. Stream tokens to the user, cap max output tokens, and ask for concise answers.</details>
+    <details><summary>What is the KV cache and prompt caching?</summary>The KV cache stores attention keys and values for tokens already processed so each new token only computes its own. Prompt caching reuses that work across requests that share an identical prefix, so providers charge less and respond faster for cached input. Structure prompts with the stable parts first.</details>
+    <details><summary>The context window is 1M tokens. Why not put all documents in every prompt?</summary>Cost and latency grow with every input token on every call; models attend less reliably to details in very long contexts; rate limits are in tokens per minute; and irrelevant text can distract the model. Retrieve only the relevant parts (RAG) and use long context for cases that really need whole documents.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const fmt = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + 'k' : String(Math.round(n));
+
+  // ---------- toy BPE-style tokenizer ----------
+  const COMMON = new Set(('the of and to in is was for on that with as by it be are this from or at an not have has but which one first step model never sees only characters token tokens ids order costs your you we they can will use data text code return var new public class string int if else get set name value true false null json api user system how what why when where who all more some any time day work make like just know take see come think look want give good new other our out up about into over after also back well way even because these most could would should their there them then than been were said each many such only very much other step tokenization').split(' '));
+  const SUB = ['ization', 'ation', 'ition', 'tion', 'sion', 'ment', 'ness', 'able', 'ible', 'less', 'ing', 'ize', 'ise', 'ous', 'ive', 'ful', 'est', 'ity', 'ism', 'ist', 'ed', 'er', 'ly', 'al', 'es', 's'];
+  const PRE = ['inter', 'trans', 'under', 'over', 'micro', 'multi', 'super', 'token', 'data', 'pre', 'un', 're', 'de', 'dis', 'non'];
+  function splitWord(w) {
+    const lw = w.toLowerCase();
+    if (lw.length <= 4 || COMMON.has(lw)) return [w];
+    let stem = w, tail = [];
+    for (let guard = 0; guard < 3; guard++) {
+      const s = SUB.find(x => stem.toLowerCase().endsWith(x) && stem.length - x.length >= 3);
+      if (!s) break;
+      tail.unshift(stem.slice(stem.length - s.length)); stem = stem.slice(0, stem.length - s.length);
+    }
+    let head = [];
+    const p = PRE.find(x => stem.toLowerCase().startsWith(x) && stem.length - x.length >= 3);
+    if (p) { head.push(stem.slice(0, p.length)); stem = stem.slice(p.length); }
+    const mid = [];
+    if (COMMON.has(stem.toLowerCase()) || stem.length <= 5) mid.push(stem);
+    else { for (let i = 0; i < stem.length; i += 4) mid.push(stem.slice(i, i + 4)); if (mid.length > 1 && mid[mid.length - 1].length < 3) mid[mid.length - 2] += mid.pop(); }
+    return head.concat(mid, tail);
+  }
+  function tokenize(text) {
+    const out = [];
+    const re = /( ?[A-Za-z]+)|( ?\d{1,3})|( ?[^\sA-Za-z\d\u0080-\u{10ffff}]+)|(\s+)|([\u0080-\u{10ffff}])/gu;
+    let m;
+    while ((m = re.exec(text))) {
+      const s = m[0];
+      if (m[1]) { const lead = s[0] === ' ' ? ' ' : ''; const parts = splitWord(s.trim()); parts.forEach((p, i) => out.push((i === 0 ? lead : '') + p)); }
+      else if (m[5]) {
+        // byte-level fallback: a rare character costs a token, a 4-byte character (emoji) two
+        const bytes = new TextEncoder().encode(s).length;
+        out.push(s); if (bytes >= 4) out.push('⟨byte⟩');
+      }
+      else if (m[3] && s.trim().length > 2) { const lead = s[0] === ' ' ? ' ' : ''; const t = s.trim(); for (let i = 0; i < t.length; i += 2) out.push((i === 0 ? lead : '') + t.slice(i, i + 2)); }
+      else out.push(s);
+    }
+    return out;
+  }
+  const PRESETS = {
+    'English': 'Tokenization is the first step: the model never sees characters, only token ids.',
+    'Long words': 'Internationalization and microservices transformation are unbelievably tokenizable.',
+    'C# code': 'public async Task<Order> GetOrderAsync(int id) {\n    return await _db.Orders.FindAsync(id);\n}',
+    'JSON': '{"orderId": 1234567, "status": "shipped", "total": 19.99, "items": [{"sku": "A-17", "qty": 2}]}',
+    'Hindi': 'नमस्ते, आप कैसे हैं? मुझे आपकी मदद चाहिए।',
+    'Emoji': 'Great job team 🎉🚀 see you tomorrow 👋'
+  };
+  $('tk-presets').innerHTML = Object.keys(PRESETS).map(k => '<button class="btn sec" data-k="' + k + '">' + k + '</button>').join('');
+  $('tk-presets').querySelectorAll('button').forEach(b => b.onclick = () => { $('tk-text').value = PRESETS[b.dataset.k]; drawTok(); });
+  function drawTok() {
+    const text = $('tk-text').value || '';
+    const price = +$('tk-price').value || 2.5, req = +$('tk-req').value || 100000;
+    $('tk-pv').textContent = '$' + price.toFixed(2); $('tk-rv').textContent = fmt(req);
+    const toks = tokenize(text);
+    const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/ /g, '·').replace(/\n/g, '↵');
+    $('tk-out').innerHTML = toks.map((t, i) => '<span class="t' + (i % 5) + '">' + esc(t) + '</span>').join('') || '<i>empty</i>';
+    const chars = text.length, words = (text.match(/\S+/g) || []).length, n = toks.length;
+    const daily = n * req * price / 1e6;
+    $('tk-kpis').innerHTML =
+      '<div class="kpi"><small>Tokens</small><b>' + n + '</b><i>' + chars + ' characters</i></div>' +
+      '<div class="kpi"><small>Characters per token</small><b>' + (n ? (chars / n).toFixed(1) : '0') + '</b><i>English prose ≈ 4</i></div>' +
+      '<div class="kpi"><small>Tokens per word</small><b>' + (words ? (n / words).toFixed(2) : '0') + '</b><i>English prose ≈ 1.3</i></div>' +
+      '<div class="kpi"><small>Input cost per day</small><b>$' + (daily < 10 ? daily.toFixed(2) : fmt(daily)) + '</b><i>$' + fmt(daily * 30) + ' per month</i></div>';
+    const cpt = n ? chars / n : 0;
+    $('tk-note').innerHTML = !n ? 'Type some text.' : /[ऀ-ॿ]/.test(text) ? 'Devanagari text needs far more tokens per character than English: the same message costs more and fills the context window faster.' : /[{}<>;]/.test(text) ? 'Code and JSON split into many small tokens: brackets, quotes, punctuation and digit groups. Compact formats and fewer keys save tokens.' : /[\u{1F300}-\u{1FAFF}]/u.test(text) ? 'Each emoji is several bytes in UTF-8 and often several tokens.' : cpt > 3.5 ? 'Common English words are usually one token each, with a leading space included in the token.' : 'Rare and long words are split into several sub-word pieces.';
+    return { n, chars, daily };
+  }
+  ['tk-text', 'tk-price', 'tk-req'].forEach(id => $(id).oninput = drawTok);
+  drawTok();
+
+  // ---------- sampling ----------
+  const DIST = {
+    fact: [[' Paris', 9.0], [' the', 5.2], [' a', 4.4], [' located', 3.9], [' Lyon', 2.6], [' known', 2.5], [' not', 1.8], [' Marseille', 1.5]],
+    open: [[' hiking', 4.2], [' reading', 4.0], [' cooking', 3.8], [' sleeping', 3.5], [' gaming', 3.3], [' cycling', 3.0], [' gardening', 2.6], [' karaoke', 1.6]]
+  };
+  function softmax(logits, T) {
+    if (T <= 0) { const mx = Math.max(...logits); return logits.map(l => l === mx ? 1 : 0); }
+    const mx = Math.max(...logits), e = logits.map(l => Math.exp((l - mx) / T)), s = e.reduce((a, b) => a + b, 0);
+    return e.map(x => x / s);
+  }
+  function filter(probs, k, p) {
+    const idx = probs.map((q, i) => i).sort((a, b) => probs[b] - probs[a]);
+    const keep = new Set(); let cum = 0;
+    for (const i of idx) {
+      if (k > 0 && keep.size >= k) break;
+      if (keep.size > 0 && cum >= p - 1e-9) break;
+      keep.add(i); cum += probs[i];
+    }
+    const s = [...keep].reduce((a, i) => a + probs[i], 0);
+    return probs.map((q, i) => keep.has(i) ? q / s : 0);
+  }
+  let seed = 7;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; };
+  function sample(final, n) {
+    const counts = final.map(() => 0);
+    for (let j = 0; j < n; j++) { let r = rnd(), i = 0; while (i < final.length - 1 && r >= final[i]) { r -= final[i]; i++; } while (final[i] === 0 && i > 0) i--; counts[i]++; }
+    return counts;
+  }
+  let counts = null;
+  function drawSamp() {
+    const d = DIST[$('sp-prompt').value] || DIST.fact;
+    const T = +$('sp-t').value, k = +$('sp-k').value, p = +$('sp-p').value || 1;
+    $('sp-tv').textContent = T.toFixed(1) + (T === 0 ? ' (greedy)' : ''); $('sp-kv').textContent = k || 'off'; $('sp-pv').textContent = p.toFixed(2);
+    const probs = softmax(d.map(x => x[1]), T), final = filter(probs, k, p);
+    const kept = final.filter(x => x > 0).length;
+    $('sp-bars').innerHTML = '<div class="r" style="font-size:.74rem;color:var(--muted)"><span>token</span><span>probability after temperature / filtering</span><span>prob</span><span>' + (counts ? 'picked /20' : '') + '</span></div>' +
+      d.map((x, i) => '<div class="r' + (final[i] === 0 ? ' out' : '') + '"><code>' + x[0].replace(' ', '·') + '</code><div class="w"><div style="width:' + (final[i] * 100).toFixed(1) + '%"></div></div><span>' + (final[i] * 100).toFixed(1) + '%</span><span>' + (counts ? '<b>' + counts[i] + '</b>' : '') + '</span></div>').join('');
+    const top = Math.max(...final);
+    $('sp-note').innerHTML = (T === 0 ? 'Temperature 0 is greedy decoding: always the single most likely token.' : T < 0.7 ? 'Low temperature sharpens the distribution: the top token dominates.' : T > 1.3 ? 'High temperature flattens the distribution: unlikely tokens such as “' + d[d.length - 1][0].trim() + '” now get picked, which is where odd or wrong output comes from.' : 'Temperature around 1 keeps the model’s own distribution.') +
+      ' ' + kept + ' of ' + d.length + ' candidate tokens can be sampled' + (k || p < 1 ? ' (top-k / top-p cut the tail)' : '') + '; the most likely has ' + (top * 100).toFixed(0) + '%.';
+    return { probs, final, kept };
+  }
+  $('sp-go').onclick = () => { const d = DIST[$('sp-prompt').value] || DIST.fact; const r = drawSamp(); counts = sample(r.final, 20); drawSamp(); };
+  ['sp-prompt', 'sp-t', 'sp-k', 'sp-p'].forEach(id => $(id).oninput = $(id).onchange = () => { counts = null; drawSamp(); });
+  drawSamp();
+
+  window.__llmSim = { tokenize, softmax, filter, sample, DIST };
+})();
+</script>
+</body>
+</html>

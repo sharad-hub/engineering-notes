@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ML Fundamentals for AI Engineers: Overfitting, Train/Validation/Test, Precision, Recall, ROC AUC, Ranking Metrics</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0891b2; --c-soft: #cffafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #083344; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .plots { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 12px; }
+  svg { width: 100%; height: auto; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; }
+  svg text { fill: var(--muted); font: 10px sans-serif; }
+  table.cm { width: auto; font-size: .86rem; }
+  table.cm td, table.cm th { text-align: center; padding: 6px 12px; }
+  table.cm th { font-style: normal; color: var(--text); }
+  td.tp, td.tn { background: var(--ok-soft); font-weight: 700; } td.fp, td.fn { background: var(--bad-soft); font-weight: 700; }
+  .strip { position: relative; height: 54px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); margin: 10px 0; }
+  .strip i { position: absolute; width: 8px; height: 8px; border-radius: 50%; transform: translate(-50%, -50%); }
+  .strip i.p { background: var(--bad); } .strip i.n { background: var(--c); opacity: .65; }
+  .strip .th { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--text); }
+  @media (max-width: 860px) { .plots { grid-template-columns: 1fr; } .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#0891b2">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← AI &amp; ML topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🎯 ML fundamentals for AI engineers</h1>
+    <p>Part 2 of the AI Engineering series. The machine learning you are expected to know even when you mostly build on LLMs: kinds of learning, train / validation / test splits and leakage, overfitting and the bias–variance trade-off, and the metrics that decide whether a model or an AI feature is good enough — precision, recall, F1, ROC AUC, regression and ranking metrics. With an overfitting and a threshold simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#kinds">1. Kinds of machine learning</a>
+    <a href="#workflow">2. Data splits and leakage</a>
+    <a href="#fit">3. Overfitting ▶</a>
+    <a href="#metrics">4. Metrics that matter</a>
+    <a href="#thr">5. Threshold and trade-offs ▶</a>
+    <a href="#algos">6. Classic algorithms</a>
+    <a href="#vsllm">7. Classic ML or an LLM?</a>
+    <a href="#qa">8. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="kinds">
+    <h2>1. Kinds of machine learning</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Type</th><th>Learns from</th><th>Examples</th></tr>
+      <tr><td><b>Supervised</b>: classification</td><td>Labelled examples, discrete label</td><td>Fraud yes/no, ticket category, churn</td></tr>
+      <tr><td><b>Supervised</b>: regression</td><td>Labelled examples, numeric target</td><td>Delivery time, demand forecast, price</td></tr>
+      <tr><td><b>Unsupervised</b></td><td>No labels: find structure</td><td>Customer segments (clustering), anomaly detection, dimensionality reduction</td></tr>
+      <tr><td><b>Self-supervised</b></td><td>Labels created from the data itself</td><td>Next-token prediction (LLMs), embedding models</td></tr>
+      <tr><td><b>Reinforcement learning</b></td><td>Rewards from actions in an environment</td><td>Recommendations, robotics, preference tuning of LLMs</td></tr>
+    </table></div>
+    <p>A model learns parameters that minimize a <b>loss</b> on training data (for example cross-entropy for classification, squared error for regression), usually with gradient descent. What you actually care about is performance on data the model has <b>not</b> seen.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="workflow">
+    <h2>2. Data splits and leakage</h2>
+    <ul>
+      <li><b>Training set</b>: fit the parameters. <b>Validation set</b>: choose features, hyperparameters, thresholds, prompts. <b>Test set</b>: one final, honest estimate — touch it rarely, or it becomes another validation set.</li>
+      <li><b>Cross-validation</b> (k-fold) gives a more stable estimate on small datasets.</li>
+      <li><b>Split by time</b> when predicting the future (train on January–September, validate on October), and <b>by entity</b> when the same customer or document appears many times; a random split leaks information and inflates scores.</li>
+      <li><b>Data leakage</b>: a feature that would not be available at prediction time, or that encodes the label (e.g. “refund_issued” when predicting fraud, statistics computed on the full dataset before splitting). Leakage is the most common reason a model with 99% offline accuracy fails in production.</li>
+      <li>The same discipline applies to LLM features: keep a <b>held-out evaluation set</b> of real questions and don’t tune prompts on it until it stops being representative.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="fit">
+    <h2>3. Overfitting ▶</h2>
+    <p class="lead">Twelve noisy training points (filled) and twelve validation points (hollow) from the same curve. Fit a polynomial of increasing degree and watch training error fall while validation error eventually rises. Then add regularization.</p>
+    <div class="form">
+      <label><span>Polynomial degree (model complexity) <b id="of-dv"></b></span><input type="range" id="of-d" min="0" max="11" step="1" value="3"></label>
+      <label><span>Regularization λ (ridge) <b id="of-lv"></b></span><input type="range" id="of-l" min="0" max="6" step="1" value="0"></label>
+    </div>
+    <div class="plots"><div id="of-plot"></div><div id="of-curve"></div></div>
+    <div class="kpis" id="of-kpis"></div>
+    <div class="simnote" id="of-note"></div>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Underfitting (high bias)</th><th>Overfitting (high variance)</th></tr>
+      <tr><td>Symptom</td><td>Training and validation error both high</td><td>Training error low, validation error much higher</td></tr>
+      <tr><td>Fixes</td><td>More features, more complex model, train longer</td><td>More data, regularization (L1/L2, dropout), simpler model, early stopping, fewer features</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="metrics">
+    <h2>4. Metrics that matter</h2>
+    <h3>Classification</h3>
+    <div class="tablewrap"><table>
+      <tr><th>Metric</th><th>Formula</th><th>Answers</th></tr>
+      <tr><td>Accuracy</td><td>(TP + TN) / all</td><td>How often is it right? Misleading with imbalanced classes.</td></tr>
+      <tr><td>Precision</td><td>TP / (TP + FP)</td><td>When it says “fraud”, how often is it fraud? (cost of false alarms)</td></tr>
+      <tr><td>Recall (sensitivity, TPR)</td><td>TP / (TP + FN)</td><td>Of all fraud, how much did we catch? (cost of misses)</td></tr>
+      <tr><td>F1</td><td>2·P·R / (P + R)</td><td>Single number balancing precision and recall</td></tr>
+      <tr><td>False positive rate</td><td>FP / (FP + TN)</td><td>How many good cases get flagged</td></tr>
+      <tr><td>ROC AUC</td><td>Area under TPR vs FPR over all thresholds</td><td>Probability a random positive scores above a random negative; threshold-independent</td></tr>
+      <tr><td>PR AUC</td><td>Area under precision vs recall</td><td>Better than ROC AUC when positives are rare</td></tr>
+    </table></div>
+    <h3>Regression</h3>
+    <p><b>MAE</b> (average absolute error, in the target’s units, robust to outliers), <b>RMSE</b> (penalizes large errors more), <b>MAPE</b> (percentage, breaks near zero), <b>R²</b> (share of variance explained).</p>
+    <h3>Ranking and retrieval (you will use these for RAG)</h3>
+    <p><b>Precision@k</b> and <b>recall@k</b> (how many of the top k results are relevant, and how many relevant documents made it into the top k), <b>MRR</b> (1 / rank of the first relevant result, averaged), <b>NDCG@k</b> (rewards relevant results near the top, supports graded relevance), <b>hit rate@k</b> (did any relevant result appear).</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="thr">
+    <h2>5. Threshold and trade-offs ▶</h2>
+    <p class="lead">A fraud model gives each transaction a score between 0 and 1. Where you put the threshold decides precision and recall. Set the business cost of a missed fraud vs a false alarm and find the cheapest threshold. Switch to the realistic imbalanced dataset to see the accuracy trap.</p>
+    <div class="form">
+      <label><span>Dataset</span><select id="th-ds"><option value="bal">Balanced: 50 fraud, 50 legitimate</option><option value="imb">Imbalanced: 10 fraud, 490 legitimate</option></select></label>
+      <label><span>Threshold <b id="th-tv"></b></span><input type="range" id="th-t" min="0.02" max="0.98" step="0.02" value="0.5"></label>
+      <label><span>Cost of a missed fraud (FN) <b id="th-fnv"></b></span><input type="range" id="th-fn" min="1" max="200" step="1" value="50"></label>
+      <label><span>Cost of a false alarm (FP) <b id="th-fpv"></b></span><input type="range" id="th-fp" min="1" max="50" step="1" value="5"></label>
+    </div>
+    <div class="strip" id="th-strip"></div>
+    <div class="plots">
+      <div><table class="cm" id="th-cm"></table><div class="kpis" id="th-kpis" style="grid-template-columns:repeat(2,1fr)"></div></div>
+      <div id="th-roc"></div>
+    </div>
+    <div class="row"><button class="btn sec" id="th-best">Jump to the cheapest threshold</button></div>
+    <div class="simnote" id="th-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="algos">
+    <h2>6. Classic algorithms</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Algorithm</th><th>Good for</th><th>Notes</th></tr>
+      <tr><td>Linear / logistic regression</td><td>Baselines, interpretable models</td><td>Fast, coefficients explain impact; needs scaled, engineered features</td></tr>
+      <tr><td>Decision trees, random forests</td><td>Tabular data, non-linear relations</td><td>Little preprocessing; forests reduce variance by averaging trees</td></tr>
+      <tr><td>Gradient boosting (XGBoost, LightGBM, CatBoost)</td><td>Most tabular problems</td><td>Usually the strongest choice on structured data; tune learning rate, depth, trees</td></tr>
+      <tr><td>k-means, DBSCAN</td><td>Clustering, segmentation</td><td>k-means needs k and scaled features; DBSCAN finds arbitrary shapes and outliers</td></tr>
+      <tr><td>Isolation forest</td><td>Anomaly detection</td><td>No labels needed</td></tr>
+      <tr><td>Neural networks / deep learning</td><td>Images, audio, text, very large data</td><td>Transformers dominate language; pretrained models plus fine-tuning beat training from scratch</td></tr>
+    </table></div>
+    <p><b>Feature engineering</b> still matters for tabular data: aggregates over time windows (“transactions in the last hour”), ratios, encodings of categories (one-hot, target encoding with care for leakage), handling missing values, and scaling for distance-based models. In production features must be computed the same way at training and serving time (a <b>feature store</b> helps avoid training–serving skew).</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="vsllm">
+    <h2>7. Classic ML or an LLM?</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Prefer classic ML when…</th><th>Prefer an LLM when…</th></tr>
+      <tr><td>Structured, tabular inputs (transactions, sensor data, user behaviour)</td><td>Unstructured text, documents, conversations, code</td></tr>
+      <tr><td>Millions of predictions per day with tight latency and cost</td><td>Volume is moderate and each answer has high value</td></tr>
+      <tr><td>Plenty of labelled data; stable, well-defined target</td><td>Few or no labels; the task is described in words; many different tasks</td></tr>
+      <tr><td>Need calibrated probabilities, explanations, regulatory approval</td><td>Need generation, summarization, extraction, reasoning over text</td></tr>
+    </table></div>
+    <p>They combine well: an LLM labels training data or extracts features from text, and a small classifier serves the high-volume path; or a classifier routes requests to the right prompt or model.</p>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Interview Q&amp;A</h2>
+    <details><summary>Explain the bias–variance trade-off.</summary>Bias is error from a model too simple to capture the pattern (underfitting: training and validation error both high). Variance is error from a model so flexible it fits noise in the training data (overfitting: low training error, high validation error). Increasing complexity lowers bias and raises variance; you pick the complexity, regularization and data size that minimize validation error.</details>
+    <details><summary>Your model has 99% accuracy on fraud. Is it good?</summary>Not necessarily: if 1% of transactions are fraud, predicting “not fraud” always gives 99% accuracy and catches nothing. Look at precision, recall, PR AUC and the confusion matrix, and choose the threshold based on the cost of missed fraud versus false alarms.</details>
+    <details><summary>Precision or recall — which matters more?</summary>It depends on the cost of each error. Medical screening or fraud detection usually favour recall (missing a case is expensive) and send flagged cases to review; spam filters or auto-actions favour precision (a false positive annoys or harms a real user). Make the trade-off explicit with costs and pick the threshold on validation data.</details>
+    <details><summary>What is data leakage? Give an example.</summary>Information that would not be available at prediction time leaking into training, so offline metrics look great and production fails. Examples: a feature updated after the outcome (account_closed when predicting churn), normalizing with statistics from the full dataset including the test set, random splits when the same user appears in train and test, or future data in a time-series split.</details>
+    <details><summary>How do you evaluate a retrieval system?</summary>Build a set of queries with known relevant documents, then measure recall@k (did the right chunks make it into what the LLM sees), precision@k, MRR and NDCG for ranking quality. Recall@k matters most for RAG because the generator can only use what was retrieved.</details>
+    <details><summary>What is model drift and how do you detect it?</summary>Data drift: input distributions change (new products, new customer segments). Concept drift: the relation between inputs and the label changes (fraudsters adapt). Detect by monitoring feature distributions (PSI, KS test), prediction distributions, and actual performance once labels arrive; retrain on a schedule or when drift crosses a threshold.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  let s0 = 42;
+  const rnd = () => { s0 = (s0 * 1664525 + 1013904223) % 4294967296; return s0 / 4294967296; };
+  const gauss = () => { let u = 0; for (let i = 0; i < 6; i++) u += rnd(); return (u - 3) / Math.sqrt(0.5); };
+
+  // ---------- overfitting ----------
+  const f = x => Math.sin(3.6 * x) + 0.3 * x;
+  const TRAIN = [], VAL = [];
+  for (let i = 0; i < 12; i++) { const x = -1 + 2 * (i + 0.5) / 12 + (rnd() - 0.5) * 0.08; TRAIN.push([x, f(x) + gauss() * 0.22]); }
+  for (let i = 0; i < 12; i++) { const x = -1 + 2 * (i + 0.2) / 12 + (rnd() - 0.5) * 0.08; VAL.push([x, f(x) + gauss() * 0.22]); }
+  function solve(A, b) {
+    const n = b.length, M = A.map((r, i) => r.concat([b[i]]));
+    for (let c = 0; c < n; c++) {
+      let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+      [M[c], M[p]] = [M[p], M[c]];
+      if (Math.abs(M[c][c]) < 1e-14) M[c][c] = 1e-14;
+      for (let r = 0; r < n; r++) if (r !== c) { const k = M[r][c] / M[c][c]; for (let j = c; j <= n; j++) M[r][j] -= k * M[c][j]; }
+    }
+    return M.map((r, i) => r[n] / r[i]);
+  }
+  function fit(deg, lambda) {
+    const n = deg + 1, A = [...Array(n)].map(() => Array(n).fill(0)), b = Array(n).fill(0);
+    TRAIN.forEach(([x, y]) => { const p = [...Array(n)].map((_, i) => Math.pow(x, i)); for (let i = 0; i < n; i++) { b[i] += p[i] * y; for (let j = 0; j < n; j++) A[i][j] += p[i] * p[j]; } });
+    for (let i = 1; i < n; i++) A[i][i] += lambda;
+    return solve(A, b);
+  }
+  const pred = (w, x) => w.reduce((a, c, i) => a + c * Math.pow(x, i), 0);
+  const mse = (w, pts) => pts.reduce((a, [x, y]) => a + (pred(w, x) - y) ** 2, 0) / pts.length;
+  const LAMS = [0, 1e-4, 1e-3, 1e-2, 0.1, 1, 10];
+  function errors(deg, lambda) { const w = fit(deg, lambda); return { w, train: mse(w, TRAIN), val: mse(w, VAL) }; }
+  function drawFit() {
+    const d = +$('of-d').value, li = +$('of-l').value || 0, lam = LAMS[li];
+    $('of-dv').textContent = d; $('of-lv').textContent = lam;
+    const r = errors(d, lam);
+    const W = 420, H = 260, X = x => 20 + (x + 1) / 2 * (W - 40), Y = y => H / 2 - y * (H / 5.2);
+    let path = ''; for (let i = 0; i <= 200; i++) { const x = -1 + 2 * i / 200; let y = pred(r.w, x); y = Math.max(-2.6, Math.min(2.6, y)); path += (i ? 'L' : 'M') + X(x).toFixed(1) + ' ' + Y(y).toFixed(1); }
+    let truth = ''; for (let i = 0; i <= 100; i++) { const x = -1 + 2 * i / 100; truth += (i ? 'L' : 'M') + X(x).toFixed(1) + ' ' + Y(f(x)).toFixed(1); }
+    $('of-plot').innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '"><path d="' + truth + '" fill="none" stroke="var(--muted)" stroke-dasharray="4 4" stroke-width="1"/>' +
+      '<path d="' + path + '" fill="none" stroke="var(--c)" stroke-width="2.5"/>' +
+      TRAIN.map(([x, y]) => '<circle cx="' + X(x) + '" cy="' + Y(y) + '" r="4" fill="var(--text)"/>').join('') +
+      VAL.map(([x, y]) => '<circle cx="' + X(x) + '" cy="' + Y(y) + '" r="4" fill="none" stroke="var(--bad)" stroke-width="1.5"/>').join('') +
+      '<text x="8" y="14">● training  ○ validation  - - true curve</text></svg>';
+    // error vs degree curve
+    const rows = [...Array(12)].map((_, k) => errors(k, lam));
+    const cw = 300, ch = 260, cx = k => 30 + k * (cw - 45) / 11, cy = e => ch - 25 - Math.min(1, Math.log10(1 + e * 9) / Math.log10(10)) * (ch - 50);
+    const line = (key, col) => '<path d="' + rows.map((e, k) => (k ? 'L' : 'M') + cx(k) + ' ' + cy(e[key])).join('') + '" fill="none" stroke="' + col + '" stroke-width="2"/>';
+    $('of-curve').innerHTML = '<svg viewBox="0 0 ' + cw + ' ' + ch + '">' + line('train', 'var(--text)') + line('val', 'var(--bad)') +
+      '<line x1="' + cx(d) + '" x2="' + cx(d) + '" y1="20" y2="' + (ch - 25) + '" stroke="var(--c)" stroke-dasharray="3 3"/>' +
+      [0, 3, 6, 9, 11].map(k => '<text x="' + (cx(k) - 3) + '" y="' + (ch - 10) + '">' + k + '</text>').join('') +
+      '<text x="8" y="14">error vs degree: — training  <tspan fill="var(--bad)">— validation</tspan></text></svg>';
+    const best = rows.reduce((bi, e, k) => e.val < rows[bi].val ? k : bi, 0);
+    const gap = r.val / Math.max(r.train, 1e-6);
+    $('of-kpis').innerHTML =
+      '<div class="kpi"><small>Training error (MSE)</small><b>' + r.train.toFixed(3) + '</b></div>' +
+      '<div class="kpi"><small>Validation error (MSE)</small><b>' + r.val.toFixed(3) + '</b></div>' +
+      '<div class="kpi"><small>Validation ÷ training</small><b>' + (gap > 99 ? '99+' : gap.toFixed(1)) + '×</b></div>' +
+      '<div class="kpi"><small>Best degree on validation</small><b>' + best + '</b><i>with this λ</i></div>';
+    $('of-note').innerHTML = r.train > 0.12 ? (lam >= 1 && d >= 3 ? '<b>Too much regularization.</b> The penalty pulls the coefficients toward zero so hard that even a flexible model can’t follow the curve: underfitting again. Lower λ.' : '<b>Underfitting.</b> A degree-' + d + ' polynomial can’t follow the curve: training and validation error are both high (high bias).') :
+      (r.val > 2 * r.train && d >= 6) ? '<b>Overfitting.</b> The curve bends through the training points, so training error is tiny, but it swings between them and validation error rises (high variance).' + (lam === 0 ? ' Try increasing λ.' : '') :
+      lam > 0 && d >= 6 ? 'Regularization keeps the coefficients small: the flexible model now behaves like a simpler one and validation error stays low.' :
+      'A good fit: validation error is close to training error. Choose complexity by validation error, never by training error.';
+    return r;
+  }
+  ['of-d', 'of-l'].forEach(id => $(id).oninput = drawFit);
+  drawFit();
+
+  // ---------- threshold ----------
+  function makeData(nPos, nNeg) {
+    s0 = 99; const pts = [];
+    const clip = v => Math.max(0.01, Math.min(0.99, v));
+    for (let i = 0; i < nPos; i++) pts.push({ s: clip(0.68 + gauss() * 0.17), y: 1 });
+    for (let i = 0; i < nNeg; i++) pts.push({ s: clip(0.3 + gauss() * 0.16), y: 0 });
+    return pts;
+  }
+  const DS = { bal: makeData(50, 50), imb: makeData(10, 490) };
+  function confusion(pts, t) {
+    let tp = 0, fp = 0, tn = 0, fn = 0;
+    pts.forEach(p => { if (p.s >= t) { if (p.y) tp++; else fp++; } else { if (p.y) fn++; else tn++; } });
+    const prec = tp + fp ? tp / (tp + fp) : 1, rec = tp + fn ? tp / (tp + fn) : 0;
+    return { tp, fp, tn, fn, acc: (tp + tn) / pts.length, prec, rec, f1: prec + rec ? 2 * prec * rec / (prec + rec) : 0, fpr: fp + tn ? fp / (fp + tn) : 0 };
+  }
+  function roc(pts) {
+    const ts = [1.01].concat([...new Set(pts.map(p => p.s))].sort((a, b) => b - a), [0]);
+    const curve = ts.map(t => { const c = confusion(pts, t); return [c.fpr, c.rec]; });
+    let auc = 0; for (let i = 1; i < curve.length; i++) auc += (curve[i][0] - curve[i - 1][0]) * (curve[i][1] + curve[i - 1][1]) / 2;
+    return { curve, auc };
+  }
+  function bestThreshold(pts, cfn, cfp) {
+    let best = null;
+    for (let t = 0.02; t <= 0.981; t += 0.02) { const c = confusion(pts, t), cost = c.fn * cfn + c.fp * cfp; if (!best || cost < best.cost) best = { t: +t.toFixed(2), cost }; }
+    return best;
+  }
+  function drawThr() {
+    const pts = DS[$('th-ds').value] || DS.bal, t = +$('th-t').value || 0.5, cfn = +$('th-fn').value || 50, cfp = +$('th-fp').value || 5;
+    $('th-tv').textContent = t.toFixed(2); $('th-fnv').textContent = '$' + cfn; $('th-fpv').textContent = '$' + cfp;
+    const c = confusion(pts, t), cost = c.fn * cfn + c.fp * cfp, best = bestThreshold(pts, cfn, cfp);
+    s0 = 5;
+    $('th-strip').innerHTML = pts.map(p => '<i class="' + (p.y ? 'p' : 'n') + '" style="left:' + (p.s * 100).toFixed(1) + '%;top:' + (p.y ? 30 : 70) + '%;margin-top:' + ((rnd() - 0.5) * 12).toFixed(0) + 'px"></i>').join('') +
+      '<div class="th" style="left:' + (t * 100) + '%"></div>';
+    $('th-cm').innerHTML = '<tr><th></th><th>Predicted fraud</th><th>Predicted legit</th></tr><tr><th>Actual fraud</th><td class="tp">TP ' + c.tp + '</td><td class="fn">FN ' + c.fn + '</td></tr><tr><th>Actual legit</th><td class="fp">FP ' + c.fp + '</td><td class="tn">TN ' + c.tn + '</td></tr>';
+    const pct = v => (v * 100).toFixed(1) + '%';
+    $('th-kpis').innerHTML =
+      '<div class="kpi"><small>Accuracy</small><b>' + pct(c.acc) + '</b></div>' +
+      '<div class="kpi"><small>Precision</small><b>' + pct(c.prec) + '</b></div>' +
+      '<div class="kpi"><small>Recall</small><b>' + pct(c.rec) + '</b></div>' +
+      '<div class="kpi"><small>F1</small><b>' + c.f1.toFixed(2) + '</b></div>' +
+      '<div class="kpi"><small>Business cost</small><b>$' + cost + '</b><i>FN×$' + cfn + ' + FP×$' + cfp + '</i></div>' +
+      '<div class="kpi"><small>Cheapest threshold</small><b>' + best.t.toFixed(2) + '</b><i>cost $' + best.cost + '</i></div>';
+    const r = roc(pts), W = 260, H = 260, X = v => 30 + v * (W - 45), Y = v => H - 30 - v * (H - 45);
+    $('th-roc').innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '"><line x1="' + X(0) + '" y1="' + Y(0) + '" x2="' + X(1) + '" y2="' + Y(1) + '" stroke="var(--border)" stroke-dasharray="4 4"/>' +
+      '<path d="' + r.curve.map((p, i) => (i ? 'L' : 'M') + X(p[0]).toFixed(1) + ' ' + Y(p[1]).toFixed(1)).join('') + '" fill="none" stroke="var(--c)" stroke-width="2"/>' +
+      '<circle cx="' + X(c.fpr) + '" cy="' + Y(c.rec) + '" r="6" fill="var(--bad)"/>' +
+      '<text x="' + (W / 2 - 40) + '" y="' + (H - 8) + '">false positive rate</text><text x="4" y="14">recall (TPR) · ROC AUC ' + r.auc.toFixed(3) + '</text></svg>';
+    const base = pts.filter(p => !p.y).length / pts.length;
+    $('th-note').innerHTML = ($('th-ds').value === 'imb' ? 'Imbalanced data: a model that always says “legit” scores <b>' + pct(base) + ' accuracy</b> and catches nothing. Accuracy is ' + pct(c.acc) + ' here, but precision is ' + pct(c.prec) + ': ' + c.fp + ' false alarms for ' + c.tp + ' real frauds. ' : '') +
+      ($('th-ds').value === 'imb' && t >= 0.35 && t <= 0.65 ? 'With rare positives even a middle threshold gives poor precision: raise the threshold or use the cost slider to find the cheapest point. ' : t < 0.35 ? 'A low threshold catches almost all fraud (high recall) but flags many legitimate transactions.' : t > 0.65 ? 'A high threshold flags only very confident cases: high precision, but fraud slips through.' : 'A middle threshold balances precision and recall.') +
+      ' ROC AUC is the same at every threshold: it measures how well scores separate the classes, not where you cut.';
+    return c;
+  }
+  ['th-ds', 'th-t', 'th-fn', 'th-fp'].forEach(id => $(id).oninput = $(id).onchange = drawThr);
+  $('th-best').onclick = () => { const pts = DS[$('th-ds').value] || DS.bal; $('th-t').value = bestThreshold(pts, +$('th-fn').value, +$('th-fp').value).t; drawThr(); };
+  drawThr();
+
+  window.__mlSim = { errors, confusion, roc, bestThreshold, DS };
+})();
+</script>
+</body>
+</html>
