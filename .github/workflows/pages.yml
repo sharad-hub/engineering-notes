@@ -26,11 +26,25 @@ jobs:
         run: |
           python generate.py .
           python build_site.py
-          touch site/.nojekyll
+      - name: Assemble website
+        # the course site lives in site/ and loads shared files (style.css, deep.css, deep.js)
+        # from the repository root, so publish the whole tree and redirect the root to site/
+        run: |
+          mkdir _public
+          cp -r site style.css deep.css deep.js [0-9][0-9]-* _public/
+          cat > _public/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en"><head><meta charset="utf-8">
+          <title>Engineering notes</title>
+          <meta http-equiv="refresh" content="0; url=site/">
+          <link rel="canonical" href="site/">
+          </head><body><p><a href="site/">Open the course site</a></p></body></html>
+          HTML
+          touch _public/.nojekyll
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: site
+          path: _public
 
   deploy:
     needs: build
