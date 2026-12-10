@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Background Services and Graceful Shutdown</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #475569; --c-soft: #e2e8f0; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #1e293b; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .events { display: grid; gap: 4px; margin: 10px 0; font-size: .86rem; }
+  .events div { display: grid; grid-template-columns: 70px 1fr; gap: 10px; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); }
+  .events div b { font-family: Consolas, monospace; }
+  .events div.k8s { border-left: 4px solid #2563eb; } .events div.app { border-left: 4px solid #16a34a; } .events div.bad { border-left: 4px solid var(--bad); background: color-mix(in srgb, var(--bad) 8%, transparent); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#475569">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← ASP.NET Core topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>⏳ Background services and graceful shutdown</h1>
+    <p>Part 8 of the ASP.NET Core series. IHostedService and BackgroundService, scoped services and exceptions in workers, in-process queues with Channels, periodic work, when to move work out of the web process, and how the host and Kubernetes shut a pod down without losing requests or half-finished jobs. With a shutdown timeline simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#hosted">1. IHostedService &amp; BackgroundService</a>
+    <a href="#pitfalls">2. Worker pitfalls</a>
+    <a href="#channels">3. Queues with Channels</a>
+    <a href="#periodic">4. Periodic &amp; scheduled work</a>
+    <a href="#shutdown">5. How shutdown works</a>
+    <a href="#sim">6. Shutdown simulator ▶</a>
+    <a href="#where">7. Where should the work run?</a>
+    <a href="#qa">8. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="hosted">
+    <h2>1. IHostedService &amp; BackgroundService</h2>
+<pre>public class OutboxPublisher(IServiceScopeFactory scopes, ILogger&lt;OutboxPublisher&gt; log) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                await using var scope = scopes.CreateAsyncScope();
+                var publisher = scope.ServiceProvider.GetRequiredService&lt;IOutboxProcessor&gt;();
+                await publisher.PublishPendingAsync(stoppingToken);       <span class="kw">// pass the token all the way down</span>
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (Exception ex) { log.LogError(ex, "Outbox publishing failed"); }   <span class="kw">// keep the loop alive</span>
+            await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+        }
+    }
+}
+builder.Services.AddHostedService&lt;OutboxPublisher&gt;();</pre>
+    <ul>
+      <li><code>IHostedService</code> has <code>StartAsync</code> / <code>StopAsync</code>; hosted services start in registration order before Kestrel accepts requests and stop in reverse order. <code>BackgroundService</code> wraps a long-running <code>ExecuteAsync</code> loop with a <code>stoppingToken</code>.</li>
+      <li><code>IHostedLifecycleService</code> (.NET 8) adds StartingAsync / StartedAsync / StoppingAsync / StoppedAsync hooks.</li>
+      <li>Hosted services are <b>singletons</b>: create a scope per unit of work for scoped services like DbContext (hosting and DI lesson).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="pitfalls">
+    <h2>2. Worker pitfalls</h2>
+    <ul>
+      <li><b>Blocking startup</b>: in .NET 9 and earlier, the code before the first <code>await</code> in <code>ExecuteAsync</code> runs synchronously during host startup; a long synchronous loop delays (or blocks) the app from ever serving requests. Await early (<code>await Task.Yield()</code>) or upgrade (.NET 10 runs <code>ExecuteAsync</code> fully in the background).</li>
+      <li><b>Unhandled exceptions</b>: since .NET 6 an exception escaping <code>ExecuteAsync</code> <b>stops the host</b> (<code>BackgroundServiceExceptionBehavior.StopHost</code>). Catch and log inside the loop; let truly fatal errors stop the process so Kubernetes restarts it.</li>
+      <li><b>Ignoring the token</b>: work that doesn’t observe <code>stoppingToken</code> delays shutdown until the host timeout, then is cut off mid-operation (simulator below).</li>
+      <li><b>Every replica runs it</b>: with 5 pods, a "nightly cleanup" worker runs 5 times. Use a distributed lock / lease (blob lease, Redis, database), or move it to a scheduled job.</li>
+      <li><b>No durability</b>: in-memory work is lost when the pod dies. If losing it matters, put it in a durable queue first.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="channels">
+    <h2>3. Queues with Channels</h2>
+<pre>builder.Services.AddSingleton(Channel.CreateBounded&lt;EmailJob&gt;(new BoundedChannelOptions(1000)
+    { FullMode = BoundedChannelFullMode.Wait }));               <span class="kw">// backpressure instead of unbounded memory</span>
+
+app.MapPost("/signup", async (SignUp s, Channel&lt;EmailJob&gt; ch, CancellationToken ct) =&gt;
+{ …; await ch.Writer.WriteAsync(new EmailJob(s.Email), ct); return Results.Accepted(); });
+
+public class EmailWorker(Channel&lt;EmailJob&gt; ch, IEmailSender sender) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken ct)
+    {
+        await foreach (var job in ch.Reader.ReadAllAsync(ct))
+            await sender.SendAsync(job, ct);
+    }
+}</pre>
+    <p>Good for best-effort, short work inside one process (sending a non-critical email, warming a cache). Use <b>bounded</b> channels. For work that must not be lost, or must survive deployments and scale across pods, use Azure Service Bus, SQS, RabbitMQ or Kafka with an outbox (microservices course).</p>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="periodic">
+    <h2>4. Periodic &amp; scheduled work</h2>
+<pre>using var timer = new PeriodicTimer(TimeSpan.FromMinutes(5));
+while (await timer.WaitForNextTickAsync(stoppingToken))      <span class="kw">// no overlapping runs, async friendly</span>
+    await RunCleanupAsync(stoppingToken);</pre>
+    <ul>
+      <li><code>PeriodicTimer</code> instead of <code>System.Threading.Timer</code> callbacks: no re-entrancy, natural cancellation.</li>
+      <li>Cron-like schedules with persistence, retries and dashboards: Hangfire, Quartz.NET (clustered with a DB store).</li>
+      <li>Often better outside the web app: Kubernetes <b>CronJob</b>, Azure Container Apps jobs, Azure Functions timer triggers, AWS EventBridge Scheduler + Lambda / ECS tasks. They scale and fail independently of the API.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="shutdown">
+    <h2>5. How shutdown works</h2>
+    <ol>
+      <li>Kubernetes marks the pod <b>Terminating</b>: in parallel, it runs the <code>preStop</code> hook and starts removing the pod from Service endpoints (kube-proxy, ingress controllers and load balancers update over a few seconds).</li>
+      <li>After preStop, the kubelet sends <b>SIGTERM</b>. .NET triggers <code>ApplicationStopping</code>; Kestrel stops accepting new connections and lets in-flight requests finish.</li>
+      <li>The host calls <code>StopAsync</code> on hosted services in reverse order; <code>BackgroundService</code> cancels <code>stoppingToken</code> and waits for <code>ExecuteAsync</code> to end, up to <code>HostOptions.ShutdownTimeout</code> (30 s by default).</li>
+      <li>If the process is still running when <code>terminationGracePeriodSeconds</code> (30 s by default, preStop included) runs out, Kubernetes sends <b>SIGKILL</b>: everything stops mid-flight.</li>
+    </ol>
+<pre>builder.Services.Configure&lt;HostOptions&gt;(o =&gt; o.ShutdownTimeout = TimeSpan.FromSeconds(25));
+
+<span class="kw"># deployment.yaml</span>
+terminationGracePeriodSeconds: 45
+lifecycle:
+  preStop:
+    sleep: { seconds: 5 }        <span class="kw"># K8s 1.30+; older: exec ["sleep","5"] (needs a shell in the image)</span></pre>
+    <div class="callout info">Rule: preStop delay ≥ endpoint propagation time, and preStop + app shutdown time &lt; terminationGracePeriodSeconds. Make background work cancellable and idempotent so an interrupted item is simply retried.</div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="sim">
+    <h2>6. Shutdown simulator ▶</h2>
+    <p class="lead">A pod is deleted during a rolling update while serving 100 requests per second and processing a batch of jobs.</p>
+    <div class="form">
+      <label><span>preStop sleep <b id="sd-sv"></b></span><input type="range" id="sd-s" min="0" max="20" step="1" value="0"></label>
+      <label><span>Endpoint removal takes <b id="sd-pv"></b></span><input type="range" id="sd-p" min="1" max="15" step="1" value="5"></label>
+      <label><span>Longest in-flight request <b id="sd-rv"></b></span><input type="range" id="sd-r" min="0" max="30" step="1" value="2"></label>
+      <label><span>Job item duration <b id="sd-iv"></b></span><input type="range" id="sd-i" min="1" max="60" step="1" value="8"></label>
+      <label><span>Items left in the batch <b id="sd-nv"></b></span><input type="range" id="sd-n" min="1" max="20" step="1" value="6"></label>
+      <label><span>Job and the stopping token</span><select id="sd-m"><option value="token">passes it into each operation</option><option value="between">checks it between items</option><option value="ignore" selected>ignores it</option></select></label>
+      <label><span>HostOptions.ShutdownTimeout <b id="sd-hv"></b></span><input type="range" id="sd-h" min="5" max="120" step="5" value="30"></label>
+      <label><span>terminationGracePeriodSeconds <b id="sd-gv"></b></span><input type="range" id="sd-g" min="10" max="120" step="5" value="30"></label>
+    </div>
+    <div class="events" id="sd-ev"></div>
+    <div class="kpis" id="sd-kpis"></div>
+    <div class="callout info" id="sd-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="where">
+    <h2>7. Where should the work run?</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Work</th><th>Run it in</th></tr>
+      <tr><td>Short, best-effort, tied to this process (cache refresh, metrics flush)</td><td>BackgroundService in the API</td></tr>
+      <tr><td>Must not be lost, retried, scaled independently</td><td>Durable queue + separate worker deployment (scaled by KEDA on queue length)</td></tr>
+      <tr><td>Scheduled, once per cluster</td><td>Kubernetes CronJob, Container Apps job, Functions timer, EventBridge Scheduler</td></tr>
+      <tr><td>Long workflows with steps, waits and compensation</td><td>Durable Functions, Temporal, Step Functions, sagas (microservices course)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Interview Q&amp;A</h2>
+    <details><summary>IHostedService vs BackgroundService?</summary>IHostedService is the interface with StartAsync and StopAsync, called by the host at startup and shutdown. BackgroundService is a base class implementing it for long-running loops: you override ExecuteAsync and get a stoppingToken that is cancelled on shutdown.</details>
+    <details><summary>A background job blocks app shutdown. Why and how do you fix it?</summary>The job doesn’t observe the stopping token (or calls APIs without passing it), so StopAsync waits until HostOptions.ShutdownTimeout and Kubernetes may SIGKILL the pod mid-item. Pass the token into every async call, check it between items, keep items short and idempotent so an interrupted one can be retried, set ShutdownTimeout below terminationGracePeriodSeconds, and move long jobs to a durable queue or a separate job.</details>
+    <details><summary>How do you avoid failed requests during a rolling deployment?</summary>Readiness probes so new pods get traffic only when ready; a preStop delay so the old pod keeps serving while endpoints are removed; Kestrel draining in-flight requests after SIGTERM; a grace period long enough for that; and clients retrying idempotent requests. Also a PodDisruptionBudget and maxUnavailable 0 / maxSurge for capacity.</details>
+    <details><summary>What happens when ExecuteAsync throws?</summary>Since .NET 6 the default behavior is StopHost: the exception is logged and the whole application stops (in Kubernetes the pod restarts). Before that it was silently ignored and the worker just died. Catch and handle recoverable errors inside the loop.</details>
+    <details><summary>How do you run a scheduled job only once with several replicas?</summary>Take a distributed lock or lease (blob lease, Redis lock with expiry, database row lock) so only one instance runs it, or better, run it outside the API as a Kubernetes CronJob, Container Apps job or a timer-triggered Function.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  function shutdown(o) {
+    const ev = [], RATE = 100;
+    const sigterm = o.preStop;
+    ev.push([0, 'k8s', 'Pod deleted: preStop starts' + (o.preStop ? ' (sleep ' + o.preStop + ' s)' : ' (none)') + ', endpoint removal starts']);
+    ev.push([o.prop, 'k8s', 'Pod removed from all endpoints / load balancers']);
+    ev.push([sigterm, 'k8s', 'SIGTERM sent → ApplicationStopping, Kestrel stops accepting']);
+    const misrouted = Math.max(0, o.prop - sigterm);
+    if (misrouted > 0) ev.push([sigterm, 'bad', 'Traffic still routed here for ' + misrouted + ' s → about ' + misrouted * RATE + ' requests refused (502/503)']);
+    const reqDone = sigterm + o.req;
+    const cur = o.item / 2;                                    // current item is half done
+    const jobNeed = o.mode === 'token' ? 0.2 : o.mode === 'between' ? cur : cur + (o.items - 1) * o.item;
+    const jobDone = sigterm + jobNeed;
+    const hostGivesUp = sigterm + o.host;
+    const kill = o.grace;
+    let exit, killed = false, jobState, reqCut = false;
+    const need = Math.max(reqDone, jobDone);
+    exit = Math.min(need, hostGivesUp) + 0.2;
+    if (exit > kill) { exit = kill; killed = true; }
+    if (o.req > 0) ev.push([Math.min(reqDone, exit), reqDone <= exit ? 'app' : 'bad', reqDone <= exit ? 'In-flight requests drained' : 'In-flight requests cut off']);
+    if (reqDone > exit) reqCut = true;
+    if (jobDone <= exit) {
+      jobState = o.mode === 'token' ? 'cancelled cleanly (current item retried later)' : o.mode === 'between' ? 'stopped after current item' : 'whole batch completed';
+      ev.push([jobDone, 'app', 'Job ' + jobState]);
+    } else {
+      jobState = 'abandoned mid-item';
+      ev.push([exit, 'bad', 'Job ' + (killed ? 'killed by SIGKILL' : 'abandoned after ShutdownTimeout') + ' in the middle of an item']);
+    }
+    if (!killed && need > hostGivesUp) ev.push([hostGivesUp, 'bad', 'ShutdownTimeout (' + o.host + ' s) reached: host stops waiting']);
+    ev.push([exit, killed ? 'bad' : 'app', killed ? 'SIGKILL at grace period (' + o.grace + ' s)' : 'Process exits (code 0)']);
+    ev.sort((a, b) => a[0] - b[0]);
+    return { ev, misrouted, refused: misrouted * RATE, exit, killed, jobState, reqCut, clean: !killed && misrouted === 0 && !reqCut && jobDone <= exit };
+  }
+  function render() {
+    const o = { preStop: +$('sd-s').value, prop: +$('sd-p').value, req: +$('sd-r').value, item: +$('sd-i').value, items: +$('sd-n').value, mode: $('sd-m').value, host: +$('sd-h').value, grace: +$('sd-g').value };
+    ['s', 'p', 'r', 'i', 'h', 'g'].forEach(k => { $('sd-' + k + 'v').textContent = $('sd-' + k).value + ' s'; }); $('sd-nv').textContent = o.items;
+    const r = shutdown(o);
+    $('sd-ev').innerHTML = r.ev.map(e => '<div class="' + e[1] + '"><b>' + (Math.round(e[0] * 10) / 10) + ' s</b><span>' + e[2] + '</span></div>').join('');
+    $('sd-kpis').innerHTML = [['Requests refused', r.refused, r.refused ? 'bad' : 'good', 'routed after SIGTERM'], ['Pod gone after', (Math.round(r.exit * 10) / 10) + ' s', r.killed ? 'bad' : '', r.killed ? 'SIGKILL' : 'clean exit'], ['Background job', r.jobState.split(' (')[0], /abandoned/.test(r.jobState) ? 'bad' : 'good', ''], ['Graceful?', r.clean ? 'yes' : 'no', r.clean ? 'good' : 'bad', r.reqCut ? 'requests cut' : '']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('sd-note').innerHTML = r.misrouted ? 'SIGTERM arrives before load balancers stop sending traffic, so new requests hit a server that no longer accepts them. Add a preStop sleep of at least ' + o.prop + ' s.' :
+      /abandoned/.test(r.jobState) ? 'The job ignores the stopping token (or takes longer than the timeouts allow) and is cut off in the middle of an item: partial writes, duplicate side effects on retry. Pass the token, keep items short and idempotent, and keep ShutdownTimeout + preStop below the grace period.' :
+      r.killed ? 'Everything finished only after the grace period, so the kubelet killed the process. Raise terminationGracePeriodSeconds or shorten the work.' :
+      'Traffic drained before SIGTERM, in-flight requests finished, and the job stopped cooperatively: a graceful shutdown.';
+    return r;
+  }
+  ['sd-s', 'sd-p', 'sd-r', 'sd-i', 'sd-n', 'sd-h', 'sd-g'].forEach(id => { $(id).oninput = render; });
+  $('sd-m').onchange = render;
+  render();
+
+  window.__shutSim = { shutdown };
+})();
+</script>
+</body>
+</html>

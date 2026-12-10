@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Blob Storage &amp; Large Files</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0284c7; --c-soft: #e0f2fe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #082f49; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .chart { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .path { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; font-size: .84rem; }
+  .path span { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); text-align: center; }
+  .path span small { display: block; color: var(--muted); font-size: .72rem; }
+  .path i { color: var(--muted); font-style: normal; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#0284c7">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🪣 Blob storage &amp; large files</h1>
+    <p>Part 12 of the System Design series. How object stores like S3 and Azure Blob Storage work inside, how they reach eleven nines of durability with replication and erasure coding, how to upload and serve large files directly with pre-signed URLs and multipart uploads, how to process them safely, and how to control the bill with storage tiers. With a durability calculator, an upload simulator and a lifecycle cost model</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. Blobs don't belong in the database</a>
+    <a href="#model">2. The object storage model</a>
+    <a href="#inside">3. Inside an object store</a>
+    <a href="#durability">4. Durability calculator ▶</a>
+    <a href="#upload">5. Uploading large files</a>
+    <a href="#usim">6. Upload simulator ▶</a>
+    <a href="#serve">7. Serving and downloading</a>
+    <a href="#pipeline">8. Processing pipeline</a>
+    <a href="#tiers">9. Tiers and lifecycle cost ▶</a>
+    <a href="#security">10. Security and data protection</a>
+    <a href="#clouds">11. Azure &amp; AWS mapping</a>
+    <a href="#incidents">12. Real-world incidents</a>
+    <a href="#qa">13. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. Blobs don't belong in the database</h2>
+    <p class="lead">Photos, videos, documents, backups, model weights and logs are large, immutable and read sequentially. Databases are built for small, mutable, indexed records. Putting blobs in the database bloats backups and replicas, evicts useful pages from the buffer pool and makes every read pass through your most expensive tier.</p>
+    <div class="path">
+      <span>📱 Client</span><i>→ 1. ask to upload →</i>
+      <span>API<small>auth, validate, write metadata row</small></span><i>→ 2. pre-signed URL →</i>
+      <span>📱 Client</span><i>→ 3. PUT bytes directly →</i>
+      <span>Object store<small>S3 / Blob Storage</small></span><i>→ 4. event →</i>
+      <span>Workers<small>scan, thumbnails, index</small></span><i>→ 5. serve via →</i>
+      <span>CDN<small>signed, cached</small></span>
+    </div>
+    <div class="callout info"><b>The standard split</b>: a <b>metadata store</b> (SQL / NoSQL) holds the owner, name, size, content type, checksum, status and the object key; the <b>object store</b> holds the bytes under an opaque key; a <b>CDN</b> serves them. Your API servers never stream large files: clients upload and download directly with short-lived signed URLs.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="model">
+    <h2>2. The object storage model</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Flat namespace</b>: account / container (bucket) / key. "Folders" are just key prefixes and <code>/</code> delimiters in list calls. Azure Data Lake Storage Gen2 adds a real hierarchical namespace (atomic directory rename, POSIX ACLs) for analytics.</li>
+          <li><b>Objects are immutable</b> as a whole: you replace them, you don't edit byte ranges in place (Azure append and page blobs are the exceptions).</li>
+          <li><b>Strong read-after-write consistency</b> for puts, overwrites and lists in S3 (since Dec 2020) and Azure Blob Storage.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>ETags and conditional requests</b>: <code>If-Match</code> for optimistic concurrency, <code>If-None-Match: *</code> for create-only (no overwrite). S3 now supports both on PUT.</li>
+          <li><b>Metadata and tags</b> on each object; index tags (Azure) or S3 inventory / metadata tables for querying by them at scale.</li>
+          <li><b>Versioning</b>: every overwrite or delete keeps the previous version; essential protection against bugs and ransomware.</li>
+          <li><b>Limits</b>: S3 objects up to 5 TB (multipart, up to 10,000 parts); Azure block blobs up to ~190 TiB (50,000 blocks of up to 4,000 MiB).</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="inside">
+    <h2>3. Inside an object store</h2>
+    <p class="lead">If you were asked to "design S3", these are the layers to draw. (Azure Storage's published design follows the same shape: front-end, partition layer, stream layer.)</p>
+    <div class="tablewrap"><table>
+      <tr><th>Layer</th><th>Job</th><th>Key ideas</th></tr>
+      <tr><td><b>Front-end / API</b></td><td>Auth (signatures, SAS, IAM), request routing, throttling</td><td>Stateless, behind load balancers; routes by account and key range</td></tr>
+      <tr><td><b>Metadata / partition layer</b></td><td>Maps (bucket, key) → where the data lives; listing; versioning</td><td>A sharded, strongly consistent key-value index, range-partitioned by key; hot ranges split automatically (hence "spread your prefixes")</td></tr>
+      <tr><td><b>Data / stream layer</b></td><td>Stores bytes durably on disks across failure domains</td><td>Append-only extents; replicated synchronously while hot, then <b>erasure coded</b> when sealed to cut cost</td></tr>
+      <tr><td><b>Background services</b></td><td>Repair, scrubbing, garbage collection, lifecycle transitions, replication to other regions</td><td>Continuous checksum verification (bit rot), re-replication when disks die, async geo-replication</td></tr>
+    </table></div>
+    <div class="two">
+      <div class="callout info"><b>Replication</b>: store 3 full copies in different fault domains or zones. Simple, fast reads and repair, 200% overhead.</div>
+      <div class="callout ok"><b>Erasure coding</b>: split into <i>k</i> data fragments plus <i>m</i> parity fragments; any <i>k</i> of the <i>k+m</i> rebuild the object. RS(10,4) survives 4 lost fragments at 40% overhead. Costs CPU and a wider read for repair. Azure uses Local Reconstruction Codes (LRC) to make repairs cheaper.</div>
+    </div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="durability">
+    <h2>4. Durability calculator ▶</h2>
+    <p class="lead">Data is lost when more fragments of the same object fail than the scheme can tolerate before repair finishes. That depends on the disk failure rate, the repair time, and how many failures the scheme survives. A standard approximation, with independent failures:</p>
+    <p class="simnote">P(loss per object per year) ≈ n·AFR × C(n−1, m) × (AFR × repair time / 1 year)<sup>m</sup>, where n = fragments, m = failures tolerated.</p>
+    <div class="form">
+      <label><span>Annual disk failure rate (AFR) <b id="du-av"></b></span><input type="range" id="du-a" min="0.5" max="10" step="0.5" value="2"></label>
+      <label><span>Time to repair a lost fragment <b id="du-tv"></b></span><input type="range" id="du-t" min="1" max="168" step="1" value="24"></label>
+      <label><span>Objects stored <b id="du-ov"></b></span><input type="range" id="du-o" min="6" max="12" step="1" value="9"></label>
+    </div>
+    <div class="tablewrap"><table id="du-table"></table></div>
+    <div class="callout warn" id="du-note"></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="upload">
+    <h2>5. Uploading large files</h2>
+    <div class="two">
+      <div>
+        <h3>Direct upload with a pre-signed URL / SAS</h3>
+<pre><span class="kw">// API: authorise, create the metadata row, hand out a short-lived write-only URL</span>
+app.MapPost("/files", async (NewFile req, ClaimsPrincipal user, BlobServiceClient svc, Db db) =&gt; {
+    if (req.Size &gt; 5L * 1024 * 1024 * 1024) return Results.BadRequest("too large");
+    var key = $"u/{user.Id()}/{Guid.CreateVersion7()}";              <span class="kw">// never trust the client's file name as the key</span>
+    var blob = svc.GetBlobContainerClient("uploads").GetBlobClient(key);
+    var key2 = await svc.GetUserDelegationKeyAsync(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddMinutes(15));
+    var sas = new BlobSasBuilder(BlobSasPermissions.Create | BlobSasPermissions.Write, DateTimeOffset.UtcNow.AddMinutes(15))
+        { BlobContainerName = "uploads", BlobName = key, ContentType = req.ContentType }
+        .ToSasQueryParameters(key2, svc.AccountName);
+    await db.Files.AddAsync(new FileRow(key, user.Id(), req.Name, req.Size, Status: "PENDING"));
+    await db.SaveChangesAsync();
+    return Results.Ok(new { uploadUrl = $"{blob.Uri}?{sas}", key });
+});</pre>
+      </div>
+      <div>
+        <h3>Multipart / block upload</h3>
+        <ol>
+          <li>Split the file into parts (S3: 5 MiB–5 GiB, Azure blocks up to 4,000 MiB).</li>
+          <li>Upload parts <b>in parallel</b>, each with its own checksum (<code>Content-MD5</code> / CRC32C / SHA-256).</li>
+          <li>Retry only failed parts; resume after a crash by listing uploaded parts.</li>
+          <li><b>Complete</b> (S3 CompleteMultipartUpload / Azure Put Block List) atomically assembles the object.</li>
+          <li>Lifecycle rule to <b>abort incomplete uploads</b> after N days, or you pay for orphaned parts.</li>
+        </ol>
+        <p>On S3, presign each part URL; on Azure, one SAS covers all blocks. For browsers and mobile, the <b>tus</b> protocol or the cloud SDKs handle resumption.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="usim">
+    <h2>6. Upload simulator ▶</h2>
+    <p class="lead">Compare a single PUT with a multipart upload. One TCP connection is limited by its window and the round-trip time (throughput ≈ window ÷ RTT), so parallel parts both fill the pipe and confine a network failure to one part.</p>
+    <div class="form">
+      <label><span>File size <b id="us-sv"></b></span><input type="range" id="us-s" min="0" max="5" step="0.1" value="3.3"></label>
+      <label><span>Link bandwidth <b id="us-bv"></b></span><input type="range" id="us-b" min="1" max="1000" step="1" value="100"></label>
+      <label><span>Round trip to the storage region <b id="us-rv"></b></span><input type="range" id="us-r" min="5" max="300" step="5" value="80"></label>
+      <label><span>Connection drops (per GB sent) <b id="us-fv"></b></span><input type="range" id="us-f" min="0" max="3" step="0.1" value="0.5"></label>
+      <label><span>Part size <b id="us-pv"></b></span><select id="us-p"><option value="8">8 MiB</option><option value="16" selected>16 MiB</option><option value="64">64 MiB</option><option value="256">256 MiB</option><option value="1024">1 GiB</option></select></label>
+      <label><span>Parallel parts <b id="us-cv"></b></span><input type="range" id="us-c" min="1" max="32" step="1" value="8"></label>
+    </div>
+    <div class="tablewrap"><table id="us-table"></table></div>
+    <div class="callout info" id="us-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="serve">
+    <h2>7. Serving and downloading</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>CDN in front</b> with the storage account as origin; private origin access (Origin Access Control in CloudFront, Private Link origin in Front Door) so the bucket isn't public.</li>
+          <li><b>Signed URLs or signed cookies</b> with short expiry for private content; long-cacheable <b>immutable keys</b> (new key per version) for public assets.</li>
+          <li><b>Range requests</b> (<code>Range: bytes=…</code>): resumable downloads, video seeking, parallel downloads of large files.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Content-Type and Content-Disposition</b> set on upload (and validated): serve user content from a separate domain so an uploaded HTML file can't run script on your main origin.</li>
+          <li><b>Image variants</b>: precompute common sizes on upload, or resize on the fly at the edge with caching (watch cache-key explosion from arbitrary sizes: allow a fixed list).</li>
+          <li><b>Egress</b> is often the biggest line on the bill: CDN offload, compression, modern formats (AVIF / WebP), and keeping compute in the same region as the data.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="pipeline">
+    <h2>8. Processing pipeline</h2>
+    <div class="steps">
+      <div class="step"><b>1. Upload lands</b> in a <i>quarantine</i> container; metadata status = PENDING.</div>
+      <div class="step"><b>2. Event</b>: BlobCreated (Event Grid) / s3:ObjectCreated (EventBridge, SQS) → queue. Events are at-least-once: handlers must be idempotent (key + ETag).</div>
+      <div class="step"><b>3. Validate</b>: size, real content type (magic bytes, not the extension), checksum; malware scan (Defender for Storage, GuardDuty Malware Protection for S3).</div>
+      <div class="step"><b>4. Process</b>: thumbnails, transcoding, text extraction, embeddings; outputs to a separate container.</div>
+      <div class="step"><b>5. Promote</b>: copy to the clean container, status = READY in the same step that makes it visible; delete the quarantine copy.</div>
+      <div class="step"><b>6. Reconcile</b>: a periodic job finds PENDING rows with no blob (abandoned uploads) and blobs with no row (orphans).</div>
+    </div>
+    <div class="callout warn"><b>Don't trust "the upload finished" from the client.</b> The client may never call your "complete" endpoint. Drive state from the storage event, and treat the metadata row and the blob as two systems that need reconciliation.</div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="tiers">
+    <h2>9. Tiers and lifecycle cost ▶</h2>
+    <p class="lead">Most stored data is rarely read after its first weeks. Cooler tiers charge less to store and more to read, with minimum retention periods; archive needs hours to rehydrate. Lifecycle rules move data automatically by age (or by last access).</p>
+    <div class="tablewrap"><table>
+      <tr><th>Tier</th><th>Azure</th><th>AWS</th><th>Storage $/GB-month*</th><th>Read cost</th><th>Minimum days</th><th>Access</th></tr>
+      <tr><td>Hot</td><td>Hot</td><td>S3 Standard</td><td>~0.020</td><td>lowest</td><td>—</td><td>ms</td></tr>
+      <tr><td>Cool</td><td>Cool</td><td>Standard-IA</td><td>~0.011</td><td>~$0.01 / GB</td><td>30</td><td>ms</td></tr>
+      <tr><td>Cold</td><td>Cold</td><td>Glacier Instant Retrieval</td><td>~0.004</td><td>~$0.03 / GB</td><td>90</td><td>ms</td></tr>
+      <tr><td>Archive</td><td>Archive</td><td>Glacier Deep Archive</td><td>~0.001–0.002</td><td>~$0.02 / GB + a rehydrated copy + hours</td><td>180</td><td>1–48 hours</td></tr>
+    </table></div>
+    <p class="simnote">* Illustrative list prices for a single region with locally redundant storage; check current pricing. Zone / geo redundancy costs roughly 1.25–2× more. S3 Intelligent-Tiering and Azure last-access-based policies move objects automatically for a small monitoring fee.</p>
+    <div class="form">
+      <label><span>New data per month <b id="lc-nv"></b></span><input type="range" id="lc-n" min="1" max="500" step="1" value="50"></label>
+      <label><span>Share of older data read each month <b id="lc-rv"></b></span><input type="range" id="lc-r" min="0" max="50" step="1" value="3"></label>
+      <label><span>Months shown <b id="lc-mv"></b></span><input type="range" id="lc-m" min="6" max="60" step="6" value="36"></label>
+    </div>
+    <div class="tablewrap"><table id="lc-table"></table></div>
+    <svg id="lc-svg" class="chart" viewBox="0 0 760 240"></svg>
+    <div class="callout info" id="lc-note"></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="security">
+    <h2>10. Security and data protection</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Private by default</b>: block public access at the account / bucket level; serve through a CDN with private origin access.</li>
+          <li><b>Identity over keys</b>: Managed Identity / IAM roles for services; user-delegation SAS (signed with Entra ID credentials, revocable) instead of account-key SAS; never ship account keys to clients.</li>
+          <li><b>Scope SAS / pre-signed URLs tightly</b>: one object, minimal permissions, minutes of validity, content type and size conditions (S3 POST policy).</li>
+          <li><b>Encryption</b>: always on at rest (SSE); customer-managed keys in Key Vault / KMS for compliance and crypto-shredding.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Versioning + soft delete</b>: undo accidental deletes and overwrites.</li>
+          <li><b>Immutability (WORM)</b>: time-based retention and legal holds (Azure immutable storage, S3 Object Lock) for compliance records and ransomware-proof backups.</li>
+          <li><b>Private endpoints</b> and firewall rules so storage is reachable only from your network.</li>
+          <li><b>Logging</b>: storage access logs / CloudTrail data events for who read what; alert on mass deletes and unusual egress.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="clouds">
+    <h2>11. Azure &amp; AWS mapping</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Concern</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Object storage</td><td>Blob Storage (block, append, page blobs); ADLS Gen2 with hierarchical namespace</td><td>S3 (general purpose, directory buckets / Express One Zone for low latency)</td></tr>
+      <tr><td>Redundancy</td><td>LRS (3 copies, one DC), ZRS (3 zones), GRS / GZRS (+ async copy to paired region), RA-GZRS (readable secondary)</td><td>S3 Standard stores across ≥3 AZs; One Zone-IA; Cross-Region Replication</td></tr>
+      <tr><td>Signed access</td><td>SAS (account, service, user delegation)</td><td>Pre-signed URLs, POST policies, CloudFront signed URLs / cookies</td></tr>
+      <tr><td>Events</td><td>Event Grid BlobCreated / BlobDeleted</td><td>S3 Event Notifications, EventBridge</td></tr>
+      <tr><td>Lifecycle</td><td>Lifecycle management policies, last-access tracking</td><td>Lifecycle rules, Intelligent-Tiering</td></tr>
+      <tr><td>Bulk transfer</td><td>AzCopy, Data Box</td><td>S3 Transfer Acceleration, DataSync, Snowball</td></tr>
+      <tr><td>Protection</td><td>Soft delete, versioning, immutable storage, Defender for Storage</td><td>Versioning, Object Lock, MFA delete, GuardDuty S3 protection</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="incidents">
+    <h2>12. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>Millions of customer records exposed</td><td>A bucket / container set to public read for "quick sharing"</td><td>Account-level public access block, policy-as-code, scanning for public resources</td></tr>
+      <tr><td>A cleanup script deleted a year of user uploads</td><td>Wrong prefix in a delete loop; no versioning or soft delete</td><td>Versioning + soft delete, least-privilege identities without delete permission, dry runs</td></tr>
+      <tr><td>Egress bill 10× the storage bill</td><td>Mobile app downloaded full-size originals instead of thumbnails, no CDN</td><td>Variants per device, CDN, monitor egress per route</td></tr>
+      <tr><td>A share link worked for anyone, a year later</td><td>Account-key SAS with one-year expiry pasted into a ticket</td><td>User-delegation SAS with short expiry; stored access policies to revoke; rotate keys</td></tr>
+      <tr><td>Throttling (503 Slow Down) during a batch import</td><td>All keys under one date prefix, sequential names: one hot partition</td><td>Spread load across prefixes, ramp up gradually, retry with backoff</td></tr>
+      <tr><td>Storage cost kept rising with no new users</td><td>Incomplete multipart uploads and old versions never cleaned up</td><td>Lifecycle rules: abort incomplete uploads, expire non-current versions</td></tr>
+      <tr><td>Stored XSS through an uploaded SVG</td><td>User files served from the main domain with their declared content type</td><td>Separate user-content domain, <code>Content-Disposition: attachment</code>, sanitise or rasterise SVGs</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="qa">
+    <h2>13. Interview Q&amp;A</h2>
+    <details><summary>How would you let users upload 5 GB videos?</summary>The API authorises the user and creates a metadata row, then returns a short-lived, write-only pre-signed URL (or a multipart upload ID with per-part URLs). The client uploads directly to the object store in parallel parts with checksums and retries failed parts; it can resume after a crash. Completion is driven by the storage event, which enqueues validation, malware scanning and transcoding; the row moves to READY. Lifecycle rules abort incomplete uploads. The API servers never handle the bytes.</details>
+    <details><summary>How do object stores achieve 11 nines of durability?</summary>Spreading fragments across independent failure domains (disks, racks, zones), replicating or erasure coding so several fragments can be lost, continuous scrubbing to detect bit rot, and fast automatic repair so the window in which further failures could cause loss is short. Durability is mostly a function of tolerated failures and repair time. Cross-region replication protects against losing a region, and versioning against the biggest risk of all: your own deletes.</details>
+    <details><summary>Replication or erasure coding?</summary>Replication: simple, fast reads and repairs, 3× storage. Erasure coding: much lower overhead (1.4–1.5×) for similar or better durability, but more CPU, wider reads and network traffic on repair, and higher latency for small objects. Object stores replicate fresh, hot data and erasure code it once sealed; small objects are packed together before coding.</details>
+    <details><summary>Why not store files in the database?</summary>It bloats the database, its backups and its replicas, wastes buffer pool memory, makes the most expensive and least scalable tier serve sequential bytes, and you can't use CDNs or direct uploads. Store metadata in the database and bytes in object storage, with the object key in the row. Small blobs (a few KB, like avatars in some systems) are a judgement call.</details>
+    <details><summary>How do you keep the metadata row and the blob consistent?</summary>They're two systems without a shared transaction. Write the row first as PENDING, upload, and let the storage event mark it READY. Make handlers idempotent. Run a reconciliation job for PENDING rows without blobs and blobs without rows. For deletes, mark the row deleted, then delete the blob asynchronously (with versioning as a safety net).</details>
+    <details><summary>How do you reduce storage cost for a photo service?</summary>Lifecycle tiering by age or last access (hot → cool → cold), dedupe by content hash, store optimised variants and compress (AVIF / WebP), remove non-current versions and incomplete uploads after a window, choose redundancy per data class (originals ZRS / GRS, regenerable thumbnails LRS), and serve through a CDN to cut egress and read transactions.</details>
+    <details><summary>Design a Dropbox-like file sync: what about large files that change slightly?</summary>Split files into chunks with content-defined chunking (rolling hash boundaries, so an insert near the start doesn't shift every chunk), identify chunks by content hash, and upload only chunks the server doesn't already have. A file is a list of chunk hashes in the metadata store; a new version is a new list. That gives delta sync, deduplication across users and resumable uploads. Conflicts are detected with version numbers and saved as conflicted copies.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 4. Durability ---------- */
+  const SCHEMES = [
+    { id: 'r2', name: '2× replication', n: 2, k: 1 },
+    { id: 'r3', name: '3× replication', n: 3, k: 1 },
+    { id: 'rs63', name: 'Erasure code RS(6,3)', n: 9, k: 6 },
+    { id: 'rs104', name: 'Erasure code RS(10,4)', n: 14, k: 10 },
+    { id: 'lrc', name: 'LRC(12,2,2) (Azure-style)', n: 16, k: 12, mEff: 3, repairK: 6 }
+  ];
+  function choose(n, r) { let c = 1; for (let i = 0; i < r; i++) c = c * (n - i) / (i + 1); return c; }
+  function durability(afrPct, repairH, objects) {
+    const a = afrPct / 100, p = a * repairH / 8760;
+    return SCHEMES.map(s => {
+      const m = s.mEff !== undefined ? s.mEff : s.n - s.k;     // LRC tolerates any 3, most 4-failure patterns
+      const pLoss = Math.min(1, s.n * a * choose(s.n - 1, m) * Math.pow(p, m));
+      const nines = -Math.log10(pLoss);
+      const expectedLost = pLoss * objects;
+      return { ...s, m, overhead: s.n / s.k, pLoss, nines, expectedLost, repairReads: s.repairK || s.k };
+    });
+  }
+  function renderDu() {
+    const a = +$('du-a').value, t = +$('du-t').value, objs = Math.pow(10, +$('du-o').value);
+    $('du-av').textContent = a + '%'; $('du-tv').textContent = t >= 48 ? (t / 24).toFixed(1) + ' days' : t + ' h'; $('du-ov').textContent = '10^' + $('du-o').value;
+    const res = durability(a, t, objs);
+    $('du-table').innerHTML = '<tr><th>Scheme</th><th>Survives</th><th>Storage overhead</th><th>Fragments read to repair one</th><th>Annual loss probability per object</th><th>Durability</th><th>Objects lost per year (of ' + objs.toExponential(0).replace('e+', '×10^') + ')</th></tr>' +
+      res.map(r => '<tr><td><b>' + r.name + '</b></td><td>' + r.m + ' lost fragment' + (r.m > 1 ? 's' : '') + '</td><td>' + r.overhead.toFixed(2) + '×</td><td>' + r.repairReads + '</td><td>' + r.pLoss.toExponential(1) + '</td><td class="' + (r.nines >= 11 ? 'good' : r.nines >= 8 ? 'meh' : 'bad') + '">' + Math.min(30, r.nines).toFixed(1) + ' nines</td><td>' + (r.expectedLost >= 1 ? Math.round(r.expectedLost).toLocaleString() : r.expectedLost.toExponential(1)) + '</td></tr>').join('');
+    const r3 = res[1], rs = res[3];
+    $('du-note').innerHTML = 'RS(10,4) gives ' + (rs.nines > r3.nines ? 'better' : 'similar') + ' durability than 3× replication (' + rs.nines.toFixed(1) + ' vs ' + r3.nines.toFixed(1) + ' nines) for ' + rs.overhead.toFixed(1) + '× instead of 3× storage. Halving repair time adds about as many nines as the scheme tolerates failures, which is why fast, parallel repair matters as much as the code. <b>Caveat</b>: real losses come from correlated failures (a rack, a bad firmware batch, a region) and from software bugs and operators, which this model ignores; that is why providers spread fragments across zones and why you still need versioning and backups.';
+    return res;
+  }
+  ['du-a', 'du-t', 'du-o'].forEach(id => { $(id).oninput = renderDu; $(id).onchange = renderDu; });
+  renderDu();
+
+  /* ---------- 6. Upload simulator ---------- */
+  const WINDOW_MB = 4;                                   // effective TCP window per connection
+  function upload(sizeMB, bwMbps, rttMs, dropsPerGB, partMB, par) {
+    const bw = bwMbps / 8, rtt = rttMs / 1000;           // MB/s, s
+    const perConn = Math.min(bw, WINDOW_MB / rtt);
+    const lam = dropsPerGB / 1024;                        // failures per MB
+    // single PUT: one connection; any drop restarts from zero
+    const tOnce = sizeMB / perConn + 2 * rtt;
+    const pOk = Math.exp(-lam * sizeMB);
+    const single = { time: pOk > 1e-9 ? (Math.exp(lam * sizeMB) - 1) / lam / perConn + 2 * rtt / pOk : Infinity, resentMB: pOk > 1e-9 ? sizeMB * (1 / pOk - 1) * 0.5 : Infinity, attempts: 1 / pOk, tOnce };
+    if (lam === 0) { single.time = tOnce; single.resentMB = 0; single.attempts = 1; }
+    // multipart: parts in parallel; throughput min(bw, par * perConn)
+    const parts = Math.ceil(sizeMB / partMB), eff = Math.min(bw, Math.min(par, parts) * perConn), share = eff / Math.min(par, parts);
+    const pPart = Math.exp(-lam * partMB), expTries = 1 / pPart;
+    const resent = parts * partMB * (expTries - 1) * 0.5;
+    const time = (sizeMB + resent) / eff + Math.ceil(parts / par) * rtt + 2 * rtt;
+    const multi = { time, resentMB: resent, parts, eff, share, tooMany: parts > 10000, perConn };
+    return { single, multi, perConn, bw };
+  }
+  const dur = s => !isFinite(s) ? 'never (fails almost surely)' : s >= 3600 ? (s / 3600).toFixed(1) + ' h' : s >= 60 ? (s / 60).toFixed(1) + ' min' : s.toFixed(1) + ' s';
+  const size = mb => mb >= 1024 ? (mb / 1024).toFixed(mb >= 10240 ? 0 : 1) + ' GB' : mb.toFixed(mb >= 10 ? 0 : 1) + ' MB';
+  function renderUs() {
+    const sizeMB = Math.pow(10, +$('us-s').value), bwMbps = +$('us-b').value, rtt = +$('us-r').value, drops = +$('us-f').value, partMB = +$('us-p').value, par = +$('us-c').value;
+    $('us-sv').textContent = size(sizeMB); $('us-bv').textContent = bwMbps + ' Mbit/s'; $('us-rv').textContent = rtt + ' ms'; $('us-fv').textContent = drops.toFixed(1); $('us-pv').textContent = ''; $('us-cv').textContent = par;
+    const r = upload(sizeMB, bwMbps, rtt, drops, partMB, par);
+    const fast = Math.min(r.single.time, r.multi.time);
+    const cls = v => v <= fast * 1.1 ? 'good' : v <= fast * 2 ? 'meh' : 'bad';
+    $('us-table').innerHTML = '<tr><th>Method</th><th>Throughput used</th><th>Expected time</th><th>Data re-sent after drops</th><th>Notes</th></tr>' +
+      '<tr><td><b>Single PUT</b></td><td>' + (r.perConn * 8).toFixed(0) + ' Mbit/s (one connection)</td><td class="' + cls(r.single.time) + '">' + dur(r.single.time) + '</td><td>' + (isFinite(r.single.resentMB) ? size(r.single.resentMB) : '—') + '</td><td>' + (sizeMB > 5120 ? '<span style="color:var(--bad)">Over the 5 GB single-PUT limit (S3)</span>' : 'a drop restarts from zero; ' + (r.single.attempts > 1.01 ? r.single.attempts.toFixed(1) + ' attempts expected' : 'drops unlikely at this size')) + '</td></tr>' +
+      '<tr><td><b>Multipart, ' + par + ' in parallel</b></td><td>' + (r.multi.eff * 8).toFixed(0) + ' Mbit/s</td><td class="' + cls(r.multi.time) + '">' + dur(r.multi.time) + '</td><td>' + size(r.multi.resentMB) + '</td><td>' + r.multi.parts.toLocaleString() + ' parts' + (r.multi.tooMany ? ' <span style="color:var(--bad)">(over the 10,000-part limit: use bigger parts)</span>' : '') + '; only failed parts are retried</td></tr>';
+    const limited = r.perConn < r.bw * 0.95;
+    $('us-note').innerHTML = (limited ? 'One connection is capped at ~' + (r.perConn * 8).toFixed(0) + ' Mbit/s by the window / RTT limit (' + WINDOW_MB + ' MB ÷ ' + rtt + ' ms), below your ' + bwMbps + ' Mbit/s link, so parallel parts are what fill the pipe. ' : 'The link, not the connection, is the bottleneck here, so parallelism helps mainly with resilience. ') +
+      'Bigger parts mean fewer requests but more to re-send after a drop; on flaky mobile networks use 5–16 MiB parts, in data centres 64–256 MiB. For users far from the region, S3 Transfer Acceleration or uploading to a nearby region and replicating cuts the RTT.';
+    return r;
+  }
+  ['us-s', 'us-b', 'us-r', 'us-f', 'us-p', 'us-c'].forEach(id => { $(id).oninput = renderUs; $(id).onchange = renderUs; });
+  renderUs();
+
+  /* ---------- 9. Lifecycle cost ---------- */
+  const PRICE = { hot: { s: 0.020, r: 0.0 }, cool: { s: 0.011, r: 0.01 }, cold: { s: 0.004, r: 0.03 }, archive: { s: 0.0015, r: 0.05 } };   // retrieval + the rehydrated hot copy
+  const POLICIES = [
+    { id: 'hot', name: 'Everything hot', col: '#dc2626', tier: age => 'hot' },
+    { id: 'cool30', name: 'Hot → cool after 30 days', col: '#f59e0b', tier: age => age < 1 ? 'hot' : 'cool' },
+    { id: 'cold', name: 'Hot → cool 30 d → cold 90 d', col: '#2563eb', tier: age => age < 1 ? 'hot' : age < 3 ? 'cool' : 'cold' },
+    { id: 'arch', name: 'Hot → cool 30 d → archive 180 d', col: '#16a34a', tier: age => age < 1 ? 'hot' : age < 6 ? 'cool' : 'archive' }
+  ];
+  function lifecycle(newTB, readShare, months) {
+    return POLICIES.map(p => {
+      const monthly = []; let total = 0;
+      for (let m = 1; m <= months; m++) {
+        let cost = 0;
+        for (let age = 0; age < m; age++) {                       // one cohort of newTB per month of age
+          const gb = newTB * 1024, t = p.tier(age), pr = PRICE[t];
+          cost += gb * pr.s;
+          if (age >= 1) cost += gb * readShare * pr.r;           // older data read back
+          if (t !== p.tier(age - 1) && age >= 1) cost += gb / 1024 * 10 * (t === 'archive' ? 5 : 1); // transition request charges (approx)
+        }
+        monthly.push(cost); total += cost;
+      }
+      return { ...p, monthly, total, last: monthly[monthly.length - 1] };
+    });
+  }
+  const usd = v => v >= 1e6 ? '$' + (v / 1e6).toFixed(2) + 'M' : v >= 1e3 ? '$' + (v / 1e3).toFixed(1) + 'k' : '$' + v.toFixed(0);
+  function renderLc() {
+    const n = +$('lc-n').value, rs = +$('lc-r').value / 100, months = +$('lc-m').value;
+    $('lc-nv').textContent = n + ' TB'; $('lc-rv').textContent = Math.round(rs * 100) + '%'; $('lc-mv').textContent = months;
+    const res = lifecycle(n, rs, months), best = Math.min(...res.map(r => r.total));
+    $('lc-table').innerHTML = '<tr><th>Policy</th><th>Bill in the last month</th><th>Total over ' + months + ' months</th><th>vs everything hot</th></tr>' +
+      res.map(r => '<tr><td><span style="color:' + r.col + '">■</span> <b>' + r.name + '</b></td><td>' + usd(r.last) + '</td><td class="' + (r.total <= best * 1.02 ? 'good' : '') + '">' + usd(r.total) + '</td><td>' + (r.id === 'hot' ? '—' : (r.total < res[0].total ? '−' : '+') + Math.abs(Math.round((1 - r.total / res[0].total) * 100)) + '%') + '</td></tr>').join('');
+    const W = 760, H = 240, X0 = 60, Y0 = 14, PW = W - X0 - 14, PH = H - Y0 - 38, max = Math.max(...res.map(r => r.last));
+    const x = m => X0 + (m - 1) / Math.max(1, months - 1) * PW, y = v => Y0 + PH - v / max * PH;
+    let s = '';
+    [0, 0.25, 0.5, 0.75, 1].forEach(f => s += '<line x1="' + X0 + '" x2="' + (X0 + PW) + '" y1="' + y(max * f) + '" y2="' + y(max * f) + '" stroke="var(--border)"/><text x="' + (X0 - 6) + '" y="' + (y(max * f) + 4) + '" font-size="10" text-anchor="end" fill="var(--muted)">' + usd(max * f) + '</text>');
+    for (let m = 6; m <= months; m += 6) s += '<text x="' + x(m) + '" y="' + (H - 22) + '" font-size="10" text-anchor="middle" fill="var(--muted)">month ' + m + '</text>';
+    s += '<text x="' + (X0 + PW) + '" y="' + (H - 4) + '" font-size="10" text-anchor="end" fill="var(--muted)">monthly storage bill as data accumulates</text>';
+    res.forEach(r => s += '<polyline fill="none" stroke="' + r.col + '" stroke-width="2.2" points="' + r.monthly.map((v, i) => x(i + 1).toFixed(1) + ',' + y(v).toFixed(1)).join(' ') + '"/>');
+    $('lc-svg').innerHTML = s;
+    const top = res.slice().sort((a, b) => a.total - b.total)[0];
+    $('lc-note').innerHTML = '<b>' + top.name + '</b> is cheapest here. ' + 'Break-even read share per month: cool beats hot below ' + Math.round((PRICE.hot.s - PRICE.cool.s) / PRICE.cool.r * 100) + '%, cold beats cool below ' + Math.round((PRICE.cool.s - PRICE.cold.s) / (PRICE.cold.r - PRICE.cool.r) * 100) + '%, archive beats cold below ' + Math.round((PRICE.cold.s - PRICE.archive.s) / (PRICE.archive.r - PRICE.cold.r) * 100) + '% (you are at ' + Math.round(rs * 100) + '%). ' + 'Not modelled: per-request charges (many small objects make cool tiers less attractive) and early-deletion fees when data leaves a tier before its minimum days. ' + 'Archive also needs hours to rehydrate, so it suits compliance copies and backups, not anything a user might click. Prices are illustrative.';
+    return res;
+  }
+  ['lc-n', 'lc-r', 'lc-m'].forEach(id => { $(id).oninput = renderLc; $(id).onchange = renderLc; });
+  renderLc();
+
+  window.__blobSim = { durability, upload, lifecycle };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,818 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Event Hubs Consumers on AKS</title>
+<link rel="stylesheet" href="../style.css">
+<style>
+  :root {
+    --c: #0284c7; --c-soft: #e0f2fe; --ok: #16a34a; --ok-soft: #dcfce7; --bad: #dc2626; --bad-soft: #fee2e2;
+    --warn: #d97706; --warn-soft: #fef3c7; --info: #7c3aed; --info-soft: #ede9fe; --idle: #cbd5e1;
+    --code-bg: #0f172a; --code-text: #e2e8f0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --c-soft: #082f49; --ok-soft: #052e16; --bad-soft: #450a0a; --warn-soft: #451a03; --info-soft: #2e1065; --idle: #475569; --code-bg: #020617; }
+  }
+  .layout { display: grid; grid-template-columns: 230px 1fr; gap: 28px; align-items: start; }
+  .layout > div { min-width: 0; }
+  nav.toc { position: sticky; top: 16px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; font-size: .9rem; max-height: calc(100vh - 32px); overflow-y: auto; }
+  nav.toc b { display: block; margin-bottom: 6px; color: var(--c); }
+  nav.toc a { display: block; padding: 3px 0; text-decoration: none; color: var(--muted); }
+  nav.toc a:hover { color: var(--c); }
+  section { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 22px 24px; margin-bottom: 22px; }
+  section > h2 { margin: 0 0 4px; color: var(--c); font-size: 1.45rem; }
+  section > .lead { margin: 0 0 14px; color: var(--muted); }
+  h3 { margin: 22px 0 6px; font-size: 1.12rem; }
+  pre { background: var(--code-bg); color: var(--code-text); border-radius: 10px; padding: 14px 16px; overflow-x: auto; font: 13.5px/1.55 Consolas, "Cascadia Code", monospace; margin: 10px 0; }
+  code { font-family: Consolas, "Cascadia Code", monospace; font-size: .92em; }
+  p code, li code, td code, h3 code, .callout code, summary code { background: var(--c-soft); padding: 1px 5px; border-radius: 5px; }
+  .kw { color: #c4b5fd; } .ty { color: #5eead4; } .cm { color: #94a3b8; font-style: italic; } .st { color: #fcd34d; }
+  .callout { border-left: 5px solid var(--c); background: var(--c-soft); padding: 10px 14px; border-radius: 8px; margin: 12px 0; }
+  .callout.ok { border-color: var(--ok); background: var(--ok-soft); }
+  .callout.bad { border-color: var(--bad); background: var(--bad-soft); }
+  .callout.warn { border-color: var(--warn); background: var(--warn-soft); }
+  .callout.info { border-color: var(--info); background: var(--info-soft); }
+  .callout ul, .callout ol { margin: 4px 0 0; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .two > * { min-width: 0; }
+  .tablewrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: .92rem; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { background: var(--c-soft); }
+  svg text { fill: var(--text); font-family: "Segoe UI", system-ui, sans-serif; }
+  .fig { background: var(--bg); border: 1px dashed var(--border); border-radius: 12px; padding: 12px; margin: 12px 0; }
+  .fig figcaption { font-size: .85rem; color: var(--muted); margin-top: 6px; text-align: center; }
+  details { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; margin: 8px 0; background: var(--bg); }
+  details summary { cursor: pointer; font-weight: 600; }
+  details[open] summary { color: var(--c); margin-bottom: 6px; }
+  .btn { font: inherit; border: none; border-radius: 8px; padding: 7px 14px; cursor: pointer; background: var(--c); color: #fff; font-weight: 600; }
+  .btn.sec { background: transparent; color: var(--c); border: 1px solid var(--c); }
+  .btn.danger { background: var(--bad); }
+  .btn:disabled { opacity: .4; cursor: default; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+  .tabs button { font: inherit; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); cursor: pointer; }
+  .tabs button.on { background: var(--c); color: #fff; border-color: var(--c); }
+  .anim-btn { font: inherit; font-size: .85rem; border: 1px solid var(--c); background: transparent; color: var(--c); border-radius: 8px; padding: 4px 12px; cursor: pointer; }
+  .paused * { animation-play-state: paused !important; }
+  .flow { animation: flow 2.2s linear infinite; }
+  @keyframes flow { from { offset-distance: 0%; } to { offset-distance: 100%; } }
+  .dash { stroke-dasharray: 6 6; animation: dashmove 1s linear infinite; }
+  @keyframes dashmove { to { stroke-dashoffset: -12; } }
+
+  /* ownership sim */
+  .own { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-top: 12px; }
+  .pod { border: 2px solid var(--c); border-radius: 12px; padding: 8px 10px; background: var(--bg); min-height: 92px; transition: all .3s; }
+  .pod h4 { margin: 0 0 6px; font-size: .9rem; display: flex; justify-content: space-between; align-items: center; }
+  .pod h4 button { font: inherit; font-size: .72rem; border: 1px solid var(--bad); color: var(--bad); background: transparent; border-radius: 6px; padding: 1px 6px; cursor: pointer; }
+  .pod.idle { border-style: dashed; border-color: var(--idle); opacity: .7; }
+  .pod.dead { border-color: var(--bad); background: var(--bad-soft); opacity: .6; }
+  .part { display: inline-block; margin: 2px; padding: 3px 8px; border-radius: 6px; color: #fff; font-size: .8rem; font-weight: 700; animation: pop .35s ease; }
+  .part.orphan { background: var(--bad) !important; animation: blink 0.8s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: .35; } }
+  @keyframes pop { from { transform: scale(.3); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+  .simnote { margin-top: 10px; padding: 10px 14px; border-radius: 10px; background: var(--c-soft); min-height: 2.6em; }
+  input[type=range] { accent-color: var(--c); }
+  select { font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); }
+
+  /* checkpoint sim */
+  .log { display: grid; grid-template-columns: repeat(20, 1fr); gap: 4px; margin: 34px 0 30px; position: relative; }
+  .ev { position: relative; height: 40px; border-radius: 6px; display: grid; place-items: center; font: 700 .8rem Consolas, monospace; background: var(--bg); border: 1px solid var(--border); color: var(--muted); transition: background .25s; }
+  .ev.ok { background: var(--ok); color: #fff; border-color: var(--ok); }
+  .ev.dup { background: var(--warn); color: #fff; border-color: var(--warn); }
+  .ev.lost { background: var(--bad); color: #fff; border-color: var(--bad); }
+  .ev.dlq { background: var(--info); color: #fff; border-color: var(--info); }
+  .ev.inflight { background: repeating-linear-gradient(45deg, var(--c-soft), var(--c-soft) 5px, var(--card) 5px, var(--card) 10px); color: var(--c); border-color: var(--c); }
+  .ev .cp { position: absolute; top: -26px; font-size: 1.1rem; }
+  .ev .rd { position: absolute; bottom: -24px; font-size: 1rem; color: var(--c); }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: .82rem; color: var(--muted); }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -2px; margin-right: 4px; }
+  .counters { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 10px; }
+  .counters > div { border: 1px solid var(--border); border-radius: 10px; padding: 8px; text-align: center; background: var(--bg); font-size: .85rem; }
+  .counters b { display: block; font: 800 1.4rem Consolas, monospace; }
+
+  /* steps */
+  .steps { position: relative; margin: 10px 0 0 6px; padding-left: 34px; border-left: 3px solid var(--c-soft); }
+  .step { position: relative; margin-bottom: 22px; }
+  .step::before { content: attr(data-n); position: absolute; left: -53px; top: -2px; width: 34px; height: 34px; border-radius: 50%; background: var(--c); color: #fff; font-weight: 800; display: grid; place-items: center; box-shadow: 0 0 0 5px var(--card); }
+  .step h3 { margin: 0 0 4px; }
+
+  @media (max-width: 860px) {
+    .layout { grid-template-columns: 1fr; }
+    nav.toc { position: static; max-height: none; }
+    .two { grid-template-columns: 1fr; }
+    section { padding: 18px 16px; }
+    .log { grid-template-columns: repeat(10, 1fr); row-gap: 52px; }
+    .counters { grid-template-columns: repeat(2, 1fr); }
+    .steps { padding-left: 26px; } .step::before { left: -45px; width: 30px; height: 30px; }
+  }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0s !important; animation-iteration-count: 1 !important; } }
+</style>
+</head>
+<body style="--accent:#0284c7">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>📨 Consuming Azure Event Hubs in C# on AKS</h1>
+    <p>Partitions and pod ownership, scaling with KEDA, checkpointing, no-loss design, debugging message loss, observability and resiliency</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#model">1. The mental model</a>
+    <a href="#arch">2. Architecture on AKS</a>
+    <a href="#ownership">3. How pods share partitions ▶</a>
+    <a href="#scaling">4. Scaling (KEDA)</a>
+    <a href="#code">5. The consumer in C#</a>
+    <a href="#checkpoint">6. Checkpointing ▶</a>
+    <a href="#noloss">7. Making sure nothing is lost</a>
+    <a href="#resiliency">8. Resiliency patterns</a>
+    <a href="#shutdown">9. Graceful shutdown</a>
+    <a href="#observability">10. Observability</a>
+    <a href="#debug">11. Debugging message loss 🔎</a>
+    <a href="#scenarios">12. Real-world incidents</a>
+    <a href="#qa">13. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="model">
+    <h2>1. The mental model</h2>
+    <p class="lead">Event Hubs is a <b>partitioned, append-only log</b>, like Kafka or AWS Kinesis ("shards" in Kinesis are "partitions" here). Consumers <b>read</b> events; they don't delete them. Each consumer remembers <b>its own position</b> in each partition.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Concept</th><th>What it means</th><th>Why you care</th></tr>
+      <tr><td><b>Partition</b></td><td>An ordered sequence of events. Each event has an <b>offset</b> and a <b>sequence number</b>.</td><td>The unit of <b>parallelism</b> and <b>ordering</b>. Order is guaranteed only <i>within</i> a partition.</td></tr>
+      <tr><td><b>Partition key</b></td><td>The producer sets it (e.g. <code>orderId</code>). Events with the same key go to the same partition.</td><td>Per-entity ordering. A badly skewed key creates a <b>hot partition</b>.</td></tr>
+      <tr><td><b>Consumer group</b></td><td>An independent view of the whole hub. Each group keeps its own positions.</td><td><b>One consumer group per application.</b> Two apps sharing one group will steal partitions from each other.</td></tr>
+      <tr><td><b>Retention</b></td><td>How long events stay: Standard up to 7 days, Premium/Dedicated up to 90 days.</td><td>If consumers fall further behind than the retention period, events <b>expire unread</b>. That's real loss.</td></tr>
+      <tr><td><b>Checkpoint</b></td><td>"I've processed up to sequence number X in partition P." Stored in a Blob container.</td><td>Where a consumer <b>resumes</b> after a restart or rebalance.</td></tr>
+      <tr><td><b>Throughput</b></td><td>Standard: per throughput unit about 1 MB/s or 1,000 events/s in, 2 MB/s out. Premium: processing units.</td><td>Throttling (<code>ServerBusy</code>) shows up as producer errors and consumer lag.</td></tr>
+    </table></div>
+    <div class="callout info"><b>Delivery guarantee: at-least-once.</b> With checkpointing, events can be delivered <b>more than once</b> (after a crash or rebalance), so <b>processing must be idempotent</b>. Event Hubs has <b>no dead-letter queue</b>, no per-message ack, and no redelivery count. You build those yourself. That's the main difference from Service Bus.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="arch">
+    <h2>2. Reference architecture on AKS</h2>
+    <figure class="fig" id="fig-arch">
+      <svg viewBox="0 0 720 400" width="100%" role="img" aria-label="Producers send to Event Hub partitions; pods in a consumer group each own partitions; checkpoints in Blob storage; KEDA scales pods based on lag; telemetry goes to Azure Monitor">
+        <defs><marker id="m1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>
+        <g font-size="12">
+          <!-- producers -->
+          <text x="10" y="22" font-weight="700">Producers</text>
+          <rect x="10" y="40" width="110" height="34" rx="8" fill="#e2e8f0" stroke="#94a3b8"/><text x="65" y="61" text-anchor="middle" style="fill:#1e293b">Orders API</text>
+          <rect x="10" y="90" width="110" height="34" rx="8" fill="#e2e8f0" stroke="#94a3b8"/><text x="65" y="111" text-anchor="middle" style="fill:#1e293b">Payments svc</text>
+          <rect x="10" y="140" width="110" height="34" rx="8" fill="#e2e8f0" stroke="#94a3b8"/><text x="65" y="161" text-anchor="middle" style="fill:#1e293b">IoT devices</text>
+          <text x="10" y="196" font-size="10.5" style="fill:#64748b">partitionKey = orderId</text>
+
+          <!-- event hub -->
+          <rect x="160" y="30" width="200" height="190" rx="12" fill="#e0f2fe" stroke="#0284c7" stroke-width="2"/>
+          <text x="260" y="50" text-anchor="middle" font-weight="700" style="fill:#0c4a6e">Event Hub "orders" (8 partitions)</text>
+          <g font-size="10.5">
+            <rect x="175" y="62" width="170" height="16" rx="3" fill="#0284c7"/><text x="182" y="74" style="fill:#fff">P0 ▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮ →</text>
+            <rect x="175" y="81" width="170" height="16" rx="3" fill="#0284c7"/><text x="182" y="93" style="fill:#fff">P1 ▮▮▮▮▮▮▮▮▮▮▮ →</text>
+            <rect x="175" y="100" width="170" height="16" rx="3" fill="#0284c7"/><text x="182" y="112" style="fill:#fff">P2 ▮▮▮▮▮▮▮▮▮▮▮▮▮ →</text>
+            <rect x="175" y="119" width="170" height="16" rx="3" fill="#dc2626"/><text x="182" y="131" style="fill:#fff">P3 ▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮ hot!</text>
+            <rect x="175" y="138" width="170" height="16" rx="3" fill="#0284c7"/><text x="182" y="150" style="fill:#fff">P4 ▮▮▮▮▮▮▮▮▮ →</text>
+            <rect x="175" y="157" width="170" height="16" rx="3" fill="#0284c7"/><text x="182" y="169" style="fill:#fff">P5 ▮▮▮▮▮▮▮▮▮▮▮ →</text>
+            <rect x="175" y="176" width="170" height="16" rx="3" fill="#0284c7"/><text x="182" y="188" style="fill:#fff">P6 ▮▮▮▮▮▮▮▮▮▮ →</text>
+            <rect x="175" y="195" width="170" height="16" rx="3" fill="#0284c7"/><text x="182" y="207" style="fill:#fff">P7 ▮▮▮▮▮▮▮▮▮▮▮▮ →</text>
+          </g>
+
+          <!-- AKS -->
+          <rect x="400" y="20" width="310" height="210" rx="12" fill="none" stroke="#7c3aed" stroke-width="2" stroke-dasharray="6 4"/>
+          <text x="410" y="40" font-weight="700" style="fill:#7c3aed">AKS · consumer group "orders-processor"</text>
+          <rect x="415" y="55" width="90" height="70" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="460" y="75" text-anchor="middle" font-weight="700" style="fill:#1e293b">pod-1</text><text x="460" y="95" text-anchor="middle" font-size="11" style="fill:#166534">P0 P1 P2</text>
+          <rect x="515" y="55" width="90" height="70" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="560" y="75" text-anchor="middle" font-weight="700" style="fill:#1e293b">pod-2</text><text x="560" y="95" text-anchor="middle" font-size="11" style="fill:#166534">P3 P4 P5</text>
+          <rect x="615" y="55" width="85" height="70" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="657" y="75" text-anchor="middle" font-weight="700" style="fill:#1e293b">pod-3</text><text x="657" y="95" text-anchor="middle" font-size="11" style="fill:#166534">P6 P7</text>
+          <text x="415" y="145" font-size="11" style="fill:#475569">Each pod runs EventProcessorClient.</text>
+          <text x="415" y="160" font-size="11" style="fill:#475569">Partitions are split by load balancing;</text>
+          <text x="415" y="175" font-size="11" style="fill:#475569">each partition has exactly ONE owner.</text>
+          <rect x="415" y="188" width="285" height="32" rx="8" fill="#ede9fe" stroke="#7c3aed"/><text x="557" y="208" text-anchor="middle" font-size="11.5" style="fill:#1e293b">KEDA ScaledObject: scale on unprocessed events</text>
+
+          <!-- storage -->
+          <rect x="400" y="270" width="200" height="110" rx="12" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
+          <text x="500" y="290" text-anchor="middle" font-weight="700" style="fill:#78350f">Blob container "checkpoints"</text>
+          <text x="410" y="312" font-size="10.5" style="fill:#78350f">…/orders-processor/ownership/0..7</text>
+          <text x="410" y="328" font-size="10.5" style="fill:#78350f">   → who owns each partition</text>
+          <text x="410" y="348" font-size="10.5" style="fill:#78350f">…/orders-processor/checkpoint/0..7</text>
+          <text x="410" y="364" font-size="10.5" style="fill:#78350f">   → offset + sequence number</text>
+
+          <!-- downstream + monitor -->
+          <rect x="620" y="270" width="90" height="48" rx="8" fill="#e2e8f0" stroke="#94a3b8"/><text x="665" y="290" text-anchor="middle" style="fill:#1e293b">SQL / Cosmos</text><text x="665" y="306" text-anchor="middle" font-size="10" style="fill:#475569">idempotent upsert</text>
+          <rect x="620" y="330" width="90" height="50" rx="8" fill="#ede9fe" stroke="#7c3aed"/><text x="665" y="350" text-anchor="middle" style="fill:#1e293b">Azure Monitor</text><text x="665" y="366" text-anchor="middle" font-size="10" style="fill:#475569">traces · lag · alerts</text>
+          <rect x="160" y="270" width="200" height="48" rx="8" fill="#fee2e2" stroke="#dc2626"/><text x="260" y="290" text-anchor="middle" style="fill:#1e293b">Dead-letter store</text><text x="260" y="306" text-anchor="middle" font-size="10" style="fill:#475569">poison events (Blob / Service Bus)</text>
+          <rect x="160" y="330" width="200" height="48" rx="8" fill="#e0f2fe" stroke="#0284c7"/><text x="260" y="350" text-anchor="middle" style="fill:#1e293b">Event Hubs Capture → ADLS</text><text x="260" y="366" text-anchor="middle" font-size="10" style="fill:#475569">raw archive for replay and audit</text>
+        </g>
+        <g stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#m1)">
+          <path class="dash" d="M120 57 H158"/><path class="dash" d="M120 107 H158"/><path class="dash" d="M120 157 H158"/>
+          <path class="dash" d="M345 95 C380 95 390 90 413 90"/><path class="dash" d="M345 127 C385 127 480 140 540 127"/><path class="dash" d="M345 185 C420 200 600 160 650 127"/>
+          <path d="M460 125 V268"/><path d="M557 220 V268"/>
+          <path d="M610 100 C640 140 700 200 680 268"/>
+          <path d="M440 125 C380 240 330 250 300 268"/>
+          <path d="M700 125 C715 220 715 300 705 328"/>
+          <path d="M260 220 V328"/>
+        </g>
+      </svg>
+      <figcaption>Pods read their partitions, write checkpoints and ownership to Blob storage, and upsert downstream. KEDA watches the lag to scale. <button class="anim-btn" data-toggle="fig-arch">⏯ Pause / play</button></figcaption>
+    </figure>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="ownership">
+    <h2>3. How pods share partitions (load balancing) ▶</h2>
+    <p class="lead"><code>EventProcessorClient</code> instances in the same consumer group coordinate <b>through the Blob container</b>, not by talking to each other. Each instance periodically claims partitions by writing <b>ownership blobs</b> (using ETags for optimistic concurrency) until the load is balanced.</p>
+    <div class="row">
+      <label>Partitions: <select id="o-parts"><option>4</option><option selected>8</option><option>16</option></select></label>
+      <label>Pods (replicas): <input type="range" id="o-pods" min="1" max="12" value="3"> <b id="o-pods-v">3</b></label>
+      <button class="btn sec" id="o-reset">Reset</button>
+    </div>
+    <div class="own" id="o-grid"></div>
+    <div class="simnote" id="o-note"></div>
+    <div class="two" style="margin-top:12px">
+      <div class="callout ok" style="margin:0"><b>Key facts</b>
+        <ul>
+          <li><b>One active owner per partition</b> per consumer group, so events in a partition are processed <b>in order, one at a time</b>.</li>
+          <li><b>Max useful pods = partition count.</b> Extra pods sit idle, apart from acting as warm standby.</li>
+          <li>The partition count is fixed at creation on Standard, so <b>plan it for your peak consumer parallelism</b>.</li>
+        </ul></div>
+      <div class="callout warn" style="margin:0"><b>Rebalancing timing</b> (defaults)
+        <ul>
+          <li>Each instance re-evaluates ownership every <code>LoadBalancingUpdateInterval</code> (about 30 s).</li>
+          <li>If a pod <b>crashes</b>, its claims remain until <code>PartitionOwnershipExpirationInterval</code> (about 2 min) passes. Its partitions <b>aren't processed</b> during that window.</li>
+          <li>A <b>graceful stop</b> releases ownership immediately, so rebalancing is fast. Another reason to handle SIGTERM properly.</li>
+          <li><code>LoadBalancingStrategy.Greedy</code> claims faster during scale-out; <code>Balanced</code> (the default) is gentler.</li>
+        </ul></div>
+    </div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="scaling">
+    <h2>4. Scaling: KEDA on consumer lag</h2>
+    <p class="lead">CPU-based HPA is a poor fit: a consumer can be far behind while its CPU is idle, waiting on a database. Scale on <b>unprocessed events</b> (lag) instead.</p>
+<pre class="hl"># KEDA ScaledObject: scales the deployment on Event Hubs lag
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: orders-processor
+spec:
+  scaleTargetRef:
+    name: orders-processor            # the Deployment
+  minReplicaCount: 2                  # >= 2 for availability
+  maxReplicaCount: 8                  # <= partition count (more is wasted)
+  cooldownPeriod: 300                 # scale in slowly: every scale event triggers a rebalance
+  triggers:
+    - type: azure-eventhub
+      metadata:
+        eventHubNamespace: contoso-prod
+        eventHubName: orders
+        consumerGroup: orders-processor
+        storageAccountName: contosockpt
+        blobContainer: checkpoints
+        checkpointStrategy: blobMetadata      # matches the .NET EventProcessorClient checkpoint format
+        unprocessedEventThreshold: "500"      # target lag per replica
+      authenticationRef:
+        name: keda-workload-identity           # TriggerAuthentication with provider: azure-workload</pre>
+    <ul>
+      <li><b>How it decides:</b> KEDA reads the latest sequence number of each partition and your checkpoints, computes the total unprocessed events, and targets about <code>lag / unprocessedEventThreshold</code> replicas, within min and max.</li>
+      <li><b>Lag is measured from checkpoints</b>, so if you checkpoint every 100 events, KEDA sees up to 100 events of "fake" lag per partition. Set the threshold well above your checkpoint interval.</li>
+      <li><b>Scaling has a cost:</b> each change triggers a rebalance, and moved partitions <b>replay from their last checkpoint</b> (duplicates). Use a <b>cooldown</b> and avoid flapping.</li>
+      <li><b>Can't keep up even at max replicas?</b> More pods won't help. Options: faster processing (batching, async I/O, fewer DB round trips), concurrency <i>inside</i> a partition for unordered work, more partitions (a new hub on Standard), or Premium/Dedicated.</li>
+      <li><b>Alternative:</b> an Azure Functions Event Hubs trigger (with KEDA on Container Apps or AKS) handles ownership, checkpointing and scaling for you, with less control.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="code">
+    <h2>5. The consumer in C# (<code>Azure.Messaging.EventHubs.Processor</code>)</h2>
+    <h3>Program.cs: hosting and configuration</h3>
+<pre class="hl">var builder = Host.CreateApplicationBuilder(args);
+builder.Services.Configure&lt;HostOptions&gt;(o =&gt; o.ShutdownTimeout = TimeSpan.FromSeconds(45));   // &lt; k8s terminationGracePeriodSeconds
+
+builder.Services.AddSingleton(sp =&gt;
+{
+    var credential = new DefaultAzureCredential();        // AKS Workload Identity: no secrets
+    var checkpoints = new BlobContainerClient(new Uri("https://contosockpt.blob.core.windows.net/checkpoints"), credential);
+
+    var options = new EventProcessorClientOptions
+    {
+        Identifier = Environment.MachineName,                // pod name → visible in ownership blobs and logs
+        PrefetchCount = 300,                                 // events buffered per partition
+        MaximumWaitTime = TimeSpan.FromSeconds(10),          // call the handler even with no event → time-based checkpoints and heartbeats
+        TrackLastEnqueuedEventProperties = true,             // lets us compute LAG per partition
+        RetryOptions = new EventHubsRetryOptions { Mode = EventHubsRetryMode.Exponential, MaximumRetries = 5 }
+    };
+    return new EventProcessorClient(checkpoints, "orders-processor",
+        "contoso-prod.servicebus.windows.net", "orders", credential, options);
+});
+builder.Services.AddHostedService&lt;OrdersConsumer&gt;();
+await builder.Build().RunAsync();</pre>
+
+    <h3>OrdersConsumer: process, retry, dead-letter, checkpoint</h3>
+<pre class="hl">public sealed class OrdersConsumer(EventProcessorClient processor, IOrderHandler handler,
+    IDeadLetterStore dlq, ILogger&lt;OrdersConsumer&gt; log) : BackgroundService
+{
+    private const int CheckpointEvery = 100;
+    private static readonly TimeSpan CheckpointInterval = TimeSpan.FromSeconds(15);
+    private readonly ConcurrentDictionary&lt;string, PartitionState&gt; _state = new();   // handlers for DIFFERENT partitions run concurrently
+    private volatile bool _stopping;
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        processor.PartitionInitializingAsync += args =&gt;
+        {
+            args.DefaultStartingPosition = EventPosition.Earliest;   // only used when NO checkpoint exists. Never "Latest" by accident!
+            log.LogInformation("Claimed partition {Partition}", args.PartitionId);
+            return Task.CompletedTask;
+        };
+        processor.PartitionClosingAsync += args =&gt;
+        {
+            log.LogInformation("Released partition {Partition}: {Reason}", args.PartitionId, args.Reason);   // OwnershipLost vs Shutdown
+            return Task.CompletedTask;
+        };
+        processor.ProcessEventAsync += ProcessEventAsync;
+        processor.ProcessErrorAsync += args =&gt;
+        {
+            // Infrastructure errors (storage, connection, load balancing), NOT exceptions from your handler.
+            log.LogError(args.Exception, "Processor error in {Operation} on partition {Partition}", args.Operation, args.PartitionId);
+            return Task.CompletedTask;
+        };
+
+        await processor.StartProcessingAsync(stoppingToken);
+        try { await Task.Delay(Timeout.Infinite, stoppingToken); }
+        catch (TaskCanceledException) { }
+    }
+
+    private async Task ProcessEventAsync(ProcessEventArgs args)
+    {
+        var state = _state.GetOrAdd(args.Partition.PartitionId, _ =&gt; new PartitionState());
+        if (args.HasEvent)
+        {
+            var e = args.Data;
+            using var scope = log.BeginScope(new Dictionary&lt;string, object&gt;
+            {
+                ["Partition"] = args.Partition.PartitionId, ["SequenceNumber"] = e.SequenceNumber,
+                ["MessageId"] = e.MessageId ?? "", ["EnqueuedTime"] = e.EnqueuedTime
+            });
+            try
+            {
+                await handler.HandleWithRetryAsync(e, args.CancellationToken);       // bounded retries + idempotent write (section 8)
+            }
+            catch (PoisonEventException ex)                                         // permanent failure: bad data, validation
+            {
+                await dlq.WriteAsync(e, args.Partition.PartitionId, ex, args.CancellationToken);   // park it, so it's not lost
+                log.LogWarning(ex, "Dead-lettered event");
+            }
+            // HandleWithRetryAsync never throws for transient failures: during an outage it keeps
+            // waiting and retrying the SAME event without checkpointing (section 8), so nothing is skipped.
+
+            state.Pending++;
+            state.LastEvent = args;                                                 // remember the newest processed position
+            Metrics.Processed.Add(1, new("partition", args.Partition.PartitionId));
+            var last = args.Partition.ReadLastEnqueuedEventProperties();
+            if (last.SequenceNumber is long tail) state.Lag = tail - e.SequenceNumber;
+        }
+
+        // Checkpoint AFTER successful processing, every N events or T seconds (or when shutting down)
+        if (state.Pending &gt; 0 &amp;&amp; (state.Pending &gt;= CheckpointEvery || state.SinceCheckpoint.Elapsed &gt; CheckpointInterval || _stopping))
+        {
+            await state.LastEvent!.Value.UpdateCheckpointAsync(args.CancellationToken);
+            state.Pending = 0; state.SinceCheckpoint.Restart();
+        }
+    }
+
+    public override async Task StopAsync(CancellationToken ct)
+    {
+        _stopping = true;
+        await processor.StopProcessingAsync(ct);   // waits for in-flight handlers, then releases ownership
+        await base.StopAsync(ct);
+    }
+
+    private sealed class PartitionState
+    {
+        public int Pending; public long Lag;
+        public ProcessEventArgs? LastEvent;
+        public Stopwatch SinceCheckpoint { get; } = Stopwatch.StartNew();
+    }
+}</pre>
+    <div class="callout warn"><b>Rules of the handler</b>
+      <ul>
+        <li>For <b>one partition</b>, the handler is called <b>sequentially</b>, so don't fire-and-forget work (<code>_ = Task.Run(...)</code>) and then checkpoint. Different partitions <b>do</b> run concurrently, so shared state must be thread-safe.</li>
+        <li><b>Always try/catch inside the handler.</b> The processor doesn't retry your handler, and an exception escaping it isn't a supported way to signal failure. Decide explicitly whether to retry, dead-letter, or stop.</li>
+        <li>Checkpointing <b>every event</b> means one blob write per event: slow, expensive, and prone to throttling. Every N events or T seconds is the norm. The cost is that up to N events get replayed after a failure.</li>
+        <li>Need batch processing (e.g. bulk inserts of 500 events)? Use <code>EventProcessor&lt;TPartition&gt;</code> or <code>PluggableCheckpointStoreEventProcessor</code>, which deliver batches.</li>
+      </ul></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="checkpoint">
+    <h2>6. Checkpointing: duplicates vs loss ▶</h2>
+    <p class="lead">A checkpoint is a <b>promise</b>: "everything up to here is done". Checkpoint too late and you get <b>duplicates</b>, which is fine if you're idempotent. Checkpoint before the work is actually done and you get <b>loss</b>. Try each mode and press <b>💥 Crash pod</b> part-way through.</p>
+    <div class="tabs" id="cp-tabs">
+      <button class="on" data-m="correct">✅ Process → checkpoint every 5</button>
+      <button data-m="early">❌ Checkpoint before processing finishes</button>
+      <button data-m="swallow">❌ Catch-all, then checkpoint</button>
+      <button data-m="dlq">✅ Retry → DLQ → checkpoint</button>
+    </div>
+    <div class="log" id="cp-log"></div>
+    <div class="legend"><span><i style="background:var(--ok)"></i>processed</span><span><i style="background:var(--warn)"></i>processed again (duplicate)</span><span><i style="background:var(--bad)"></i>LOST</span><span><i style="background:var(--info)"></i>in dead-letter store</span><span><i style="background:var(--c-soft);border:1px solid var(--c)"></i>in flight</span><span>🚩 checkpoint · ⬆ next to read</span></div>
+    <div class="row" style="margin-top:10px">
+      <button class="btn" id="cp-play">▶ Run</button>
+      <button class="btn sec" id="cp-step">Step</button>
+      <button class="btn danger" id="cp-crash">💥 Crash pod</button>
+      <button class="btn sec" id="cp-reset">Reset</button>
+    </div>
+    <div class="counters"><div>Processed<b id="cp-ok">0</b></div><div>Duplicates<b id="cp-dup" style="color:var(--warn)">0</b></div><div>Lost<b id="cp-lost" style="color:var(--bad)">0</b></div><div>Dead-lettered<b id="cp-dlq" style="color:var(--info)">0</b></div></div>
+    <div class="simnote" id="cp-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="noloss">
+    <h2>7. Making sure messages are not lost: end to end</h2>
+    <p class="lead">Loss can happen at four points. Each one needs its own safeguard.</p>
+    <figure class="fig">
+      <svg viewBox="0 0 720 150" width="100%" role="img" aria-label="Four stages where loss can happen: producer, broker retention, consumer, downstream">
+        <defs><marker id="m2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>
+        <g font-size="12" text-anchor="middle">
+          <rect x="5" y="20" width="150" height="60" rx="10" fill="#e2e8f0" stroke="#94a3b8"/><text x="80" y="45" font-weight="700" style="fill:#1e293b">① Producer</text><text x="80" y="64" font-size="10.5" style="fill:#475569">send failed / ignored</text>
+          <rect x="190" y="20" width="150" height="60" rx="10" fill="#e0f2fe" stroke="#0284c7"/><text x="265" y="45" font-weight="700" style="fill:#1e293b">② Event Hub</text><text x="265" y="64" font-size="10.5" style="fill:#475569">retention expired</text>
+          <rect x="375" y="20" width="150" height="60" rx="10" fill="#dcfce7" stroke="#16a34a"/><text x="450" y="45" font-weight="700" style="fill:#1e293b">③ Consumer</text><text x="450" y="64" font-size="10.5" style="fill:#475569">checkpoint before done</text>
+          <rect x="560" y="20" width="155" height="60" rx="10" fill="#fef3c7" stroke="#d97706"/><text x="637" y="45" font-weight="700" style="fill:#1e293b">④ Downstream</text><text x="637" y="64" font-size="10.5" style="fill:#475569">write silently dropped</text>
+        </g>
+        <g stroke="#64748b" stroke-width="2" marker-end="url(#m2)"><path d="M155 50 H188"/><path d="M340 50 H373"/><path d="M525 50 H558"/></g>
+        <text x="5" y="110" font-size="11.5" style="fill:#64748b">Each stage needs its own guarantee. "We never lose messages" is only true if all four are covered,</text>
+        <text x="5" y="128" font-size="11.5" style="fill:#64748b">and you can prove it with reconciliation (count in vs count out).</text>
+      </svg>
+    </figure>
+    <div class="tablewrap"><table>
+      <tr><th>Stage</th><th>How events get lost</th><th>Safeguard</th></tr>
+      <tr><td>① Producer</td><td>Fire-and-forget sends; ignoring the <code>false</code> returned by <code>batch.TryAdd</code> (event too large or batch full); the buffered producer's failure handler not wired up; the app crashing after a DB commit but before the send</td><td>Await <code>SendAsync</code>; check <code>TryAdd</code>; handle <code>SendEventBatchFailedAsync</code> on <code>EventHubBufferedProducerClient</code>; <b>transactional outbox</b> (write the event to the DB in the same transaction, and have a relay publish it)</td></tr>
+      <tr><td>② Event Hub</td><td>Consumers fall further behind than the retention period during an outage; the hub is deleted or recreated</td><td>Retention sized to your worst-case recovery time (Premium up to 90 days); <b>lag alerts</b>; <b>Event Hubs Capture</b> to ADLS as a replayable archive; geo-replication or Geo-DR for regional failure</td></tr>
+      <tr><td>③ Consumer</td><td>Checkpoint before the work is complete; catch-all then checkpoint; fire-and-forget inside the handler; <code>DefaultStartingPosition = Latest</code> on first run; a new or empty checkpoint container; <b>another app sharing the consumer group</b></td><td>Checkpoint only after success; poison events go to a DLQ; starting position Earliest; one consumer group per app; protect the checkpoint container (no lifecycle rule deleting it, soft delete on)</td></tr>
+      <tr><td>④ Downstream</td><td>An upsert treats a <i>different</i> event as a "duplicate" (wrong idempotency key); DB write not awaited; partial batch failure ignored</td><td>Correct idempotency key (<code>MessageId</code>, or partition + sequence number); await and verify writes; transactions; reconciliation jobs</td></tr>
+    </table></div>
+    <h3>Idempotent processing: making duplicates harmless</h3>
+<pre class="hl">// The producer sets a stable business id once:
+var evt = new EventData(BinaryData.FromObjectAsJson(order)) { MessageId = order.EventId.ToString() };
+
+// The consumer records processed ids in the SAME transaction as the business change
+await using var tx = await db.Database.BeginTransactionAsync(ct);
+var inserted = await db.Database.ExecuteSqlInterpolatedAsync(
+    $"INSERT INTO ProcessedEvents (MessageId) SELECT {e.MessageId} WHERE NOT EXISTS (SELECT 1 FROM ProcessedEvents WHERE MessageId = {e.MessageId})", ct);
+if (inserted == 0) { log.LogInformation("Duplicate {MessageId} skipped", e.MessageId); return; }
+await ApplyOrderAsync(order, ct);
+await tx.CommitAsync(ct);
+// Simpler when possible: natural idempotency, e.g. an UPSERT keyed by orderId with a version check
+// ("only apply if incoming.Version &gt; stored.Version"), which also handles out-of-order updates.</pre>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="resiliency">
+    <h2>8. Resiliency patterns</h2>
+    <h3>Classify failures first</h3>
+    <div class="tablewrap"><table>
+      <tr><th>Failure</th><th>Example</th><th>Action</th></tr>
+      <tr><td><b>Transient</b></td><td>DB timeout, HTTP 503/429, throttling</td><td>Retry with exponential backoff and jitter, a few times, <b>inside</b> the handler</td></tr>
+      <tr><td><b>Poison / permanent</b></td><td>Invalid JSON, schema mismatch, failed business validation</td><td>No retry. Write to a <b>dead-letter store</b> with partition, sequence number and error, then continue and checkpoint.</td></tr>
+      <tr><td><b>Downstream outage</b></td><td>The database is down for 20 minutes</td><td><b>Don't dead-letter everything.</b> Stop advancing: keep retrying with growing delays and don't checkpoint. The partition pauses and lag builds up, but Event Hubs retention is your buffer. A circuit breaker makes this explicit.</td></tr>
+    </table></div>
+<pre class="hl">// Polly v8 pipeline used by IOrderHandler.HandleWithRetryAsync
+var pipeline = new ResiliencePipelineBuilder()
+    .AddRetry(new RetryStrategyOptions
+    {
+        ShouldHandle = new PredicateBuilder().Handle&lt;SqlException&gt;(IsTransient).Handle&lt;HttpRequestException&gt;().Handle&lt;TimeoutRejectedException&gt;(),
+        MaxRetryAttempts = 5,
+        BackoffType = DelayBackoffType.Exponential,
+        UseJitter = true,
+        Delay = TimeSpan.FromMilliseconds(200)
+    })
+    .AddCircuitBreaker(new CircuitBreakerStrategyOptions { FailureRatio = 0.5, MinimumThroughput = 20, BreakDuration = TimeSpan.FromSeconds(30) })
+    .AddTimeout(TimeSpan.FromSeconds(10))
+    .Build();
+
+// Poison detection: deserialization/validation failures throw PoisonEventException → DLQ (no retries)
+// Downstream down (retries exhausted or circuit open): wait and retry the SAME event; don't checkpoint
+while (true)
+{
+    try { await pipeline.ExecuteAsync(ct =&gt; ApplyAsync(evt, ct), token); break; }
+    catch (Exception ex) when (ex is BrokenCircuitException || IsTransient(ex))
+    {
+        log.LogWarning(ex, "Downstream unavailable, pausing partition");
+        await Task.Delay(TimeSpan.FromSeconds(15), token);   // partition pauses; lag grows; alert fires
+    }                                                        // token cancels on shutdown → no checkpoint → safe replay
+}</pre>
+    <h3>Resiliency checklist</h3>
+    <div class="two">
+      <ul>
+        <li><b>At least 2 replicas</b> across availability zones; a PodDisruptionBudget (<code>minAvailable: 1</code>).</li>
+        <li><b>Checkpoint store</b>: a ZRS or GZRS storage account, soft delete, no lifecycle-delete rules, private endpoint.</li>
+        <li><b>Workload Identity</b> rather than connection strings, so there are no secrets to expire and break processing.</li>
+        <li><b>Client retries</b>: <code>EventHubsRetryOptions</code> (exponential) for broker-side transient errors.</li>
+      </ul>
+      <ul>
+        <li><b>Hot partitions</b>: choose partition keys with high cardinality and even distribution; monitor lag per partition.</li>
+        <li><b>Back-pressure</b> is built in: when the handler slows down, the processor stops reading ahead (prefetch is bounded).</li>
+        <li><b>Regional DR</b>: Event Hubs geo-replication (Premium/Dedicated) or Geo-DR alias. Know that metadata-only Geo-DR <b>doesn't replicate data</b>.</li>
+        <li><b>Replay tool</b>: be able to re-feed events from Capture or the DLQ into processing (idempotency makes replay safe).</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="shutdown">
+    <h2>9. Graceful shutdown on AKS</h2>
+    <p class="lead">Deployments, scale-in and node upgrades all send <b>SIGTERM</b>. Handle it well and you avoid duplicates and a two-minute ownership gap.</p>
+    <figure class="fig">
+      <svg viewBox="0 0 720 120" width="100%" role="img" aria-label="Shutdown sequence: SIGTERM, host StopAsync, StopProcessingAsync waits for in-flight handlers, final checkpoint, ownership released, process exits">
+        <defs><marker id="m3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#0284c7"/></marker></defs>
+        <g font-size="11" text-anchor="middle">
+          <rect x="0" y="20" width="105" height="50" rx="8" fill="#fee2e2" stroke="#dc2626"/><text x="52" y="42" font-weight="700" style="fill:#1e293b">SIGTERM</text><text x="52" y="58" style="fill:#475569">from kubelet</text>
+          <rect x="123" y="20" width="110" height="50" rx="8" fill="#e0f2fe" stroke="#0284c7"/><text x="178" y="42" font-weight="700" style="fill:#1e293b">Host.StopAsync</text><text x="178" y="58" style="fill:#475569">_stopping = true</text>
+          <rect x="251" y="20" width="135" height="50" rx="8" fill="#e0f2fe" stroke="#0284c7"/><text x="318" y="42" font-weight="700" style="fill:#1e293b">StopProcessingAsync</text><text x="318" y="58" style="fill:#475569">waits for in-flight</text>
+          <rect x="404" y="20" width="110" height="50" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="459" y="42" font-weight="700" style="fill:#1e293b">Final checkpoint</text><text x="459" y="58" style="fill:#475569">fewer replays</text>
+          <rect x="532" y="20" width="110" height="50" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="587" y="42" font-weight="700" style="fill:#1e293b">Release ownership</text><text x="587" y="58" style="fill:#475569">fast rebalance</text>
+          <rect x="660" y="20" width="58" height="50" rx="8" fill="#e2e8f0" stroke="#94a3b8"/><text x="689" y="50" font-weight="700" style="fill:#1e293b">exit 0</text>
+        </g>
+        <g stroke="#0284c7" stroke-width="2" marker-end="url(#m3)"><path d="M105 45 H121"/><path d="M233 45 H249"/><path d="M386 45 H402"/><path d="M514 45 H530"/><path d="M642 45 H658"/></g>
+        <text x="0" y="100" font-size="11.5" style="fill:#64748b">Everything must finish within terminationGracePeriodSeconds, or the kubelet sends SIGKILL and you replay from the last checkpoint.</text>
+      </svg>
+    </figure>
+<pre class="hl"># deployment.yaml (excerpt)
+spec:
+  terminationGracePeriodSeconds: 60          # > HostOptions.ShutdownTimeout (45s) > longest handler
+  containers:
+    - name: orders-processor
+      env:
+        - name: DOTNET_SHUTDOWNTIMEOUTSECONDS  # alternative to setting it in code
+          value: "45"
+      readinessProbe: { httpGet: { path: /health/ready, port: 8080 } }
+      livenessProbe:  { httpGet: { path: /health/live,  port: 8080 }, periodSeconds: 30, failureThreshold: 3 }</pre>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="observability">
+    <h2>10. Observability: what to measure and alert on</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Signal</th><th>Where from</th><th>Alert when</th></tr>
+      <tr><td><b>Consumer lag per partition</b> (events and seconds)</td><td>Custom metric: <code>LastEnqueuedSequenceNumber − processed SequenceNumber</code>; <code>now − EnqueuedTime</code></td><td>Lag rising for 10+ minutes, or age above X% of retention</td></tr>
+      <tr><td><b>Checkpoint age</b> per partition</td><td>Custom metric, or the blob's <code>Last-Modified</code></td><td>No checkpoint in 5+ minutes while lag &gt; 0 (stuck partition)</td></tr>
+      <tr><td>Throughput: events/sec processed</td><td>Custom counter</td><td>Drops to 0 while incoming &gt; 0</td></tr>
+      <tr><td>Processing duration (p50/p95/p99)</td><td>Custom histogram</td><td>p99 regression after a deployment</td></tr>
+      <tr><td>Handler failures, retries, dead-letters</td><td>Custom counters</td><td>Any dead-letters; retry rate spikes</td></tr>
+      <tr><td>Ownership changes (claimed/released)</td><td>Logs from the initializing/closing handlers</td><td>Frequent rebalancing (flapping pods, OOM restarts)</td></tr>
+      <tr><td>Broker side: Incoming/Outgoing Messages, ThrottledRequests, ServerErrors, UserErrors</td><td>Azure Monitor platform metrics for the namespace</td><td>Throttling above 0, or incoming much greater than outgoing for long</td></tr>
+      <tr><td>Pod health: restarts, OOMKilled, CPU/memory</td><td>Container Insights</td><td>Restarts &gt; 0 (each one causes replays and a rebalance)</td></tr>
+    </table></div>
+<pre class="hl">// Metrics with System.Diagnostics.Metrics → OpenTelemetry → Azure Monitor / Prometheus
+public static class Metrics
+{
+    public static readonly Meter Meter = new("Orders.Consumer");
+    public static readonly Counter&lt;long&gt; Processed = Meter.CreateCounter&lt;long&gt;("eventhub.events.processed");
+    public static readonly Counter&lt;long&gt; DeadLettered = Meter.CreateCounter&lt;long&gt;("eventhub.events.deadlettered");
+    public static readonly Histogram&lt;double&gt; Duration = Meter.CreateHistogram&lt;double&gt;("eventhub.event.duration", "ms");
+    // ObservableGauge reads the per-partition lag stored in PartitionState
+    public static void RegisterLag(Func&lt;IEnumerable&lt;Measurement&lt;long&gt;&gt;&gt; observe) =&gt; Meter.CreateObservableGauge("eventhub.consumer.lag", observe);
+}
+
+// Tracing: the SDK's ActivitySource is behind an experimental switch
+AppContext.SetSwitch("Azure.Experimental.EnableActivitySource", true);
+builder.Services.AddOpenTelemetry()
+    .UseAzureMonitor()                                        // Azure.Monitor.OpenTelemetry.AspNetCore distro
+    .WithTracing(t =&gt; t.AddSource("Azure.Messaging.EventHubs.*").AddSource("Orders.Consumer"))
+    .WithMetrics(m =&gt; m.AddMeter("Orders.Consumer"));
+// The producer's trace context travels in the event properties (Diagnostic-Id / traceparent),
+// so one trace shows: API request → publish → consume → DB write.</pre>
+    <div class="callout"><b>Structured logging:</b> log <code>Partition</code>, <code>SequenceNumber</code>, <code>Offset</code>, <code>MessageId</code>, <code>EnqueuedTime</code> and the business id (<code>OrderId</code>) on every log line, using a logging scope. When someone asks "what happened to order 12345?", you can follow it end to end with one KQL query.</div>
+<pre class="hl">// KQL: everything that happened to one order across producer and consumer
+union traces, exceptions, dependencies
+| where customDimensions.OrderId == "12345" or customDimensions.MessageId == "evt-7f3a…"
+| project timestamp, cloud_RoleName, cloud_RoleInstance, message, customDimensions.Partition, customDimensions.SequenceNumber
+| order by timestamp asc</pre>
+    <h3>Health checks</h3>
+    <ul>
+      <li><b>Liveness</b>: is the process healthy? <b>Don't</b> make it depend on Event Hubs or the DB, or a broker blip will restart every pod and cause a rebalance storm.</li>
+      <li><b>Stuck detection</b>: if a partition has lag &gt; 0 and no progress for N minutes, report unhealthy and alert. A restart moves the partition to a fresh owner.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="debug">
+    <h2>11. Debugging message loss, step by step 🔎</h2>
+    <p class="lead">"Order 12345's event never reached the downstream system." Work <b>left to right</b> along the pipeline, and don't guess.</p>
+    <div class="steps">
+      <div class="step" data-n="1"><h3>Was it really sent?</h3>
+        <p>Check the producer logs for the send call and any exception for that order. Check the namespace metric <b>Incoming Messages</b> around that time. Look for ignored <code>TryAdd == false</code>, unawaited sends, buffered-producer failures, or a DB commit that succeeded while the publish failed. If so, the fix is an outbox.</p></div>
+      <div class="step" data-n="2"><h3>Is it in the hub, and in which partition?</h3>
+        <p>Read it <b>without touching production</b>: use a separate <b>debug consumer group</b>, never the production one.</p>
+<pre class="hl">await using var consumer = new EventHubConsumerClient("debug-cg", "contoso-prod.servicebus.windows.net", "orders", new DefaultAzureCredential());
+foreach (var p in await consumer.GetPartitionIdsAsync())
+{
+    var from = EventPosition.FromEnqueuedTime(DateTimeOffset.Parse("2026-12-07T09:00:00Z"));
+    await foreach (var pe in consumer.ReadEventsFromPartitionAsync(p, from, new ReadEventOptions { MaximumWaitTime = TimeSpan.FromSeconds(5) }))
+    {
+        if (pe.Data is null) break;                                           // caught up
+        if (pe.Data.EnqueuedTime &gt; DateTimeOffset.Parse("2026-12-07T09:15:00Z")) break;
+        if (pe.Data.MessageId == "evt-7f3a…") Console.WriteLine($"Found: partition {p}, seq {pe.Data.SequenceNumber}");
+    }
+}</pre>
+        <p>You can also use the Event Hubs data explorer in the portal, or <b>Capture</b> files in ADLS. If the event has expired, compare its enqueued time with the retention period and the consumer lag at that moment: it may have expired before anyone read it.</p></div>
+      <div class="step" data-n="3"><h3>Did the consumer pass that position?</h3>
+        <p>Open the checkpoint blob <code>…/orders-processor/checkpoint/&lt;partition&gt;</code> and read its metadata (<code>sequencenumber</code>, <code>offset</code>). If the checkpoint is <b>past</b> the event's sequence number, the processor believes it handled it. Now search the consumer logs for that partition and sequence number (the logging scope from section 5).</p></div>
+      <div class="step" data-n="4"><h3>Who owned the partition at that time?</h3>
+        <p>Check the ownership blobs and the "Claimed/Released partition" logs. <b>An owner identifier you don't recognize means another application is using your consumer group</b> and checkpointing past your events. That's one of the most common causes of "random" loss.</p></div>
+      <div class="step" data-n="5"><h3>What did the handler do with it?</h3>
+        <ul>
+          <li>Was the exception <b>swallowed</b> by a catch-all, and then checkpointed past?</li>
+          <li>Was work <b>fire-and-forget</b> (<code>Task.Run</code>, <code>async void</code>) that died with the pod while the checkpoint had already moved on?</li>
+          <li>Was it treated as a <b>duplicate</b> by mistake (idempotency key collision)?</li>
+          <li>Was it filtered out by a deserialization or "unknown event type" branch with no log?</li>
+          <li>Is it in the <b>dead-letter store</b>?</li>
+        </ul></div>
+      <div class="step" data-n="6"><h3>Any starting-position or checkpoint resets?</h3>
+        <p>A new consumer group, a renamed or recreated checkpoint container, or a deleted blob all mean the processor has no checkpoint. If <code>DefaultStartingPosition</code> was <b>Latest</b>, everything before that deploy was skipped. Check deploy times against the gap.</p></div>
+      <div class="step" data-n="7"><h3>Did the downstream write actually persist?</h3>
+        <p>Check the dependency telemetry (a SQL or HTTP call with a success result), DB constraints that may have silently rejected the write, and transaction rollbacks.</p></div>
+      <div class="step" data-n="✅"><h3>Fix + prevent</h3>
+        <p>Fix the root cause, <b>replay</b> the missing range (from the hub, Capture, or the DLQ; it's safe because processing is idempotent), and add the missing guardrail: a lag or stuck alert, DLQ monitoring, a consumer-group naming convention, or a <b>reconciliation job</b> that compares producer and consumer counts per hour.</p></div>
+    </div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="scenarios">
+    <h2>12. Real-world incidents &amp; what they teach</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>We scaled from 8 to 20 pods and throughput didn't change</td><td>The hub has 8 partitions, so 12 pods are idle</td><td>Cap max replicas at the partition count; speed up the handler; repartition</td></tr>
+      <tr><td>Lag grows on <b>one</b> partition only</td><td>Hot partition key (one large tenant), or a poison event retried forever</td><td>Better key or salting; DLQ for poison; per-partition lag dashboard</td></tr>
+      <tr><td>A spike of duplicates after every deployment</td><td>Rolling update triggers rebalancing, and moved partitions replay from the last checkpoint. SIGKILL means no final checkpoint.</td><td>Graceful shutdown, a shorter checkpoint interval, idempotent handlers</td></tr>
+      <tr><td>Random "missing" events, about 50% of the time</td><td>A second app (or a staging deployment) shares the consumer group</td><td>One consumer group per app and environment; check ownership blob identifiers</td></tr>
+      <tr><td>Storage 503s/throttling and slow processing</td><td>Checkpointing after <b>every</b> event across many partitions</td><td>Checkpoint every N events or T seconds</td></tr>
+      <tr><td>After a 3-day DB outage, some events were never processed</td><td>The consumer kept failing; events older than the 1-day retention expired</td><td>Retention above the worst-case outage; lag-age alerts; Capture as a backup source</td></tr>
+      <tr><td>Partitions not processed for about 2 minutes after a pod crash</td><td>The ownership expiration window</td><td>Avoid crashes (OOM); a shorter ownership expiration if needed (more storage calls)</td></tr>
+      <tr><td>Pods OOMKilled under backlog</td><td>Prefetch × partitions per pod × event size, plus in-memory batching</td><td>Tune <code>PrefetchCount</code>; memory limits; see the <a href="../01-dotnet-csharp/memory-leaks.html">memory leaks page</a></td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="qa">
+    <h2>13. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>How do multiple pods consume an Event Hub without processing the same events?</summary>Every pod runs an <code>EventProcessorClient</code> with the same consumer group and checkpoint container. They coordinate through ownership blobs in storage: each partition has exactly one owner at a time, and the processors rebalance automatically when pods come and go. Different pods process different partitions; within a partition, events are processed sequentially in order.</details>
+    <details><summary>What's the maximum number of consumers that helps?</summary>The partition count, per consumer group. Additional instances get no partitions and stay idle as standby. To scale further, make each event cheaper to process, process concurrently within a partition when ordering doesn't matter, or use more partitions.</details>
+    <details><summary>How does checkpointing work, and what delivery guarantee do you get?</summary>The consumer writes the offset and sequence number of the last processed event for each partition to Blob storage. On restart or rebalance, the new owner resumes after that position. Events processed after the last checkpoint are delivered again, so you get at-least-once delivery, and handlers must be idempotent.</details>
+    <details><summary>Why not checkpoint after every event?</summary>Each checkpoint is a blob write. That adds latency, cost, and storage throttling at scale. Checkpointing every N events or T seconds balances overhead against the amount of replay after a failure.</details>
+    <details><summary>Event Hubs has no dead-letter queue. How do you handle poison messages?</summary>Classify the failure. Transient errors get bounded retries with backoff. Permanent errors get written, with partition, sequence number and error details, to your own dead-letter store (Blob, Service Bus queue, a table), and then you continue and checkpoint. During a downstream outage, don't dead-letter: pause the partition, let lag build, and rely on retention.</details>
+    <details><summary>How do you scale consumers on AKS?</summary>Use KEDA's azure-eventhub scaler, which reads the checkpoints and computes unprocessed events. Set <code>maxReplicaCount</code> at or below the partition count, a sensible threshold above the checkpoint interval, and a cooldown to avoid rebalance churn. CPU-based HPA doesn't reflect lag.</details>
+    <details><summary>Messages are being lost. How do you investigate?</summary>Follow the pipeline. Producer: was it sent and acknowledged? Hub: is it there and within retention? Read it with a separate debug consumer group. Consumer: does the checkpoint pass it, which pod owned the partition, are there unknown owners in the consumer group, was the exception swallowed or the work fired and forgotten, is it in the DLQ, and was there a starting-position reset? Downstream: did the write persist, or was it wrongly deduplicated? Then replay and add guardrails.</details>
+    <details><summary>Event Hubs vs Service Bus: when to use which?</summary>Event Hubs is a high-throughput partitioned log for telemetry and event streams. Consumers track their own position, many consumer groups can replay the data, and there are no per-message acks or DLQ. Service Bus is a message broker for commands and business workflows, with per-message locks, retries, a DLQ, sessions, transactions, scheduled messages and duplicate detection. A common combination: Event Hubs for ingest, Service Bus for commands derived from it.</details>
+    <details><summary>How do you keep order and still scale?</summary>Order exists only within a partition. Partition by the entity that needs ordering (e.g. <code>orderId</code>), so all of that entity's events are serialized while different entities are processed in parallel across partitions. Inside a partition you can still parallelize across different keys, with a per-key queue, as long as you checkpoint only up to the lowest fully completed position.</details>
+    <details><summary>What should you monitor for an Event Hubs consumer?</summary>Lag per partition (events and age), checkpoint age, processing rate and duration, failures, retries and dead-letters, ownership changes, broker throttling and errors, and pod restarts. Alert on rising lag, stuck partitions, any dead-letter, and incoming much higher than outgoing. Propagate trace context so one trace covers producer to consumer to database.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · Azure · Event Hubs consumers on AKS</footer>
+
+<script>
+/* ---------- highlight (C# + YAML comments) ---------- */
+document.querySelectorAll('pre.hl').forEach(pre => {
+  const KW = /\b(async|await|var|void|return|new|public|private|static|readonly|sealed|const|using|foreach|while|if|try|catch|finally|out|bool|int|long|double|string|object|null|true|false|is|break|class|override|protected|volatile)\b/g;
+  const TY = /\b(EventProcessorClient|EventProcessorClientOptions|EventHubsRetryOptions|EventHubsRetryMode|EventHubConsumerClient|EventPosition|EventData|ProcessEventArgs|ReadEventOptions|BlobContainerClient|DefaultAzureCredential|BackgroundService|ConcurrentDictionary|Dictionary|Task|TimeSpan|Timeout|Stopwatch|Environment|Uri|Host|HostOptions|Meter|Counter|Histogram|Measurement|AppContext|ResiliencePipelineBuilder|RetryStrategyOptions|CircuitBreakerStrategyOptions|PredicateBuilder|DelayBackoffType|BinaryData|DateTimeOffset|Console|Func|IEnumerable)\b/g;
+  pre.innerHTML = pre.innerHTML.split('\n').map(line => {
+    let i = line.search(/(?<!:)\/\//);
+    if (i < 0) { const h = line.search(/(^|\s)#\s/); if (h >= 0 && !/"[^"]*#/.test(line)) i = line.indexOf('#', h); }
+    let code = i >= 0 ? line.slice(0, i) : line, cm = i >= 0 ? line.slice(i) : '';
+    code = code.replace(/(\$?"[^"]*")/g, '\u0001$1\u0002')
+               .replace(KW, '\u0003$1\u0004').replace(TY, '\u0005$1\u0004')
+               .replace(/\u0001/g, '<span class="st">').replace(/\u0002/g, '</span>')
+               .replace(/\u0003/g, '<span class="kw">').replace(/\u0005/g, '<span class="ty">').replace(/\u0004/g, '</span>');
+    return code + (cm ? '<span class="cm">' + cm + '</span>' : '');
+  }).join('\n');
+});
+document.querySelectorAll('[data-toggle]').forEach(b =>
+  b.addEventListener('click', () => document.getElementById(b.dataset.toggle).classList.toggle('paused')));
+const $ = id => document.getElementById(id);
+
+/* ---------- ownership simulator ---------- */
+const PCOL = ['#0284c7', '#d97706', '#16a34a', '#7c3aed', '#db2777', '#0d9488', '#ea580c', '#4f46e5'];
+let pods = [], parts = 8, orphanTimer = null, podSeq = 0;
+function mkPods(n) { pods = []; podSeq = 0; for (let i = 0; i < n; i++) pods.push({ name: 'pod-' + (++podSeq), alive: true, owns: [] }); }
+function balance() {
+  const alive = pods.filter(p => p.alive);
+  alive.forEach(p => p.owns = []);
+  for (let i = 0; i < parts; i++) alive[i % alive.length].owns.push(i);
+}
+function renderOwn(note) {
+  $('o-grid').innerHTML = pods.map((p, idx) => {
+    const cls = !p.alive ? 'pod dead' : (p.owns.length ? 'pod' : 'pod idle');
+    const chips = p.owns.map(i => `<span class="part ${p.alive ? '' : 'orphan'}" style="background:${PCOL[i % PCOL.length]}">P${i}</span>`).join('');
+    const status = !p.alive ? '<div class="muted" style="font-size:.8rem">💀 crashed: claims not yet expired</div>' : (p.owns.length ? '' : '<div class="muted" style="font-size:.8rem">idle: no partition left to own</div>');
+    const kill = p.alive && pods.filter(x => x.alive).length > 1 ? `<button data-kill="${idx}">💥 kill</button>` : '';
+    return `<div class="${cls}"><h4>${p.name} ${kill}</h4>${chips}${status}</div>`;
+  }).join('');
+  $('o-grid').querySelectorAll('[data-kill]').forEach(b => b.onclick = () => kill(+b.dataset.kill));
+  const alive = pods.filter(p => p.alive).length, idle = pods.filter(p => p.alive && !p.owns.length).length;
+  $('o-note').innerHTML = note || (`<b>${parts}</b> partitions across <b>${alive}</b> pod${alive > 1 ? 's' : ''}: ` +
+    (idle ? `<b>${idle}</b> pod${idle > 1 ? 's are' : ' is'} idle, because max useful replicas = partition count.` :
+      `each pod owns ${Math.floor(parts / alive)}${parts % alive ? '–' + Math.ceil(parts / alive) : ''} partition(s).`));
+}
+function kill(idx) {
+  clearTimeout(orphanTimer);
+  pods[idx].alive = false;
+  renderOwn(`💥 <b>${pods[idx].name}</b> crashed. Its partitions (${pods[idx].owns.map(i => 'P' + i).join(', ') || 'none'}) are <b>not being processed</b> until its ownership claims expire (about 2 min by default; sped up here).`);
+  orphanTimer = setTimeout(() => {
+    const orphaned = pods[idx].owns.slice();
+    pods.splice(idx, 1);
+    $('o-pods').value = pods.length; $('o-pods-v').textContent = pods.length;
+    balance();
+    renderOwn(`♻️ Ownership expired, and the surviving pods claimed ${orphaned.map(i => 'P' + i).join(', ') || 'nothing'}. They resume <b>from the last checkpoint</b>, so the events processed since then are replayed (duplicates).`);
+  }, 2600);
+}
+function resetOwn() { clearTimeout(orphanTimer); parts = +$('o-parts').value; mkPods(+$('o-pods').value); balance(); renderOwn(); }
+$('o-pods').oninput = e => {
+  $('o-pods-v').textContent = e.target.value;
+  const n = +e.target.value, aliveCount = pods.filter(p => p.alive).length;
+  if (n > aliveCount) for (let i = aliveCount; i < n; i++) pods.push({ name: 'pod-' + (++podSeq), alive: true, owns: [] });
+  else { let extra = aliveCount - n; for (let i = pods.length - 1; i >= 0 && extra > 0; i--) if (pods[i].alive) { pods.splice(i, 1); extra--; } }
+  balance(); renderOwn();
+};
+$('o-parts').onchange = resetOwn; $('o-reset').onclick = () => { $('o-pods').value = 3; $('o-pods-v').textContent = 3; resetOwn(); };
+resetOwn();
+
+/* ---------- checkpoint simulator ---------- */
+const N = 20, POISON = 7, EVERY = 5;
+let m = 'correct', st, cpTimer = null;
+const NOTES = {
+  correct: 'Each event is <b>processed, then</b> the checkpoint 🚩 moves every 5 events. Crash any time: the restart replays the events since the last 🚩, giving <b>duplicates (orange), never loss</b>. Idempotency makes the duplicates harmless.',
+  early: 'The handler starts work in the background (<code>_ = Task.Run(...)</code>) and checkpoints immediately. Work lags behind the checkpoint. <b>Crash</b> and the in-flight events (striped) are <b>lost</b>: the 🚩 says they were done.',
+  swallow: 'Event #7 is bad. A <code>catch (Exception) { log; }</code> swallows the error, the loop moves on, and the next checkpoint passes it. Event #7 is <b>silently lost</b>, with only a log line as evidence.',
+  dlq: 'Event #7 fails validation, so it\'s treated as poison: written to the <b>dead-letter store</b> (purple), then processing continues and checkpoints. Nothing is lost; #7 can be fixed and replayed later.',
+};
+function cpReset() {
+  clearInterval(cpTimer); cpTimer = null; $('cp-play').textContent = '▶ Run';
+  st = { s: Array(N + 1).fill(''), next: 1, cp: 0, inflight: [], crashed: false, msg: '' };
+  cpRender();
+}
+function mark(i, v) { st.s[i] = st.s[i] === 'ok' || st.s[i] === 'dup' ? (v === 'ok' ? 'dup' : v) : v; }
+function cpStep() {
+  if (m === 'early') {
+    if (st.inflight.length >= 3 || st.next > N) { const d = st.inflight.shift(); if (d) mark(d, 'ok'); }
+    if (st.next <= N) { st.inflight.push(st.next); st.cp = st.next; st.next++; }
+  } else {
+    if (st.next > N) return cpStop();
+    const i = st.next;
+    if (i === POISON && st.s[i] !== 'dlq' && st.s[i] !== 'lost') mark(i, m === 'swallow' ? 'lost' : m === 'dlq' ? 'dlq' : 'ok');
+    else if (st.s[i] === 'lost' || st.s[i] === 'dlq') { /* replay of a lost or DLQ'd event keeps its status */ }
+    else mark(i, 'ok');
+    if (m === 'swallow' && i === POISON) st.s[i] = 'lost';
+    st.next++;
+    if ((st.next - 1) % EVERY === 0) st.cp = st.next - 1;
+  }
+  if (st.next > N && !st.inflight.length) cpStop();
+  cpRender();
+}
+function cpCrash() {
+  cpStop();
+  if (m === 'early') {
+    st.inflight.forEach(i => st.s[i] = 'lost');
+    st.msg = `💥 Crash! ${st.inflight.length} in-flight event(s) died with the pod, but the checkpoint already said "done": <b>lost</b>. The new owner resumes at #${st.cp + 1}.`;
+    st.inflight = [];
+  } else {
+    const replay = st.next - 1 - st.cp;
+    st.msg = `💥 Crash! The new owner resumes after checkpoint 🚩 #${st.cp}, so ${replay} event(s) will be processed <b>again</b>. Press Run to continue.`;
+  }
+  st.next = st.cp + 1;
+  cpRender();
+}
+function cpStop() { clearInterval(cpTimer); cpTimer = null; $('cp-play').textContent = '▶ Run'; }
+function cpRender() {
+  let html = '';
+  for (let i = 1; i <= N; i++) {
+    const cls = st.inflight.includes(i) ? 'inflight' : st.s[i];
+    html += `<div class="ev ${cls}">${i}${st.cp === i ? '<span class="cp">🚩</span>' : ''}${st.next === i ? '<span class="rd">⬆</span>' : ''}</div>`;
+  }
+  $('cp-log').innerHTML = html;
+  const c = k => st.s.filter(x => x === k).length;
+  $('cp-ok').textContent = c('ok') + c('dup'); $('cp-dup').textContent = c('dup'); $('cp-lost').textContent = c('lost'); $('cp-dlq').textContent = c('dlq');
+  $('cp-note').innerHTML = st.msg || NOTES[m];
+}
+$('cp-step').onclick = () => { cpStop(); st.msg = ''; cpStep(); };
+$('cp-play').onclick = () => {
+  if (cpTimer) return cpStop();
+  st.msg = ''; $('cp-play').textContent = '⏸ Pause';
+  cpTimer = setInterval(cpStep, 650);
+};
+$('cp-crash').onclick = cpCrash;
+$('cp-reset').onclick = cpReset;
+document.querySelectorAll('#cp-tabs button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('#cp-tabs button').forEach(x => x.classList.toggle('on', x === b));
+  m = b.dataset.m; cpReset();
+});
+cpReset();
+</script>
+</body>
+</html>

@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Spark Partitioning, Data Skew, Salting &amp; Adaptive Query Execution</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #7c3aed; --c-soft: #ede9fe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #2e1065; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .bars { display: flex; align-items: flex-end; gap: 2px; height: 170px; border-bottom: 1px solid var(--border); margin: 12px 0 2px; padding: 0 2px; }
+  .bars div { flex: 1; background: var(--c); border-radius: 3px 3px 0 0; min-height: 1px; position: relative; }
+  .bars div.hot { background: var(--bad); }
+  .bars div.spill { background: var(--warn); }
+  .bars div.split { background: repeating-linear-gradient(45deg, var(--c), var(--c) 4px, var(--ok) 4px, var(--ok) 8px); }
+  .bars .med { position: absolute; left: 0; right: 0; border-top: 2px dashed var(--muted); height: 0; pointer-events: none; }
+  .barcap { display: flex; justify-content: space-between; font-size: .76rem; color: var(--muted); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .code { font: .84rem/1.5 Consolas, monospace; background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 8px 12px; margin: 8px 0; white-space: pre; overflow-x: auto; }
+  .bars-wrap { position: relative; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#7c3aed">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← PySpark topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>⚖️ Partitioning, skew &amp; AQE</h1>
+    <p>Part 6 of the Data Engineering series. Partitions when reading, shuffling and writing, repartition vs coalesce, partitionBy and bucketing on disk, how data skew shows up and why it hurts, salting, broadcast and AQE skew joins, and what Adaptive Query Execution changes at runtime. With a skew simulator and an output file layout simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#three">1. Partitions in three places</a>
+    <a href="#repart">2. repartition vs coalesce</a>
+    <a href="#disk">3. partitionBy &amp; bucketing on disk</a>
+    <a href="#skew">4. Data skew</a>
+    <a href="#fixes">5. Fixing skew</a>
+    <a href="#aqe">6. Adaptive Query Execution</a>
+    <a href="#sim">7. Skew simulator ▶</a>
+    <a href="#files">8. Output file layout simulator ▶</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="three">
+    <h2>1. Partitions in three places</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Where</th><th>Decided by</th><th>Typical problem</th></tr>
+      <tr><td><b>Read</b> (input partitions)</td><td>File sizes and <code>spark.sql.files.maxPartitionBytes</code> (128 MB); small files are packed together, using <code>openCostInBytes</code> (4 MB) per file</td><td>Thousands of tiny files: slow listing and many small tasks. Huge non-splittable files (gzip CSV): one task per file</td></tr>
+      <tr><td><b>Shuffle</b> (after groupBy, join, window)</td><td><code>spark.sql.shuffle.partitions</code> (200) or AQE’s coalescing to <code>advisoryPartitionSizeInBytes</code> (64 MB)</td><td>Too few: huge tasks that spill or fail. Too many: scheduling overhead and tiny files. Uneven keys: skew</td></tr>
+      <tr><td><b>Write</b> (output files)</td><td>One file per task per output partition directory, plus <code>maxRecordsPerFile</code></td><td>Small files, or a single giant file after <code>coalesce(1)</code></td></tr>
+    </table></div>
+    <p>Rule of thumb: aim for tasks of roughly 100–200 MB of input and at least 2–3 tasks per core so the stage has no idle slots at the end.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="repart">
+    <h2>2. repartition vs coalesce</h2>
+<pre>df.repartition(400)                    <span class="kw"># full shuffle, round-robin: even sizes</span>
+df.repartition(400, "customer_id")     <span class="kw"># full shuffle, hash by key: co-locates keys (skew follows the keys)</span>
+df.repartitionByRange(400, "event_ts") <span class="kw"># sampled range boundaries: sorted, non-overlapping ranges</span>
+df.coalesce(50)                        <span class="kw"># no shuffle: merges existing partitions on the same executors</span></pre>
+    <ul>
+      <li><b>coalesce</b> only reduces partitions and avoids a shuffle, but it is pipelined into the previous stage: <code>coalesce(1)</code> after an expensive transformation runs that whole transformation in <b>one task</b>. Use <code>repartition(1)</code> if the upstream work must stay parallel.</li>
+      <li><b>repartition</b> increases or decreases with a shuffle and gives even partitions. Use it to fix skewed or tiny input partitions before heavy work, or to cluster data by a key before writing.</li>
+      <li>The SQL hints <code>/*+ REPARTITION(n, col) */</code>, <code>COALESCE(n)</code> and <code>REBALANCE(col)</code> do the same in SQL; REBALANCE lets AQE split skewed partitions while keeping sizes even.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="disk">
+    <h2>3. partitionBy &amp; bucketing on disk</h2>
+<pre>(df.write.partitionBy("event_date")            <span class="kw"># folders: event_date=2026-12-01/part-....parquet</span>
+   .mode("overwrite").parquet(".../events"))
+spark.read.parquet(".../events").filter("event_date = '2026-12-01'")   <span class="kw"># partition pruning: one folder read</span>
+
+(df.write.bucketBy(64, "customer_id").sortBy("customer_id")           <span class="kw"># Hive-style buckets (tables only)</span>
+   .saveAsTable("silver.orders_bucketed"))</pre>
+    <ul>
+      <li><b>partitionBy</b> on a low-cardinality column used in filters (date, region) enables <b>partition pruning</b>. On a high-cardinality column (customer_id, timestamp) it creates millions of tiny files and folders.</li>
+      <li>Aim for partitions of at least about 1 GB each; below that, prefer no partitioning plus file statistics (Delta data skipping, Z-ORDER or liquid clustering, Iceberg hidden partitioning).</li>
+      <li><b>Bucketing</b> pre-shuffles data into a fixed number of buckets so joins and aggregations on the bucket key between tables with the same bucket count skip the shuffle. It is Spark-specific, fragile (bucket counts must match) and largely replaced by Delta liquid clustering and AQE in modern lakehouses.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="skew">
+    <h2>4. Data skew</h2>
+    <ul>
+      <li><b>What</b>: after a shuffle all rows with the same key go to the same partition. If one key holds 30% of the rows, one task processes 30% of the data while hundreds of others finish in seconds.</li>
+      <li><b>Symptoms</b> in the Spark UI: a stage stuck at 199/200 tasks; task duration max far above the 75th percentile; one task with huge shuffle read, spill (memory and disk), or long GC; executors lost with out-of-memory errors in only that task.</li>
+      <li><b>Typical causes</b>: NULL or default keys (<code>-1</code>, <code>'unknown'</code>), a few giant customers or tenants, a dominant product or country, bots in clickstream data, and time-based keys during a peak day.</li>
+      <li><b>Find it</b>: <code>df.groupBy("key").count().orderBy(F.desc("count")).show(20)</code> on the join or group key.</li>
+      <li><b>Not every wide operation suffers</b>: <code>groupBy().sum()</code> does a partial aggregation on the map side first, so a hot key sends one row per map task. Joins, windows, <code>collect_list</code> and exact distinct counts do suffer.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="fixes">
+    <h2>5. Fixing skew</h2>
+    <ol>
+      <li><b>Filter or handle bad keys</b>: drop or separately process NULL keys before joining (they never match anyway); route default keys elsewhere.</li>
+      <li><b>Broadcast the small side</b>: no shuffle, no skew. The best fix when the other side fits.</li>
+      <li><b>AQE skew join</b> (on by default): splits oversized shuffle partitions into several tasks and replicates the matching partition of the other side. Works for sort-merge and shuffled hash joins.</li>
+      <li><b>Salting</b>: add a random salt to the big side’s key and explode the small side over all salt values, then join on (key, salt). The hot key spreads over N tasks at the cost of N copies of the small side.</li>
+      <li><b>Isolate the hot keys</b>: join the few hot keys with a broadcast join and the rest with a normal join, then union.</li>
+      <li><b>Two-phase aggregation</b> for skewed aggregations: aggregate by (key, salt), then by key.</li>
+    </ol>
+<pre>N = 16
+big  = orders.withColumn("salt", (F.rand(seed=7) * N).cast("int"))
+small = customers.crossJoin(spark.range(N).withColumnRenamed("id", "salt"))
+joined = big.join(small, ["customer_id", "salt"]).drop("salt")</pre>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="aqe">
+    <h2>6. Adaptive Query Execution</h2>
+    <p>AQE (<code>spark.sql.adaptive.enabled</code>, default on since Spark 3.2) re-plans the rest of the query each time a shuffle stage finishes, using the real sizes of the shuffle output.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Feature</th><th>What it does</th><th>Key settings</th></tr>
+      <tr><td>Coalesce shuffle partitions</td><td>Merges small adjacent partitions to about the advisory size, so 200 partitions of 1 MB become 3 tasks</td><td><code>coalescePartitions.enabled</code>, <code>advisoryPartitionSizeInBytes</code> (64 MB)</td></tr>
+      <tr><td>Switch join strategy</td><td>Converts sort-merge to broadcast hash join when one side turns out small; can also convert to shuffled hash join</td><td><code>adaptive.autoBroadcastJoinThreshold</code>, <code>maxShuffledHashJoinLocalMapThreshold</code></td></tr>
+      <tr><td>Skew join</td><td>Splits a partition that is larger than 5× the median <b>and</b> larger than 256 MB into advisory-sized chunks</td><td><code>skewJoin.skewedPartitionFactor</code> (5), <code>skewedPartitionThresholdInBytes</code> (256 MB)</td></tr>
+      <tr><td>Local shuffle reader</td><td>After switching to broadcast, reads shuffle files locally instead of over the network</td><td><code>localShuffleReader.enabled</code></td></tr>
+    </table></div>
+    <p>Because AQE coalesces, a common setup is to set <code>spark.sql.shuffle.partitions</code> high (or use <code>initialPartitionNum</code>) and let AQE shrink it. Final plans show <code>AQEShuffleRead coalesced</code> or <code>skewed</code> in the SQL tab.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="sim">
+    <h2>7. Skew simulator ▶</h2>
+    <p class="lead">A large orders table is shuffled by customer_id. Pick how hot the biggest customer is, the operation and a fix, and see shuffle partition sizes (largest 60), task counts and the stage time, which is set by the slowest task.</p>
+    <div class="form">
+      <label><span>Orders shuffled <b id="sk-sv"></b></span><input type="range" id="sk-s" min="1" max="3" step="0.05" value="2.3"></label>
+      <label><span>Hot customer share <b id="sk-hv"></b></span><input type="range" id="sk-h" min="0" max="60" step="1" value="25"></label>
+      <label><span>Operation</span><select id="sk-op"><option value="join" selected>join(customers, 'customer_id')</option><option value="agg">groupBy(customer_id).sum(amount)</option><option value="window">window / collect_list by customer_id</option></select></label>
+      <label><span>Fix</span><select id="sk-fix"><option value="none" selected>none</option><option value="aqe">AQE skew join</option><option value="salt">salting</option><option value="broadcast">broadcast customers</option><option value="isolate">isolate hot key (broadcast) + union</option></select></label>
+      <label><span>Salt buckets <b id="sk-nv"></b></span><input type="range" id="sk-n" min="2" max="64" step="1" value="16"></label>
+      <label><span>spark.sql.shuffle.partitions</span><select id="sk-p"><option value="50">50</option><option value="200" selected>200</option><option value="1000">1000</option></select></label>
+      <label><span>customers size <b id="sk-dv"></b></span><input type="range" id="sk-d" min="0" max="4" step="0.05" value="2.3"></label>
+      <label><span>Total cores <b id="sk-cv"></b></span><input type="range" id="sk-c" min="8" max="512" step="8" value="64"></label>
+    </div>
+    <div class="bars-wrap"><div class="bars" id="sk-bars"></div></div>
+    <div class="barcap"><span>largest partition</span><span id="sk-cap"></span><span>← 60 largest tasks (square-root scale)</span></div>
+    <div class="kpis" id="sk-kpis"></div>
+    <div class="callout info" id="sk-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="files">
+    <h2>8. Output file layout simulator ▶</h2>
+    <p class="lead">You are writing a DataFrame with some number of in-memory partitions to a table partitioned by date. See how many files each write pattern creates.</p>
+    <div class="form">
+      <label><span>Data to write <b id="fl-sv"></b></span><input type="range" id="fl-s" min="0" max="3.5" step="0.05" value="2"></label>
+      <label><span>In-memory partitions <b id="fl-nv"></b></span><input type="range" id="fl-n" min="1" max="2000" step="1" value="200"></label>
+      <label><span>Distinct dates in the data <b id="fl-dv"></b></span><input type="range" id="fl-d" min="1" max="730" step="1" value="30"></label>
+      <label><span>Write pattern</span><select id="fl-m">
+        <option value="plain">df.write.parquet(…) (no partitionBy)</option>
+        <option value="pb" selected>df.write.partitionBy('date')</option>
+        <option value="coalesce">df.coalesce(8).write.partitionBy('date')</option>
+        <option value="repcol">df.repartition('date').write.partitionBy('date')</option>
+        <option value="repcolmax">repartition('date') + maxRecordsPerFile</option>
+        <option value="repsalt">repartition('date', salt 0–k) + partitionBy</option>
+        <option value="optimized">Delta optimized write / auto compaction</option>
+      </select></label>
+      <label class="ck"><input type="checkbox" id="fl-skew"> One date holds 40% of the rows</label>
+    </div>
+    <div class="kpis" id="fl-kpis"></div>
+    <div class="callout info" id="fl-note"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>repartition or coalesce before writing?</summary>coalesce(n) when you only need fewer files and the upstream work is light, because it avoids a shuffle; but it reduces the parallelism of the whole preceding stage. repartition(n) when the upstream work is heavy or partitions are uneven: one extra shuffle, but the work stays parallel and output files come out even. To write a date-partitioned table with few files per date, repartition by the partition column (plus a salt or maxRecordsPerFile for big dates).</details>
+    <details><summary>How do you detect and fix data skew?</summary>Detect: in the Spark UI the stage’s task duration and shuffle read max are far above the median, one task spills or fails, the stage hangs at the last few tasks. Confirm with a count by key. Fix in order: remove NULL/default keys, broadcast the smaller side, rely on AQE skew join, salt the hot keys or isolate them in a separate broadcast join, and for aggregations do a two-phase aggregation.</details>
+    <details><summary>What does AQE do, and what can’t it fix?</summary>It re-optimizes at shuffle boundaries: coalesces small partitions, switches to broadcast joins when a side is small at runtime, splits skewed join partitions, and uses local shuffle reads. It can’t fix skew in a single key inside a window function or a non-join operation (a single key can’t be split without changing semantics), small input files, a bad data model, Python UDF cost, or work before the first shuffle.</details>
+    <details><summary>Why is partitioning a Delta table by customer_id a bad idea?</summary>High cardinality gives one folder and at least one small file per customer per write: millions of files, slow listing and metadata, poor compression and slow queries. Partition only by low-cardinality filter columns with at least about 1 GB per partition, and use Z-ORDER or liquid clustering on customer_id for data skipping.</details>
+    <details><summary>Why does groupBy().sum() rarely suffer from skew but a join does?</summary>Aggregations with combinable functions (sum, count, min, max) do partial aggregation on the map side, so each map task sends one row per key. The hot key only sends a few hundred rows across the shuffle. A join must move every row of the hot key to one task, and so must window functions and collect_list.</details>
+    <details><summary>What is the cost of salting?</summary>The small side is replicated once per salt value, so 16 salts means 16 copies of the dimension in the shuffle; the code is more complex; and the salt must be applied consistently to every join on that key. Salt only the hot keys if possible (salt = 0 for others) and prefer broadcast or AQE when they solve the problem.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const MB = 1024 * 1024, GB = 1024 * MB;
+  const RATE = 50 * MB;          // shuffle read + sort + join per task, bytes per second (rough)
+  const MEM = 2 * GB;            // execution memory per task before spilling (rough)
+  const size = b => b >= GB ? (b / GB).toFixed(b >= 10 * GB ? 0 : 1) + ' GB' : b >= MB ? (b / MB).toFixed(b >= 10 * MB ? 0 : 1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB';
+  const dur = s => s < 60 ? s.toFixed(s < 10 ? 1 : 0) + ' s' : s < 3600 ? (s / 60).toFixed(1) + ' min' : (s / 3600).toFixed(1) + ' h';
+  function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  function taskTime(b) { const spill = b > MEM; return { t: b / RATE * (spill ? 1.6 : 1) + 0.2, spill }; }
+  function makespan(times, slots) {                 // longest-processing-time greedy schedule
+    const s = times.slice().sort((a, b) => b - a), load = new Array(Math.min(slots, s.length)).fill(0);
+    s.forEach(t => { let i = 0; for (let j = 1; j < load.length; j++) if (load[j] < load[i]) i = j; load[i] += t; });
+    return Math.max(0, ...load);
+  }
+
+  function skew(o) {
+    const r = rng(42), P = o.P, notes = [];
+    const hot = o.bytes * o.hot / 100, rest = o.bytes - hot;
+    let parts = Array.from({ length: P }, () => rest / P * (0.85 + 0.3 * r()));
+    const sum0 = parts.reduce((a, b) => a + b, 0); parts = parts.map(p => p * rest / sum0);
+    const hotIdx = 7 % P;
+    let tasks = [];                // {b, kind}
+    let shuffle = o.bytes + o.dim, extra = 0, partial = false;
+    if (o.op === 'agg' && o.fix !== 'broadcast') {
+      // map-side partial aggregation: each map task sends one row per key it holds
+      partial = true;
+      const mapTasks = Math.ceil(o.bytes / (128 * MB));
+      const keys = 2e6, rowB = 40;
+      const out = Math.min(o.bytes, mapTasks * keys * 0.02 * rowB + keys * rowB);
+      shuffle = out;
+      const per = out / P;
+      tasks = parts.map((_, i) => ({ b: per * (0.9 + 0.2 * r()) + (i === hotIdx ? mapTasks * rowB : 0), kind: '' }));
+      notes.push('Partial aggregation on the map side shrinks ' + size(o.bytes) + ' to ' + size(out) + ' before the shuffle, and the hot customer becomes one row per map task: no skew.');
+    } else if (o.fix === 'broadcast' && o.op === 'join') {
+      const n = Math.ceil(o.bytes / (128 * MB));
+      tasks = Array.from({ length: n }, () => ({ b: 128 * MB * (0.9 + 0.2 * r()), kind: '' }));
+      shuffle = 0; extra = o.dim * o.cores / 4;
+      if (o.dim > 1 * GB) notes.push('Broadcasting ' + size(o.dim) + ' is risky: each executor holds the whole table in memory, and the driver collects it first.');
+      notes.push('Broadcasting customers removes the shuffle of orders entirely, so the hot key does not matter: tasks follow input splits of about 128 MB.');
+    } else if (o.fix === 'broadcast') {
+      parts[hotIdx] += hot; tasks = parts.map((b, i) => ({ b, kind: i === hotIdx ? 'hot' : '' }));
+      notes.push('Broadcast only helps joins; this ' + (o.op === 'window' ? 'window / collect_list' : 'aggregation') + ' still shuffles every row of the hot key to one task.');
+    } else if (o.fix === 'salt') {
+      const N = o.salt;
+      if (o.op === 'window') {
+        parts[hotIdx] += hot; tasks = parts.map((b, i) => ({ b, kind: i === hotIdx ? 'hot' : '' }));
+        notes.push('Salting can’t split a window ordered over all of a customer’s rows (row_number, lag): the result would be wrong. For collect_list, use a two-phase aggregation by (customer, salt) then customer; for windows, isolate the hot key or pre-aggregate.');
+      } else {
+        // salt spreads every key over N partitions; dim replicated N times
+        for (let k = 0; k < N; k++) parts[(hotIdx + k * 37) % P] += hot / N;
+        tasks = parts.map((b, i) => ({ b: b + o.dim * (N - 1) / P, kind: '' }));
+        extra = o.dim * (N - 1);
+        shuffle = o.bytes + o.dim * N;
+        notes.push('Salting with ' + N + ' buckets spreads the hot customer over ' + N + ' tasks of about ' + size(hot / N) + ' each, but customers is shuffled ' + N + ' times (' + size(o.dim * N) + ').');
+      }
+    } else if (o.fix === 'isolate' && o.op === 'join') {
+      parts.forEach(b => tasks.push({ b, kind: '' }));
+      const n = Math.ceil(hot / (128 * MB));
+      for (let i = 0; i < n; i++) tasks.push({ b: hot / n, kind: 'split' });
+      notes.push('The hot customer’s orders (' + size(hot) + ') are joined separately with a broadcast of its single customer row, in ' + n + ' input-sized tasks, then unioned with the normal join of everything else.');
+    } else if (o.fix === 'aqe' && o.op === 'join') {
+      parts[hotIdx] += hot;
+      const sorted = parts.slice().sort((a, b) => a - b), median = sorted[Math.floor(P / 2)];
+      // coalesce small partitions to the advisory size first
+      const adv = 64 * MB;
+      let acc = 0;
+      parts.forEach((b, i) => {
+        if (b > 5 * median && b > 256 * MB) {
+          if (acc) { tasks.push({ b: acc, kind: '' }); acc = 0; }
+          const n = Math.ceil(b / adv);
+          for (let k = 0; k < n; k++) tasks.push({ b: b / n + o.dim / P, kind: 'split' });
+        } else if (acc + b > adv && acc) { tasks.push({ b: acc, kind: '' }); acc = b; } else acc += b;
+      });
+      if (acc) tasks.push({ b: acc, kind: '' });
+      const nSplit = tasks.filter(t => t.kind === 'split').length;
+      if (nSplit) notes.push('AQE found the hot partition (' + size(parts[hotIdx]) + ', more than 5× the median of ' + size(median) + ' and over 256 MB), split it into ' + nSplit + ' tasks and replicated the matching customers partition to each.' + (tasks.length - nSplit < P - 1 ? ' It also coalesced the other ' + (P - 1) + ' partitions into ' + (tasks.length - nSplit) + ' tasks of about 64 MB.' : ' The other partitions (median ' + size(median) + ') are left as they are.'));
+      else notes.push('No partition is both 5× the median and over 256 MB, so there is no skew split' + (tasks.length < P ? '; AQE coalesces the small partitions into ' + tasks.length + ' tasks.' : '.'));
+    } else {
+      parts[hotIdx] += hot; tasks = parts.map((b, i) => ({ b, kind: i === hotIdx && o.hot > 0 ? 'hot' : '' }));
+      if (o.fix === 'aqe' || o.fix === 'isolate') notes.push(o.fix === 'aqe' ? 'AQE skew handling applies to joins only. A skewed window or collect_list stays in one task; it still coalesces the small partitions.' : 'Isolating hot keys with a broadcast join applies to joins.');
+    }
+    const timed = tasks.map(t => { const x = taskTime(t.b); return { ...t, t: x.t, spill: x.spill }; });
+    const times = timed.map(t => t.t), stage = makespan(times, o.cores);
+    const srt = times.slice().sort((a, b) => a - b), med = srt[Math.floor(srt.length / 2)], max = srt[srt.length - 1];
+    const ideal = times.reduce((a, b) => a + b, 0) / o.cores;
+    const maxB = Math.max(...timed.map(t => t.b));
+    const spills = timed.filter(t => t.spill).length;
+    if (maxB > 20 * GB) notes.push('One task holds ' + size(maxB) + ': expect heavy spill, long GC pauses and likely executor out-of-memory failures.');
+    else if (spills) notes.push(spills + ' task' + (spills > 1 ? 's' : '') + ' exceed the roughly 2 GB of execution memory per task and spill to disk.');
+    return { tasks: timed, stage, med, max, ideal, shuffle, extra, spills, maxB, notes, partial };
+  }
+
+  function render() {
+    const o = { bytes: Math.pow(10, +$('sk-s').value) * GB, hot: +$('sk-h').value, op: $('sk-op').value, fix: $('sk-fix').value, salt: +$('sk-n').value, P: +$('sk-p').value, dim: Math.pow(10, +$('sk-d').value) * MB, cores: +$('sk-c').value };
+    $('sk-sv').textContent = size(o.bytes); $('sk-hv').textContent = o.hot + '%'; $('sk-nv').textContent = o.salt; $('sk-dv').textContent = size(o.dim); $('sk-cv').textContent = o.cores;
+    const r = skew(o);
+    const top = r.tasks.slice().sort((a, b) => b.b - a.b).slice(0, 60), mx = top[0].b;
+    const medB = r.tasks.map(t => t.b).sort((a, b) => a - b)[Math.floor(r.tasks.length / 2)];
+    $('sk-bars').innerHTML = top.map(t => '<div class="' + (t.kind === 'hot' ? 'hot' : t.spill ? 'spill' : t.kind === 'split' ? 'split' : '') + '" style="height:' + Math.max(0.5, Math.sqrt(t.b / mx) * 100).toFixed(2) + '%" title="' + size(t.b) + '"></div>').join('') + '<div class="med" style="bottom:' + (Math.sqrt(medB / mx) * 100).toFixed(2) + '%"></div>';
+    $('sk-cap').textContent = 'largest ' + size(mx) + ' · median ' + size(medB) + ' (dashed)';
+    const ratio = r.max / r.med;
+    $('sk-kpis').innerHTML = [
+      ['Tasks', r.tasks.length.toLocaleString(), '', o.cores + ' cores'],
+      ['Max / median task', ratio.toFixed(ratio < 10 ? 1 : 0) + '×', ratio > 10 ? 'bad' : ratio > 3 ? 'meh' : 'good', dur(r.max) + ' vs ' + dur(r.med)],
+      ['Stage time', dur(r.stage), r.stage > 3 * r.ideal + 5 ? 'bad' : r.stage > 1.5 * r.ideal + 5 ? 'meh' : 'good', 'perfectly balanced: ' + dur(r.ideal)],
+      ['Shuffled', size(r.shuffle), r.extra > 10 * GB ? 'meh' : 'good', r.extra ? '+' + size(r.extra) + ' replicated' : r.partial ? 'after partial aggregation' : '']].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('sk-note').innerHTML = (r.notes.length ? r.notes : ['Keys are evenly spread: every task gets a similar share.']).join(' ');
+    return r;
+  }
+  ['sk-s', 'sk-h', 'sk-n', 'sk-d', 'sk-c'].forEach(id => { $(id).oninput = render; });
+  ['sk-op', 'sk-fix', 'sk-p'].forEach(id => { $(id).onchange = render; });
+  render();
+
+  // ---- output files ----
+  function files(o) {
+    const S = o.bytes, N = o.parts, D = o.dates, notes = [];
+    const dateShare = o.skew ? d => (d === 0 ? 0.4 : 0.6 / Math.max(1, D - 1)) : () => 1 / D;
+    let nFiles = 0, writers = 0, sizes = [];
+    const perFileTasks = (tasks) => {            // each task holds rows of every date (data not clustered)
+      const rowsPerTaskDate = S / tasks;
+      for (let d = 0; d < D; d++) { const b = rowsPerTaskDate * dateShare(d); for (let t = 0; t < tasks; t++) sizes.push(b); }
+      writers = tasks;
+    };
+    if (o.mode === 'plain') { for (let t = 0; t < N; t++) sizes.push(S / N); writers = N; notes.push('Without partitionBy each task writes one file: ' + N + ' files with no date folders, so readers can’t prune by date.'); }
+    if (o.mode === 'pb') { perFileTasks(N); notes.push('Every task holds rows for every date, so each of the ' + N + ' tasks writes one file into each of the ' + D + ' folders: ' + (N * D).toLocaleString() + ' files.'); }
+    if (o.mode === 'coalesce') { perFileTasks(Math.min(8, N)); notes.push('coalesce(8) cuts files to 8 per date, but the whole upstream stage now runs in only 8 tasks.'); }
+    if (o.mode === 'repcol') {
+      for (let d = 0; d < D; d++) sizes.push(S * dateShare(d));
+      writers = Math.min(D, 200);
+      notes.push('Shuffling by date puts each date in one task: exactly one file per date. Hash collisions mean only about ' + Math.round(200 * (1 - Math.pow(1 - 1 / 200, D))) + ' of 200 shuffle partitions do any work' + (o.skew ? ', and the big date is one huge task and file.' : '.'));
+    }
+    if (o.mode === 'repcolmax') {
+      const target = 128 * MB;
+      for (let d = 0; d < D; d++) { const b = S * dateShare(d), k = Math.max(1, Math.ceil(b / target)); for (let i = 0; i < k; i++) sizes.push(b / k); }
+      writers = Math.min(D, 200);
+      notes.push('maxRecordsPerFile caps file size (here about 128 MB) so big dates roll over into several files, but each date is still written by one task' + (o.skew ? ': the big date remains a slow task.' : '.'));
+    }
+    if (o.mode === 'repsalt') {
+      const target = 256 * MB;
+      for (let d = 0; d < D; d++) { const b = S * dateShare(d), k = Math.max(1, Math.round(b / target)); for (let i = 0; i < k; i++) sizes.push(b / k); }
+      writers = sizes.length;
+      notes.push('Adding a salt sized to each date (rows ÷ target rows per file) spreads big dates across several tasks: parallel writes and files close to the target size.');
+    }
+    if (o.mode === 'optimized') {
+      const target = 128 * MB;
+      for (let d = 0; d < D; d++) { const b = S * dateShare(d), k = Math.max(1, Math.ceil(b / target)); for (let i = 0; i < k; i++) sizes.push(b / k); }
+      writers = Math.min(N, sizes.length);
+      notes.push('Delta optimized writes add an adaptive shuffle before the write so each partition gets files near 128 MB; auto compaction merges small files after the write. Both are on by default for many Databricks tables.');
+    }
+    nFiles = sizes.length;
+    const avg = S / nFiles, small = sizes.filter(b => b < 16 * MB).length, maxF = Math.max(...sizes);
+    if (avg < 16 * MB && nFiles > 100) notes.push('Average file size ' + size(avg) + ' is far below the 128 MB–1 GB sweet spot: readers will spend most of their time opening files. Run OPTIMIZE / compaction or change the write.');
+    if (maxF > 2 * GB) notes.push('The largest file is ' + size(maxF) + ', which limits read parallelism.');
+    if (S / D < 1 * GB) notes.push('Each date holds only about ' + size(S / D) + ': consider partitioning by month, or not partitioning and clustering instead.');
+    return { nFiles, avg, small, maxF, writers, notes };
+  }
+  function renderFiles() {
+    const o = { bytes: Math.pow(10, +$('fl-s').value) * GB, parts: +$('fl-n').value, dates: +$('fl-d').value, mode: $('fl-m').value, skew: $('fl-skew').checked };
+    $('fl-sv').textContent = size(o.bytes); $('fl-nv').textContent = o.parts; $('fl-dv').textContent = o.dates;
+    const r = files(o);
+    $('fl-kpis').innerHTML = [
+      ['Files written', r.nFiles.toLocaleString(), r.nFiles > 20000 ? 'bad' : r.nFiles > 3000 ? 'meh' : 'good', o.dates + ' date folders'],
+      ['Average file', size(r.avg), r.avg < 16 * MB ? 'bad' : r.avg < 64 * MB ? 'meh' : 'good', r.small.toLocaleString() + ' files under 16 MB'],
+      ['Largest file', size(r.maxF), r.maxF > 2 * GB ? 'bad' : 'good', ''],
+      ['Parallel writers', r.writers.toLocaleString(), r.writers < 16 ? 'meh' : 'good', 'tasks doing the write']].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('fl-note').innerHTML = r.notes.join(' ');
+    return r;
+  }
+  ['fl-s', 'fl-n', 'fl-d'].forEach(id => { $(id).oninput = renderFiles; });
+  ['fl-m', 'fl-skew'].forEach(id => { $(id).onchange = renderFiles; });
+  renderFiles();
+
+  window.__skewSim = { skew, files, makespan };
+})();
+</script>
+</body>
+</html>

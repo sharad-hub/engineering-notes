@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kubernetes Scenario Interview Questions</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #db2777; --c-soft: #fce7f3; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #500724; } }
+  .alert { border: 1px solid var(--bad); border-left: 5px solid var(--bad); background: var(--bad-soft); border-radius: 10px; padding: 10px 14px; margin: 10px 0; }
+  .alert b { color: var(--bad); }
+  .alert small { display: block; color: var(--muted); margin-top: 4px; }
+  .tools { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  .tools button { font: .8rem Consolas, monospace; border: 1px solid var(--border); background: var(--card); color: var(--text); border-radius: 8px; padding: 5px 10px; cursor: pointer; text-align: left; }
+  .tools button:hover { border-color: var(--c); }
+  .tools button:disabled { opacity: .45; cursor: default; }
+  .tools button i { font-style: normal; color: var(--muted); margin-left: 6px; }
+  .out { background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 10px 12px; font: .8rem/1.45 Consolas, monospace; white-space: pre-wrap; max-height: 380px; overflow: auto; margin: 8px 0; min-height: 60px; }
+  .out .cmd { color: #67e8f9; } .out .hot { color: #fda4af; font-weight: 700; } .out .dim { color: #94a3b8; }
+  .causes { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 8px 0; }
+  .causes button { font: inherit; font-size: .88rem; text-align: left; border: 1px solid var(--border); background: var(--card); color: var(--text); border-radius: 8px; padding: 8px 12px; cursor: pointer; }
+  .causes button:hover { border-color: var(--c); }
+  .causes button.no { border-color: var(--bad); background: var(--bad-soft); }
+  .causes button.yes { border-color: var(--ok); background: var(--ok-soft); font-weight: 700; }
+  .meter { display: flex; gap: 16px; flex-wrap: wrap; font-size: .86rem; margin: 6px 0; }
+  .meter b { font-family: Consolas, monospace; }
+  .result { border: 2px solid var(--c); border-radius: 12px; padding: 12px 16px; background: var(--c-soft); margin-top: 10px; }
+  .result h3 { margin-top: 0; }
+  .feedback { font-size: .86rem; margin: 6px 0; padding: 6px 10px; border-radius: 8px; background: var(--warn-soft); }
+  .tabs.wrap { flex-wrap: wrap; }
+  .score { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; font-size: .8rem; }
+  .score span { border-radius: 99px; padding: 2px 10px; border: 1px solid var(--border); }
+  .score span.done { background: var(--ok-soft); color: var(--ok); border-color: var(--ok); }
+  @media (max-width: 860px) { .causes { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#db2777">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Kubernetes &amp; Docker topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🕵️ Kubernetes scenario interview questions</h1>
+    <p>Part 11, the final part of the Kubernetes &amp; Docker series. How to answer "something is broken in the cluster, what do you do?" questions: a framework, an investigation game with eight realistic incidents (choose the commands, read the output, name the root cause), the error messages that give the cause away, and more scenario questions with model answers</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#framework">1. How to answer scenario questions</a>
+    <a href="#game">2. Investigation game ▶</a>
+    <a href="#decoder">3. Messages that give it away</a>
+    <a href="#more">4. More scenarios</a>
+    <a href="#design">5. Design-style scenarios</a>
+    <a href="#recap">6. Series recap</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="framework">
+    <h2>1. How to answer scenario questions</h2>
+    <p class="lead">Interviewers are testing <b>how you think under pressure</b>, not whether you remember a flag. A strong answer has a shape: impact first, stabilise, then narrow down from the outside in with specific commands, name the root cause, fix, and prevent it from happening again.</p>
+    <div class="steps">
+      <div class="step"><h3>Clarify scope and impact</h3>All users or some? One service, one node, one zone, one cluster? Since when, and what changed (deploy, config, upgrade, traffic)? Most incidents follow a change.</div>
+      <div class="step"><h3>Stabilise first</h3>Roll back the change (in Git, if GitOps), scale out, shift traffic, cordon a bad node. Restore service before finding the root cause, and say so explicitly.</div>
+      <div class="step"><h3>Narrow down, outside in</h3><code>kubectl get</code> (what state?) → <code>describe</code> + events (what does Kubernetes say?) → <code>logs --previous</code> (what does the app say?) → metrics / traces (what changed over time?) → node / cloud level (what's underneath?).</div>
+      <div class="step"><h3>Name the root cause with evidence</h3>"The events show <i>Insufficient cpu</i> and <i>max node group size reached</i>, so…". Distinguish symptom, trigger and root cause.</div>
+      <div class="step"><h3>Fix and prevent</h3>The immediate fix, then the systemic one: a policy, an alert, a test, a default (LimitRange, PDB, admission rule), a runbook. Mention the blameless post-incident review.</div>
+    </div>
+    <pre class="sh"># the first five commands for almost any workload problem
+$ kubectl get pods -n shop -o wide                    # status, restarts, node, age
+$ kubectl describe pod &lt;pod&gt; -n shop                  # events, last state, exit code, probes
+$ kubectl logs &lt;pod&gt; -n shop --previous               # output of the crashed container
+$ kubectl get events -n shop --sort-by=.lastTimestamp # scheduling, pulls, probes, evictions
+$ kubectl top pods -n shop; kubectl top nodes         # usage vs requests and limits</pre>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="game">
+    <h2>2. Investigation game ▶</h2>
+    <p class="lead">Pick an incident. Run commands (each costs minutes of investigation time), read the output, and choose the root cause when you're confident. A wrong guess costs 10 minutes. You're scored against the ideal investigation path, and each case ends with the fix, the prevention and a model interview answer.</p>
+    <div class="tabs wrap" id="g-tabs"></div>
+    <div class="score" id="g-score"></div>
+    <div id="g-body"></div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="decoder">
+    <h2>3. Messages that give it away</h2>
+    <p class="lead">Recognising the exact wording saves most of the investigation. These are the strings to look for in <code>describe</code>, events and logs.</p>
+    <div class="tablewrap"><table>
+      <tr><th>You see</th><th>It means</th><th>Look next at</th></tr>
+      <tr><td><code>0/9 nodes are available: 9 Insufficient cpu</code></td><td>Requests don't fit on any node</td><td>Requests vs allocatable, autoscaler status (<code>NotTriggerScaleUp</code>, max size reached)</td></tr>
+      <tr><td><code>had untolerated taint {…}</code>, <code>didn't match Pod's node affinity/selector</code></td><td>Placement rules exclude nodes</td><td>Tolerations, nodeSelector, affinity, node labels</td></tr>
+      <tr><td><code>volume node affinity conflict</code></td><td>The PV is in another zone than the available nodes</td><td>StorageClass <code>volumeBindingMode: WaitForFirstConsumer</code>, zonal node pools</td></tr>
+      <tr><td><code>Multi-Attach error for volume</code></td><td>A ReadWriteOnce disk is still attached to the old node</td><td>Old pod / node termination, use Recreate strategy or StatefulSet for RWO volumes</td></tr>
+      <tr><td><code>401 Unauthorized</code> / <code>403 Forbidden</code> on pull</td><td>Registry auth: node identity lacks pull rights</td><td>AcrPull role / ECR policy on the node role, pull secrets</td></tr>
+      <tr><td><code>manifest unknown</code> / <code>not found</code></td><td>Tag doesn't exist (typo, not pushed, wrong registry)</td><td>CI output, registry tags</td></tr>
+      <tr><td><code>i/o timeout</code> / <code>dial tcp … timeout</code> on pull</td><td>Network: firewall, private endpoint DNS, egress rules</td><td>Egress firewall / NAT, private DNS zones</td></tr>
+      <tr><td><code>toomanyrequests</code></td><td>Docker Hub rate limit</td><td>Mirror images into your own registry</td></tr>
+      <tr><td><code>OOMKilled</code>, exit code <code>137</code></td><td>Container hit its memory limit (or killed by SIGKILL)</td><td>Working set trend, limit, leaks, GC settings</td></tr>
+      <tr><td>Exit code <code>1</code> / <code>134</code> / <code>139</code></td><td>App error / abort / segfault</td><td><code>logs --previous</code></td></tr>
+      <tr><td><code>Liveness probe failed … context deadline exceeded</code></td><td>Probe timing out, often because the app is busy or starting</td><td>Probe timeouts, startupProbe, dependency calls inside liveness</td></tr>
+      <tr><td><code>CreateContainerConfigError: secret "x" not found</code></td><td>Referenced Secret / ConfigMap / key missing</td><td>Names, namespaces, the CSI sync, ExternalSecret status</td></tr>
+      <tr><td><code>The node was low on resource: memory / ephemeral-storage</code></td><td>Kubelet eviction</td><td>BestEffort / Burstable pods without limits, logs or temp files filling disk</td></tr>
+      <tr><td><code>ProgressDeadlineExceeded</code></td><td>Rollout stalled: new pods never became ready</td><td>New ReplicaSet's pods: probes, crashes, Pending</td></tr>
+      <tr><td><code>failed to get cpu utilization: missing request for cpu</code></td><td>HPA can't compute utilisation</td><td>Requests on every container, including sidecars</td></tr>
+      <tr><td><code>connect() failed (111: Connection refused) while connecting to upstream</code></td><td>Ingress sent traffic to a pod that's gone or not listening</td><td>preStop delay, readiness, graceful shutdown, targetPort</td></tr>
+      <tr><td><code>i/o timeout</code> to <code>10.0.0.10:53</code></td><td>DNS unreachable: CoreDNS down, network policy blocking egress to kube-dns</td><td>CoreDNS pods, policies allowing UDP/TCP 53</td></tr>
+      <tr><td><code>error: You must be logged in to the server (Unauthorized)</code></td><td>Expired or wrong credentials / kubeconfig context</td><td><code>kubelogin</code>, <code>aws eks get-token</code>, access entries / role bindings</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="more">
+    <h2>4. More scenarios</h2>
+    <details><summary>A pod is OOMKilled every few hours. What do you do?</summary>Confirm with <code>describe</code> (OOMKilled, 137) and look at the working-set trend: a steady climb is a leak, a sudden spike is a load pattern (large payload, cache fill). Mitigate by raising the limit or rolling back the release. Diagnose with a memory dump (<code>dotnet-gcdump</code> / <code>dotnet-dump</code>) taken near the limit. For .NET, make sure GC heap limits follow the container limit. Prevent with memory alerts on working set ÷ limit and load tests. Details in <a href="monitoring.html">part 7</a>.</details>
+    <details><summary>Service returns "connection refused", but the pod works with port-forward.</summary>The Service isn't reaching the pod. Check <code>kubectl get endpointslices -l kubernetes.io/service-name=x</code>: empty means the selector doesn't match pod labels, or pods aren't ready. If endpoints exist, check <code>targetPort</code> matches the container port and that the app listens on 0.0.0.0, not 127.0.0.1. Then network policies.</details>
+    <details><summary>Ingress returns 404 for one path, other paths work.</summary>Rule matching: <code>pathType</code> (Prefix vs Exact), rewrite annotations stripping the prefix, host header mismatch, or the wrong IngressClass so another controller owns it. Check the controller's logs and configuration for that host, and whether the backend app expects the prefix.</details>
+    <details><summary>A namespace is stuck in Terminating.</summary>Some object in it has a finalizer whose controller is gone (often a custom resource after its operator was uninstalled), or an APIService is unavailable so the namespace controller can't list everything. Find remaining resources with <code>kubectl api-resources --verbs=list --namespaced -o name | xargs -n1 kubectl get -n ns</code>, fix the controller or remove the finalizer deliberately, knowing cleanup it would have done (e.g. cloud resources) won't happen.</details>
+    <details><summary>Pods are evicted with "low on resource: ephemeral-storage".</summary>Something is writing to the container filesystem or emptyDir: log files inside the container, temp files, caches, or large container logs on the node. Set ephemeral-storage requests and limits, write logs to stdout, use a volume for scratch space, and monitor node disk. Image garbage collection settings and bigger OS disks help on busy nodes.</details>
+    <details><summary>The cluster autoscaler doesn't scale down; nodes sit at 10% use.</summary>Nodes can't be removed if a pod blocks it: pods with local storage, without a controller, kube-system pods without PDBs, PDBs that allow no disruption, the <code>safe-to-evict: false</code> annotation, or node affinity forcing placement. Also the scale-down utilisation threshold uses <b>requests</b>, so oversized requests keep nodes "busy". Check the autoscaler's status and logs, fix the blockers, right-size requests, consider Karpenter consolidation.</details>
+    <details><summary>A Job never completes even though the work finished.</summary>A sidecar (proxy, log shipper) keeps running so the pod never terminates. Use native sidecars (init container with <code>restartPolicy: Always</code>, Kubernetes 1.29+), which stop after the main container, or have the main container signal the sidecar. Also set <code>activeDeadlineSeconds</code> and <code>backoffLimit</code>. See <a href="pod-lifecycle.html">part 3</a>.</details>
+    <details><summary>After applying network policies, one service can't reach the database.</summary>Default-deny is working; an allow rule is missing or wrong: egress from the app to the DB (and DNS on port 53!), ingress on the DB side, selectors matching labels, the namespace selector needing <code>kubernetes.io/metadata.name</code>, or the DB being outside the cluster (needs an <code>ipBlock</code> or FQDN policy). Test with a debug pod using the same labels. See <a href="networking-ingress.html">part 4</a>.</details>
+    <details><summary>A rollout is stuck: half the pods are on the new version.</summary><code>kubectl rollout status</code> shows waiting; the new ReplicaSet's pods aren't ready (probe failures, crash loop, Pending for capacity or quota). With maxUnavailable 25% the old pods keep serving, so users may not notice. Fix the new pods or <code>rollout undo</code> (or git revert). Set <code>progressDeadlineSeconds</code> and alert on <code>ProgressDeadlineExceeded</code>.</details>
+    <details><summary>Latency rose after moving to a bigger node size; nothing else changed.</summary>Candidates: more pods per node competing for memory bandwidth and network (noisy neighbours), CPU limits now throttling because the app sees more cores and spins more threads, NUMA effects, or a different VM generation. Check throttling, node-level CPU pressure (PSI) and per-pod network. Set requests realistically, consider CPU manager static policy for latency-critical workloads, or spread with anti-affinity.</details>
+    <details><summary>kubectl is slow and controllers log 429 "Too Many Requests".</summary>API server priority and fairness is throttling a noisy client: often a misbehaving operator or a script listing all pods across namespaces in a loop, or a huge number of objects (old ReplicaSets, Events, Secrets). Find the client in API server metrics / audit logs (user agent), fix it to use watches and informers, clean up objects (<code>revisionHistoryLimit</code>), and on AKS / EKS check the tier's control-plane capacity.</details>
+    <details><summary>A certificate expired and the site is down.</summary>Mitigate by issuing or uploading a valid certificate now. Then: why didn't automation renew? cert-manager challenge failing (DNS-01 permissions, HTTP-01 blocked by ingress or policy), Key Vault certificate not synced to the ingress, or a manual certificate nobody owned. Prevent with expiry alerts at 30 / 14 / 7 days (<code>certmanager_certificate_expiration_timestamp_seconds</code>) and an owner per certificate.</details>
+    <details><summary>A CronJob ran twice at the same time / skipped a run.</summary>Twice: <code>concurrencyPolicy</code> defaults to Allow, so a slow run overlaps the next; use Forbid or Replace, and make the job idempotent. Skipped: the controller missed the schedule (control plane down, or more than 100 missed schedules) and <code>startingDeadlineSeconds</code> passed; or Forbid skipped it because the previous run was still going. Check <code>kubectl get jobs</code> history and events, and add a time zone (<code>timeZone:</code>) if times are off.</details>
+    <details><summary>Pods can't reach Azure SQL / RDS after enabling private endpoints.</summary>DNS first: from a debug pod, does the hostname resolve to the private IP? On AKS the private DNS zone must be linked to the cluster's VNet (or forwarded from custom DNS); on EKS, Route 53 private hosted zone associations or resolver rules. Then network: NSG / security group rules, UDRs through a firewall, and the database firewall. Finally identity: workload identity token audience and database user mapping.</details>
+    <details><summary>Disk on a StatefulSet's PVC is full.</summary>Expand it if the StorageClass allows (<code>allowVolumeExpansion: true</code>, edit the PVC size; some need a pod restart). For StatefulSets you can't edit volumeClaimTemplates in place: expand each PVC, then recreate the StatefulSet with <code>--cascade=orphan</code> to update the template. Then fix the cause (retention, compaction, logs) and add a <code>predict_linear</code> alert.</details>
+    <details><summary>Everything in one availability zone failed. What happened to your app?</summary>Depends on what you prepared: node pools spanning three zones, topology spread constraints so replicas are spread, zone-redundant storage or replicas per zone for stateful parts, enough headroom (or fast autoscaling) for the remaining zones to absorb load, and a load balancer that is zone-redundant. Single-zone disks can't move; StatefulSets with zonal disks stay down in that zone until it returns, so the data layer needs replication.</details>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="design">
+    <h2>5. Design-style scenarios</h2>
+    <details><summary>Design the Kubernetes platform for 40 .NET microservices on AKS or EKS.</summary>Clusters per environment (and per region for prod), three zones, system and user node pools, autoscaling with Karpenter / NAP. Networking: Overlay or VPC CNI with planned subnets; Gateway API ingress with WAF; default-deny network policies. Identity: SSO-only access, workload identity per service. Delivery: GitOps with a config repo, a shared Helm chart or Kustomize base for services, progressive delivery for critical ones. Security: Pod Security restricted, admission policies, signed images from a private registry. Observability: managed Prometheus and Grafana, OpenTelemetry tracing, structured logs, SLO alerts. Secrets from Key Vault / Secrets Manager via CSI or External Secrets. Runbooks, upgrade cadence, cost reporting per namespace.</details>
+    <details><summary>One cluster or many?</summary>Separate clusters for different environments and trust levels (prod vs non-prod, regulated vs not), regions, and when blast radius or upgrade risk must be isolated. Share a cluster between teams of similar trust with namespaces, quotas, network policies and node pools. More clusters mean more upgrades and fixed cost, so automate cluster creation and manage them as a fleet (GitOps, ApplicationSets / Flux, Azure Fleet Manager).</details>
+    <details><summary>How do you make a cluster recoverable?</summary>Treat it as cattle: everything in IaC (cluster) and Git (workloads), so you can recreate it and let GitOps restore apps. Keep state outside (managed databases, storage with replication / backups). For in-cluster state, Velero or AKS Backup / AWS Backup for EKS (PVs and resources). Practise: rebuild a cluster in a game day and measure the time.</details>
+    <details><summary>Migrating from VMs / App Service / ECS to Kubernetes: how do you plan it?</summary>Containerise and fix twelve-factor gaps (config from environment, stateless, logs to stdout, graceful shutdown); build the platform foundations first; migrate a low-risk service end to end including observability and on-call; then move services in waves behind the same front door, shifting traffic gradually (weighted DNS or gateway), with rollback to the old platform. Don't move what doesn't benefit: a single app may be better on a PaaS.</details>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="recap">
+    <h2>6. Series recap</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Part</th><th>Topic</th><th>Simulator</th></tr>
+      <tr><td>1</td><td><a href="docker-images.html">Docker images done right</a></td><td>Build cache and image size</td></tr>
+      <tr><td>2</td><td><a href="k8s-fundamentals.html">Kubernetes fundamentals</a></td><td>kubectl apply stepper, scheduler and eviction</td></tr>
+      <tr><td>3</td><td><a href="pod-lifecycle.html">Pod lifecycle</a></td><td>Probe calculator, rolling-update errors</td></tr>
+      <tr><td>4</td><td><a href="networking-ingress.html">Networking and ingress</a></td><td>Packet path, DNS ndots, network policies</td></tr>
+      <tr><td>5</td><td><a href="secrets-management.html">Secrets management</a></td><td>Rotation across mechanisms</td></tr>
+      <tr><td>6</td><td><a href="cluster-security.html">Cluster security</a></td><td>Attack path with controls</td></tr>
+      <tr><td>7</td><td><a href="monitoring.html">Monitoring and logging</a></td><td>CPU throttling and memory, alert policy</td></tr>
+      <tr><td>8</td><td><a href="../05-microservices/autoscaling-aks.html">Autoscaling: HPA, KEDA, cluster autoscaler</a></td><td>Autoscaling on AKS</td></tr>
+      <tr><td>9</td><td><a href="aks-vs-eks.html">AKS vs EKS</a></td><td>IP planner, upgrade planner</td></tr>
+      <tr><td>10</td><td><a href="deployments-gitops.html">Deployments: Helm, Kustomize, GitOps, canary</a></td><td>GitOps reconciliation, canary analysis</td></tr>
+      <tr><td>11</td><td>Scenario questions (this page)</td><td>Investigation game</td></tr>
+    </table></div>
+    <p>Related: <a href="../04-azure-cloud/aks-troubleshooting.html">AKS production troubleshooting</a>, <a href="../04-azure-cloud/zero-downtime-deployments.html">zero-downtime deployments</a>, <a href="../05-microservices/observability.html">observability</a>, <a href="../05-microservices/incident-playbook.html">incident playbook</a>.</p>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const H = s => '<span class="hot">' + s + '</span>', D = s => '<span class="dim">' + s + '</span>';
+
+  const SCN = [
+    {
+      id: 'pending', icon: '⏳', title: 'Pods stuck in Pending',
+      alert: 'orders-api release 2.4: 4 of 10 pods Pending for 20 minutes. Old pods still serving, rollout stalled.',
+      ctx: 'AKS, user pool "apps" with cluster autoscaler (min 3, max 9). The release also raised CPU requests.',
+      tools: [
+        { id: 'get', cmd: 'kubectl get pods -n shop -l app=orders-api', cost: 1, out: 'NAME                        READY  STATUS   RESTARTS  AGE\norders-api-6c9d-2kq7f       1/1    Running  0         21m\n…\norders-api-6c9d-x8w2m       0/1    ' + H('Pending') + '  0         21m\norders-api-6c9d-z4n9p       0/1    ' + H('Pending') + '  0         21m' },
+        { id: 'describe', cmd: 'kubectl describe pod orders-api-6c9d-x8w2m -n shop', cost: 2, clue: true, out: 'Requests:  cpu: ' + H('1500m') + '  memory: 1Gi\nEvents:\n  Warning  FailedScheduling   0/12 nodes are available: 3 node(s) had untolerated taint {CriticalAddonsOnly: true}, ' + H('9 Insufficient cpu') + '. preemption: 0/12 nodes are available: 12 No preemption victims found.\n  Normal   NotTriggerScaleUp  pod didn\'t trigger scale-up: ' + H('1 max node group size reached') },
+        { id: 'nodes', cmd: 'kubectl describe nodes -l agentpool=apps | grep -A6 "Allocated resources"', cost: 2, clue: true, out: '  Resource  Requests       Limits\n  cpu       ' + H('3620m (93%)') + '   8 (206%)\n  memory    9.1Gi (70%)    14Gi (108%)\n' + D('(same on all 9 nodes)') },
+        { id: 'ca', cmd: 'kubectl get configmap cluster-autoscaler-status -n kube-system -o yaml', cost: 2, clue: true, out: 'NodeGroups:\n  Name: aks-apps-12345678-vmss\n  Health: Healthy (ready=9 … ' + H('cloudProviderTarget=9 (minSize=3, maxSize=9)') + ')\n  ScaleUp: NoActivity' },
+        { id: 'quota', cmd: 'kubectl describe resourcequota -n shop', cost: 1, out: 'Resource         Used   Hard\nrequests.cpu     41     60\nrequests.memory  38Gi   80Gi\n' + D('(within quota)') },
+        { id: 'logs', cmd: 'kubectl logs orders-api-6c9d-x8w2m -n shop', cost: 1, out: 'Error from server (BadRequest): container "api" in pod "orders-api-6c9d-x8w2m" is waiting to start: ' + D('pod has not been scheduled') },
+        { id: 'top', cmd: 'kubectl top pods -n shop -l app=orders-api', cost: 1, out: 'NAME                      CPU(cores)   MEMORY(bytes)\norders-api-6c9d-2kq7f     ' + H('310m') + '         520Mi\norders-api-6c9d-…          290m–340m    ~500Mi' }
+      ],
+      ideal: ['describe', 'nodes', 'ca'],
+      causes: [
+        { t: 'The release raised CPU requests to 1500m; nodes are full by requests and the autoscaler is at max node count', ok: true },
+        { t: 'The system pool taint blocks scheduling', why: 'That taint correctly keeps apps off system nodes; it explains 3 of 12 nodes, not the problem.' },
+        { t: 'The namespace ResourceQuota is exhausted', why: 'Quota violations stop pods from being created at all (error on the ReplicaSet), not Pending, and the quota has room.' },
+        { t: 'The image is too large to pull', why: 'Image pulls happen after scheduling; these pods were never scheduled.' }
+      ],
+      fix: 'Immediate: lower the request to what the pod uses (~350m, per <code>kubectl top</code>) or raise the pool\'s <code>--max-count</code>. Rollout resumes. Long term: right-size requests from VPA recommendations, review request changes in PRs, alert on pods Pending &gt; 10 min and on the autoscaler hitting max, consider Node Auto Provisioning / Karpenter.',
+      answer: '"Pending means the scheduler can\'t place the pod. I\'d describe the pod: FailedScheduling said Insufficient cpu on all app nodes, and NotTriggerScaleUp said max node group size reached. Requests in this release went from 500m to 1500m while real use is ~300m, so nodes are full by requests. I\'d fix the requests or raise the max count, then add alerts and request reviews."',
+      link: ['k8s-fundamentals.html', 'Part 2: scheduling, requests and limits']
+    },
+    {
+      id: 'crash', icon: '🔁', title: 'CrashLoopBackOff after a config change',
+      alert: 'payments-api: all new pods CrashLoopBackOff after a config-only PR. Rollout stuck at 25%.',
+      ctx: 'Kustomize overlay changed: connection settings moved to a new ConfigMap. No code change.',
+      tools: [
+        { id: 'get', cmd: 'kubectl get pods -n pay', cost: 1, out: 'payments-api-7f4b-9xk2l   0/1   ' + H('CrashLoopBackOff') + '   6 (2m ago)   9m\npayments-api-7f4b-q2w8e   0/1   ' + H('CrashLoopBackOff') + '   6 (1m ago)   9m\npayments-api-55d8-…       1/1   Running            0            3d' },
+        { id: 'describe', cmd: 'kubectl describe pod payments-api-7f4b-9xk2l -n pay', cost: 2, out: 'Last State:  Terminated\n  Reason:    Error\n  Exit Code: ' + H('134') + '\nEvents:\n  Warning  BackOff  Back-off restarting failed container\n' + D('(no probe failures, not OOMKilled)') },
+        { id: 'logs', cmd: 'kubectl logs payments-api-7f4b-9xk2l -n pay --previous', cost: 1, clue: true, out: 'Unhandled exception. Microsoft.Extensions.Options.' + H('OptionsValidationException') + ':\n  ' + H('DataAnnotation validation failed for \'DbOptions\': The ConnectionString field is required.') + '\n   at Microsoft.Extensions.Options.OptionsFactory`1.Create(String name)' },
+        { id: 'env', cmd: 'kubectl exec deploy/payments-api -n pay -- printenv | grep -i conn', cost: 2, clue: true, out: D('(old pod)') + ' Db__ConnectionString=Server=tcp:sql-pay…\n' + D('# new ConfigMap:') + '\nkubectl get cm payments-config-k7d9 -n pay -o yaml\n  ' + H('Db_ConnectionString') + ': Server=tcp:sql-pay…   ' + D('← single underscore') },
+        { id: 'events', cmd: 'kubectl get events -n pay --sort-by=.lastTimestamp', cost: 1, out: 'Normal   Pulled     Container image "acrpay.azurecr.io/payments-api:3.1.0" already present on machine\nWarning  BackOff    Back-off restarting failed container api' },
+        { id: 'top', cmd: 'kubectl top pods -n pay', cost: 1, out: D('payments-api-7f4b pods: no metrics (not running long enough)') }
+      ],
+      ideal: ['logs', 'env'],
+      causes: [
+        { t: 'The ConfigMap key uses a single underscore, so .NET doesn\'t map it to Db:ConnectionString; options validation fails at startup', ok: true },
+        { t: 'The liveness probe kills the container too early', why: 'There are no probe failures in the events, and the logs show the app exiting by itself.' },
+        { t: 'The container is OOMKilled', why: 'Last state is Error with exit code 134 (abort from the unhandled exception), not OOMKilled / 137.' },
+        { t: 'The new image is broken', why: 'Same image as before (3.1.0, already on the node); only config changed.' }
+      ],
+      fix: 'Immediate: <code>git revert</code> the config PR (or fix the key to <code>Db__ConnectionString</code>). Old pods were still serving thanks to maxUnavailable, so impact was capacity, not an outage. Prevention: keep ValidateOnStart (failing fast is good), add a config contract test that renders the overlay and starts the app, use hashed ConfigMap names so config is rolled out like code.',
+      answer: '"CrashLoopBackOff means the container keeps exiting. describe showed exit 134 without OOM or probe failures, so the app itself exits. logs --previous showed options validation failing for the connection string. Comparing env vars, the new key used one underscore instead of the double underscore .NET uses for nesting. I\'d revert in Git, then add a startup test on the rendered config."',
+      link: ['pod-lifecycle.html', 'Part 3: pod lifecycle']
+    },
+    {
+      id: '502', icon: '🌐', title: '502s from ingress during deployments',
+      alert: 'Each deployment of catalog-api: ~0.5% of requests return 502 for about a minute. No errors between deployments.',
+      ctx: 'Gateway / ingress in front, Deployment with readiness probe, 6 replicas, maxSurge 25%, maxUnavailable 25%.',
+      tools: [
+        { id: 'inglogs', cmd: 'kubectl logs -n ingress deploy/gateway | grep " 502 "', cost: 2, clue: true, out: 'upstream connect error or disconnect/reset before headers. reset reason: ' + H('connection failure') + ', transport failure reason: delayed connect error: ' + H('111') + '\n' + D('upstream: 10.244.3.17:8080 (pod deleted 4s earlier)') },
+        { id: 'spec', cmd: 'kubectl get deploy catalog-api -n shop -o yaml | grep -A8 "lifecycle\\|terminationGrace\\|readiness"', cost: 2, clue: true, out: 'readinessProbe:\n  httpGet: { path: /health/ready, port: 8080 }\n  periodSeconds: 5\nterminationGracePeriodSeconds: 30\n' + H('# no lifecycle.preStop hook') },
+        { id: 'applogs', cmd: 'kubectl logs catalog-api-old-pod -n shop --previous | tail -3', cost: 1, clue: true, out: '[10:02:11] info: Microsoft.Hosting.Lifetime[0] ' + H('Application is shutting down...') + '\n[10:02:11] info: Kestrel stopped listening ' + D('(same second SIGTERM arrived)') },
+        { id: 'hpa', cmd: 'kubectl get hpa -n shop', cost: 1, out: 'catalog-api   Deployment/catalog-api   41%/70%   6   20   6   ' + D('(no scaling during deploys)') },
+        { id: 'lb', cmd: 'az network lb probe list … / cloud LB health', cost: 3, out: D('Load balancer probes healthy on all nodes; LB in front of the gateway is fine.') },
+        { id: 'top', cmd: 'kubectl top pods -n shop -l app=catalog-api', cost: 1, out: D('CPU 20–30%, memory 40% of limit. Normal.') }
+      ],
+      ideal: ['inglogs', 'spec', 'applogs'],
+      causes: [
+        { t: 'No preStop delay: pods stop listening on SIGTERM before the gateway has removed them from its endpoints', ok: true },
+        { t: 'The HPA scales down during the deployment', why: 'The HPA is stable at 6 replicas; it isn\'t involved.' },
+        { t: 'The readiness probe is missing', why: 'There is a readiness probe, which protects startup. The problem is at shutdown.' },
+        { t: 'The cloud load balancer health probe is flapping', why: 'LB probes are healthy, and 502s come from the gateway connecting to deleted pod IPs.' }
+      ],
+      fix: 'Add <code>preStop: sleep 10</code> (or the native <code>sleep</code> action), keep graceful shutdown in the app (finish in-flight requests), terminationGracePeriod above preStop + drain time, and <code>maxUnavailable: 0</code> with surge. Verify with a load test during a rollout. Some gateways also support readiness gates / connection draining.',
+      answer: '"Removing a pod from endpoints and sending SIGTERM happen in parallel, so the ingress can route to a pod that already stopped. Ingress logs show connection refused to recently deleted pod IPs, the app logs show Kestrel stopping immediately, and there\'s no preStop. I\'d add a preStop sleep of ~10s plus graceful shutdown, and test with load during a rollout."',
+      link: ['pod-lifecycle.html', 'Part 3: graceful shutdown simulator']
+    },
+    {
+      id: 'secret', icon: '🔑', title: 'Secret rotated, half the pods fail',
+      alert: 'DB password rotated in Key Vault at 09:00, old one disabled at 09:30. Since 09:30, 3 of 6 orders-api pods fail every DB call.',
+      ctx: 'Secrets Store CSI driver with rotation enabled (poll 2m) and syncSecret to a Kubernetes Secret, used as an env var.',
+      tools: [
+        { id: 'logs', cmd: 'kubectl logs orders-api-a1 -n shop | tail -2', cost: 1, out: 'Microsoft.Data.SqlClient.SqlException: ' + H('Login failed for user \'orders_app\'') },
+        { id: 'pods', cmd: 'kubectl get pods -n shop -l app=orders-api -o wide', cost: 1, clue: true, out: 'orders-api-a1   Running   AGE ' + H('2d') + '     ' + D('← failing') + '\norders-api-a2   Running   AGE ' + H('2d') + '     ' + D('← failing') + '\norders-api-a3   Running   AGE ' + H('2d') + '     ' + D('← failing') + '\norders-api-b1   Running   AGE ' + H('48m') + '   ' + D('(HPA scale-out at 09:12) OK') + '\norders-api-b2   Running   AGE 48m   OK\norders-api-b3   Running   AGE 48m   OK' },
+        { id: 'secret', cmd: 'kubectl get secret orders-db -n shop -o jsonpath="{.metadata.managedFields[*].time}"', cost: 2, clue: true, out: H('2026-12-09T09:02:14Z') + D('  ← the synced Secret was updated 2 minutes after rotation') },
+        { id: 'spec', cmd: 'kubectl get deploy orders-api -n shop -o yaml | grep -B2 -A4 secretKeyRef', cost: 2, clue: true, out: 'env:\n  - name: ConnectionStrings__Orders\n    valueFrom:\n      ' + H('secretKeyRef') + ': { name: orders-db, key: connectionString }' },
+        { id: 'wi', cmd: 'kubectl logs -n kube-system -l app=secrets-store-csi-driver | tail -2', cost: 2, out: 'I1209 09:02:13 rotation succeeded for pod shop/orders-api-a1 ' + D('(the mounted file is current)') },
+        { id: 'kv', cmd: 'az keyvault secret show --vault-name kv-shop -n orders-db --query attributes', cost: 2, out: '{ "enabled": true, "updated": "2026-12-09T09:00:03Z" } ' + D('(Key Vault fine, firewall fine)') }
+      ],
+      ideal: ['pods', 'spec', 'secret'],
+      causes: [
+        { t: 'The password is read from an env var at process start; rotation updated the Secret but running pods keep the old value', ok: true },
+        { t: 'CSI rotation is disabled', why: 'The driver rotated the mount and the synced Secret at 09:02.' },
+        { t: 'Workload identity can\'t reach Key Vault', why: 'Rotation succeeded; new pods got the new password.' },
+        { t: 'The new password is wrong', why: 'Pods started after 09:02 use it successfully.' }
+      ],
+      fix: 'Immediate: <code>kubectl rollout restart deploy/orders-api</code>. Then: restart automatically on change (Reloader) or read the mounted file and reload; better, use managed identity / IAM auth to the database so there is no password; and rotate with an overlap (two valid credentials) so revoking the old one waits until every consumer has switched.',
+      answer: '"Only pods older than the rotation fail, and they consume the secret as an env var, which is fixed at process start. The CSI driver updated the file and the synced Secret within 2 minutes, but env vars never change. I\'d restart the deployment now, then use Reloader or file-based reload, overlapping rotation, and ideally passwordless auth."',
+      link: ['secrets-management.html', 'Part 5: rotation simulator']
+    },
+    {
+      id: 'node', icon: '🖥️', title: 'Node NotReady and evictions',
+      alert: 'Node aks-apps-3 NotReady. Pods on it show Unknown / Terminating; several services lost capacity, two returned 503s.',
+      ctx: 'Mixed pool: APIs and a nightly batch job share the same nodes.',
+      tools: [
+        { id: 'node', cmd: 'kubectl describe node aks-apps-3', cost: 2, clue: true, out: 'Conditions:\n  MemoryPressure  ' + H('True') + '   KubeletHasInsufficientMemory   (09:41)\n  Ready           ' + H('Unknown') + '  NodeStatusUnknown  ' + H('Kubelet stopped posting node status') + ' (09:44)' },
+        { id: 'events', cmd: 'kubectl get events -A --field-selector involvedObject.kind=Pod | grep -i evict', cost: 2, clue: true, out: 'shop   Evicted   pod/catalog-api-…   ' + H('The node was low on resource: memory.') + ' Container api was using 410Mi, request is 512Mi\nshop   Evicted   pod/orders-api-…    The node was low on resource: memory.' },
+        { id: 'pods', cmd: 'kubectl get pods -A -o wide --field-selector spec.nodeName=aks-apps-3', cost: 1, clue: true, out: 'batch   reindex-job-28417-x2k   Running   ' + D('QoS: ') + H('BestEffort') + ' ' + D('(no requests, no limits)') + '\nshop    catalog-api-…            Unknown\nshop    orders-api-…             Unknown' },
+        { id: 'top', cmd: 'kubectl top pods -n batch (before the node went silent)', cost: 1, clue: true, out: 'reindex-job-28417-x2k   1950m   ' + H('13.8Gi') + D('   (node has 16Gi)') },
+        { id: 'cloud', cmd: 'az vmss get-instance-view … / activity log', cost: 3, out: D('No platform maintenance or host failure events.') },
+        { id: 'cni', cmd: 'kubectl get pods -n kube-system -o wide | grep aks-apps-3', cost: 1, out: 'azure-cns-…   Running\nkube-proxy-…  Running ' + D('(until 09:44, then Unknown)') }
+      ],
+      ideal: ['node', 'pods', 'top'],
+      causes: [
+        { t: 'A BestEffort batch job without memory limits used almost all node memory; the kubelet evicted API pods and was itself starved', ok: true },
+        { t: 'Azure host maintenance rebooted the VM', why: 'No platform events; memory pressure came first.' },
+        { t: 'The CNI crashed on the node', why: 'CNI pods ran until the node went silent; memory pressure preceded it.' },
+        { t: 'The API pods leaked memory', why: 'They were using less than their requests (410Mi of 512Mi) when evicted.' }
+      ],
+      fix: 'Immediate: cordon and drain (or let node auto-repair / Karpenter replace it), make sure APIs reschedule, kill or limit the job. Prevention: requests and limits for every pod (LimitRange defaults, admission policy), a separate tainted pool for batch, ResourceQuotas, kube-reserved / system-reserved and eviction thresholds (managed defaults on AKS / EKS), PDBs and spreading so one node can\'t take down a service.',
+      answer: '"The node had MemoryPressure before it went NotReady. Evictions hit API pods that were within their requests, and the only BestEffort pod was a batch job using 13.8 of 16Gi. Without limits it starved the node, the kubelet included. I\'d replace the node, contain the job, and enforce limits plus a separate batch pool."',
+      link: ['k8s-fundamentals.html', 'Part 2: QoS and eviction simulator']
+    },
+    {
+      id: 'dns', icon: '📡', title: 'Intermittent DNS failures',
+      alert: 'At peak, 1–2% of calls to an external payment API fail with "Name or service not known" or take 5 s extra.',
+      ctx: '2 CoreDNS replicas (default), 60 nodes, heavy outbound HTTP to api.payments.example.com.',
+      tools: [
+        { id: 'resolv', cmd: 'kubectl exec deploy/checkout -- cat /etc/resolv.conf', cost: 1, clue: true, out: 'search shop.svc.cluster.local svc.cluster.local cluster.local ' + D('internal.contoso.com') + '\nnameserver 10.0.0.10\noptions ' + H('ndots:5') },
+        { id: 'dig', cmd: 'kubectl exec deploy/checkout -- sh -c "for i in 1 2 3 4 5; do time getent hosts api.payments.example.com; done"', cost: 2, out: 'real 0m0.012s\nreal 0m0.009s\nreal ' + H('0m5.021s') + '\nreal 0m0.011s\nreal 0m0.010s' },
+        { id: 'coredns', cmd: 'promql: sum by (rcode) (rate(coredns_dns_responses_total[5m]))', cost: 2, clue: true, out: 'NXDOMAIN  ' + H('4,120/s') + '\nNOERROR   1,030/s\n' + D('# ~80% of answers are NXDOMAIN: search-domain expansion') },
+        { id: 'cpu', cmd: 'kubectl top pods -n kube-system -l k8s-app=kube-dns', cost: 1, clue: true, out: 'coredns-…-a   ' + H('980m') + ' ' + D('(limit 1000m, throttled)') + '\ncoredns-…-b   ' + H('995m') },
+        { id: 'netpol', cmd: 'kubectl get networkpolicy -n shop', cost: 1, out: 'allow-dns   ' + D('(UDP/TCP 53 to kube-dns allowed)') + '\ndefault-deny' },
+        { id: 'upstream', cmd: 'dig @168.63.129.16 api.payments.example.com (from a node)', cost: 2, out: D('Answer in 4 ms, consistently. Upstream DNS is fine.') }
+      ],
+      ideal: ['resolv', 'coredns', 'cpu'],
+      causes: [
+        { t: 'ndots:5 turns every external lookup into ~5 queries; the 2 CoreDNS pods are saturated and drop / delay queries at peak', ok: true },
+        { t: 'A network policy blocks DNS', why: 'DNS is allowed, and a block would fail every lookup, not 1–2%.' },
+        { t: 'The upstream (Azure / VPC) DNS is unreliable', why: 'Upstream answers consistently in milliseconds.' },
+        { t: 'The payment API is down', why: 'Failures are name resolution, before any connection.' }
+      ],
+      fix: 'Immediate: scale CoreDNS (and use the proportional autoscaler), raise its CPU. Then: NodeLocal DNSCache, fully qualified names with a trailing dot or <code>dnsConfig ndots: 2</code> for pods calling external hosts, connection reuse (one HttpClient / SocketsHttpHandler with pooled connections) so fewer lookups happen. 5 s delays are the classic UDP timeout and retry; conntrack races on older kernels make it worse.',
+      answer: '"Intermittent 5-second delays smell like dropped DNS packets. resolv.conf has ndots:5, so api.payments.example.com is tried with four search suffixes first: 80% of CoreDNS answers are NXDOMAIN, and both CoreDNS pods are at their CPU limit. I\'d scale CoreDNS now, then add NodeLocal DNSCache, lower ndots or use FQDNs, and reuse connections."',
+      link: ['networking-ingress.html', 'Part 4: DNS ndots calculator']
+    },
+    {
+      id: 'pull', icon: '📦', title: 'ImagePullBackOff only in prod',
+      alert: 'New service recommendations-api: pods ImagePullBackOff in the prod cluster. Same manifests work in staging.',
+      ctx: 'Prod uses a separate registry acrprod (images promoted by CI). Clusters are created by Terraform.',
+      tools: [
+        { id: 'describe', cmd: 'kubectl describe pod recommendations-api-… -n shop', cost: 2, clue: true, out: 'Failed to pull image "acrprod.azurecr.io/recommendations-api:1.0.4": failed to authorize: failed to fetch anonymous token: unexpected status: ' + H('401 Unauthorized') },
+        { id: 'tag', cmd: 'az acr repository show-tags -n acrprod --repository recommendations-api', cost: 2, out: '[ "1.0.3", "1.0.4" ] ' + D('(the tag exists)') },
+        { id: 'check', cmd: 'az aks check-acr -g rg-prod -n aks-prod --acr acrprod.azurecr.io', cost: 3, clue: true, out: '[!] ' + H('The kubelet identity does not have AcrPull role on acrprod') + '\n' + D('Validating image pull permission: FAILED') },
+        { id: 'tf', cmd: 'git grep AcrPull infra/', cost: 2, clue: true, out: 'infra/staging/aks.tf:  role_definition_name = "AcrPull"\n' + D('infra/prod/aks.tf: (no match)') + '  ' + H('← role assignment only in staging') },
+        { id: 'net', cmd: 'kubectl run curl --rm -it --image=curlimages/curl -- curl -sI https://acrprod.azurecr.io/v2/', cost: 2, out: 'HTTP/2 401 ' + D('(network path is fine: the registry answers)') }
+      ],
+      ideal: ['describe', 'check'],
+      causes: [
+        { t: 'The prod cluster\'s kubelet identity has no AcrPull role on the prod registry', ok: true },
+        { t: 'The tag doesn\'t exist in the prod registry', why: 'The tag exists, and a missing tag says "not found" / "manifest unknown", not 401.' },
+        { t: 'A firewall blocks the registry', why: 'Network failures show as timeouts; the registry answered with 401.' },
+        { t: 'Docker Hub rate limiting', why: 'The image is in ACR, and rate limits say "toomanyrequests".' }
+      ],
+      fix: '<code>az aks update --attach-acr acrprod</code> (or the Terraform role assignment) — and fix the IaC so prod matches staging. Add <code>az aks check-acr</code> or a smoke deployment to cluster provisioning. EKS equivalent: the node role needs ECR read permissions (or a registry policy for cross-account).',
+      answer: '"The pull error wording tells you the class of problem: 401 is auth, not found is the tag, timeout is network, toomanyrequests is rate limiting. Here it\'s 401 and check-acr confirms the kubelet identity lacks AcrPull on the prod registry: Terraform only assigned it in staging. Fix the IaC and add a registry check to cluster provisioning."',
+      link: ['docker-images.html', 'Part 1: registries']
+    },
+    {
+      id: 'hpa', icon: '📈', title: 'HPA didn\'t scale during a traffic spike',
+      alert: 'Traffic doubled at 18:00, search-api p99 went from 200 ms to 2.5 s. Replicas stayed at 4 (max 20).',
+      ctx: 'HPA on CPU 70%. Last week the platform team enabled an injected sidecar (service mesh) for this namespace.',
+      tools: [
+        { id: 'get', cmd: 'kubectl get hpa search-api -n search', cost: 1, out: 'NAME         REFERENCE               TARGETS              MINPODS  MAXPODS  REPLICAS\nsearch-api   Deployment/search-api   ' + H('&lt;unknown&gt;/70%') + '    4        20       4' },
+        { id: 'describe', cmd: 'kubectl describe hpa search-api -n search', cost: 2, clue: true, out: 'Conditions:\n  ScalingActive  ' + H('False') + '  FailedGetResourceMetric\n  the HPA was unable to compute the replica count: ' + H('failed to get cpu utilization: missing request for cpu in container "istio-proxy"') },
+        { id: 'pod', cmd: 'kubectl get pod search-api-… -n search -o jsonpath="{.spec.containers[*].resources}"', cost: 2, clue: true, out: '{"requests":{"cpu":"500m","memory":"512Mi"}}  ' + H('{}') + D('   ← sidecar container has no requests') },
+        { id: 'ms', cmd: 'kubectl top pods -n search', cost: 1, out: 'search-api-…   ' + H('980m') + '   600Mi ' + D('(metrics-server works)') },
+        { id: 'max', cmd: 'kubectl get hpa search-api -n search -o jsonpath="{.spec.behavior}"', cost: 1, out: D('{} (default behaviour: scale up immediately, no long stabilisation)') }
+      ],
+      ideal: ['describe', 'pod'],
+      causes: [
+        { t: 'The injected sidecar has no CPU request, so the HPA can\'t compute utilisation and stopped scaling', ok: true },
+        { t: 'metrics-server is down', why: 'kubectl top returns metrics fine.' },
+        { t: 'The HPA reached maxReplicas', why: 'Replicas are 4 of a maximum of 20.' },
+        { t: 'Scale-up stabilisation window is too long', why: 'Default behaviour scales up immediately; the HPA is not computing at all (ScalingActive False).' }
+      ],
+      fix: 'Set sidecar resource requests (mesh injection annotations / global proxy config), and LimitRange defaults so no container lacks requests. Use container resource metrics (<code>type: ContainerResource</code>) to scale on the app container only. Alert on <code>ScalingActive=False</code> (kube-state-metrics HPA conditions), and scale on a request-rate metric with KEDA for spiky traffic.',
+      answer: '"TARGETS showed &lt;unknown&gt;, so the HPA wasn\'t computing at all. describe said missing request for cpu in istio-proxy: utilisation is usage ÷ request across all containers, and the newly injected sidecar had no request. I\'d set sidecar requests, use ContainerResource metrics, add LimitRange defaults and alert on ScalingActive=False."',
+      link: ['../05-microservices/autoscaling-aks.html', 'Part 8: autoscaling']
+    }
+  ];
+
+  const WRONG = 10;
+  function score(s, ran, wrong) {
+    const cost = id => (s.tools.find(t => t.id === id) || { cost: 0 }).cost;
+    const minutes = ran.reduce((a, id) => a + cost(id), 0) + wrong * WRONG;
+    const ideal = s.ideal.reduce((a, id) => a + cost(id), 0);
+    const clues = ran.filter(id => (s.tools.find(t => t.id === id) || {}).clue).length;
+    const rating = wrong === 0 && minutes <= ideal + 3 ? '🏆 Senior SRE: straight to the evidence'
+      : wrong <= 1 && minutes <= ideal * 2 + 4 ? '👍 Solid: you got there'
+      : '📚 Worth reviewing the deep dive';
+    return { minutes, ideal, clues, rating };
+  }
+
+  const order = s => { const n = s.causes.length, k = (SCN.indexOf(s) * 3) % n; return s.causes.map((_, p) => (p + k) % n); };   // vary where the right answer sits
+  let cur = SCN[0].id; const state = {};
+  const st = id => state[id] || (state[id] = { ran: [], wrong: [], done: false, out: '' });
+  function renderTabs() {
+    $('g-tabs').innerHTML = SCN.map(s => '<button data-s="' + s.id + '" class="' + (s.id === cur ? 'on' : '') + '">' + s.icon + ' ' + s.title + '</button>').join('');
+    document.querySelectorAll('#g-tabs button').forEach(b => b.onclick = () => { cur = b.dataset.s; render(); });
+    const done = SCN.filter(s => st(s.id).done).length;
+    $('g-score').innerHTML = '<span>Solved ' + done + ' / ' + SCN.length + '</span>' + SCN.map(s => '<span class="' + (st(s.id).done ? 'done' : '') + '">' + s.icon + '</span>').join('');
+  }
+  function render() {
+    renderTabs();
+    const s = SCN.find(x => x.id === cur), g = st(cur), sc = score(s, g.ran, g.wrong.length);
+    let h = '<div class="alert"><b>🚨 ' + s.alert + '</b><small>' + s.ctx + '</small></div>';
+    h += '<div class="meter"><span>Investigation time: <b>' + sc.minutes + ' min</b></span><span>Commands run: <b>' + g.ran.length + '</b></span><span>Wrong guesses: <b>' + g.wrong.length + '</b></span></div>';
+    h += '<div class="tools">' + s.tools.map(t => '<button data-t="' + t.id + '"' + (g.ran.includes(t.id) ? ' disabled' : '') + '>$ ' + t.cmd + '<i>' + t.cost + ' min</i></button>').join('') + '</div>';
+    h += '<div class="out" id="g-out">' + (g.out || '<span class="dim"># run a command to start investigating</span>') + '</div>';
+    h += '<h3>What\'s the root cause?</h3><div class="causes">' + order(s).map(i => [s.causes[i], i]).map(([c, i]) => '<button data-c="' + i + '" class="' + (g.wrong.includes(i) ? 'no' : g.done && c.ok ? 'yes' : '') + '"' + (g.done ? ' disabled' : '') + '>' + c.t + '</button>').join('') + '</div>';
+    g.wrong.forEach(i => { h += '<div class="feedback">✗ ' + s.causes[i].t + ': ' + s.causes[i].why + '</div>'; });
+    if (g.done) {
+      h += '<div class="result"><h3>' + sc.rating + '</h3><p>You took <b>' + sc.minutes + ' min</b> (ideal path: ' + sc.ideal + ' min with <code>' + s.ideal.map(id => s.tools.find(t => t.id === id).cmd.split(' ').slice(0, 3).join(' ')).join('</code>, <code>') + '</code>). Found ' + sc.clues + ' of ' + s.tools.filter(t => t.clue).length + ' key clues.</p>' +
+        '<p><b>Fix &amp; prevention.</b> ' + s.fix + '</p><p><b>Model interview answer.</b> ' + s.answer + '</p><p>Deep dive: <a href="' + s.link[0] + '">' + s.link[1] + '</a></p></div>';
+    }
+    $('g-body').innerHTML = h;
+    document.querySelectorAll('#g-body .tools button').forEach(b => b.onclick = () => run(b.dataset.t));
+    document.querySelectorAll('#g-body .causes button').forEach(b => b.onclick = () => guess(+b.dataset.c));
+    const o = $('g-out'); if (o) o.scrollTop = o.scrollHeight;
+  }
+  function run(tid) {
+    const s = SCN.find(x => x.id === cur), g = st(cur), t = s.tools.find(x => x.id === tid);
+    if (g.ran.includes(tid)) return;
+    g.ran.push(tid);
+    g.out += (g.out ? '\n\n' : '') + '<span class="cmd">$ ' + t.cmd + '</span>\n' + t.out;
+    render();
+  }
+  function guess(i) {
+    const s = SCN.find(x => x.id === cur), g = st(cur);
+    if (g.done || g.wrong.includes(i)) return;
+    if (s.causes[i].ok) g.done = true; else g.wrong.push(i);
+    render();
+  }
+  render();
+
+  window.__scn = { SCN, score };
+})();
+</script>
+</body>
+</html>

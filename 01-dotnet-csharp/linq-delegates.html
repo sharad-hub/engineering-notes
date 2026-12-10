@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LINQ, Delegates and Expression Trees</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0f766e; --c-soft: #ccfbf1; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #042f2e; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .log { font-family: Consolas, monospace; font-size: .84rem; max-height: 300px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; background: var(--bg); line-height: 1.6; }
+  .log .w { color: var(--warn); } .log .s { color: var(--c); } .log .o { color: var(--ok); font-weight: 700; } .log .h { color: var(--muted); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#0f766e">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← .NET / C# topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔗 LINQ, delegates and expression trees</h1>
+    <p>Part 3 of the .NET / C# series. Delegates, lambdas, closures and events; how LINQ to Objects really executes (deferred, streaming, buffering, multiple enumeration); and how IQueryable and expression trees let EF Core turn C# into SQL, including the classic mistakes that pull whole tables into memory. With a deferred-execution tracer and an IQueryable vs IEnumerable simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#delegates">1. Delegates, lambdas &amp; closures</a>
+    <a href="#events">2. Events</a>
+    <a href="#linq">3. How LINQ to Objects runs</a>
+    <a href="#tracer">4. Deferred execution tracer ▶</a>
+    <a href="#operators">5. Streaming vs buffering operators</a>
+    <a href="#expr">6. IQueryable &amp; expression trees</a>
+    <a href="#queryable">7. Where does the filter run? ▶</a>
+    <a href="#perf">8. LINQ performance</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="delegates">
+    <h2>1. Delegates, lambdas &amp; closures</h2>
+<pre>Func&lt;int, int&gt; square = x =&gt; x * x;          <span class="kw">// delegate: a type-safe reference to a method (+ target object)</span>
+Action&lt;string&gt; log = Console.WriteLine;      <span class="kw">// method group conversion</span>
+Predicate&lt;Order&gt; big = o =&gt; o.Total &gt; 1000;
+
+int threshold = 100;
+Func&lt;Order, bool&gt; f = o =&gt; o.Total &gt; threshold;   <span class="kw">// closure: captures the VARIABLE, not its value</span>
+threshold = 5000;                                   <span class="kw">// f now uses 5000</span>
+
+var g = static (int x) =&gt; x * 2;                    <span class="kw">// static lambda: compiler forbids captures (no allocation)</span></pre>
+    <ul>
+      <li>A delegate is an object holding a method pointer and a target; invoking it is an indirect call. <code>Func&lt;…&gt;</code> / <code>Action&lt;…&gt;</code> cover almost every need.</li>
+      <li><b>Closures</b>: captured locals are hoisted into a compiler-generated class, allocated once per scope where the capture happens. Lambdas in hot paths that capture allocate on every call; non-capturing lambdas are cached.</li>
+      <li>Delegates are <b>multicast</b>: <code>+=</code> combines invocation lists; a <code>Func</code> multicast returns only the last result.</li>
+      <li>Since C# 5, <code>foreach</code> creates a fresh loop variable per iteration, so capturing it is safe; a <code>for (int i…)</code> variable is shared across iterations: capturing it in tasks prints the final value.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="events">
+    <h2>2. Events</h2>
+<pre>public class OrderService
+{
+    public event EventHandler&lt;OrderPlacedEventArgs&gt;? OrderPlaced;   <span class="kw">// only the owner can raise; others can += / -=</span>
+    void Raise(Order o) =&gt; OrderPlaced?.Invoke(this, new(o));     <span class="kw">// copy-then-invoke is thread-safe</span>
+}</pre>
+    <ul>
+      <li><code>event</code> restricts a delegate field: subscribers can only add / remove handlers, not invoke or overwrite them.</li>
+      <li><b>Memory leaks</b>: the publisher holds a reference to every subscriber. A long-lived publisher (a static, a singleton) keeps short-lived subscribers alive until they unsubscribe (memory leaks lesson). Unsubscribe in <code>Dispose</code>, or use weak events.</li>
+      <li>Handlers run synchronously on the raising thread, in subscription order; an exception in one stops the rest. <code>async void</code> handlers cannot be awaited and crash the process on unhandled exceptions.</li>
+      <li>For cross-service or async workflows, prefer explicit messaging (channels, a message bus) over in-process events.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="linq">
+    <h2>3. How LINQ to Objects runs</h2>
+<pre>var q = orders.Where(o =&gt; o.Total &gt; 100).Select(o =&gt; o.Id);   <span class="kw">// NOTHING runs yet: q is a query object</span>
+foreach (var id in q) { … }   <span class="kw">// now: each MoveNext pulls one order through Where, then Select</span>
+var list = q.ToList();        <span class="kw">// runs the whole pipeline again (second enumeration)</span></pre>
+    <ul>
+      <li>LINQ operators are extension methods on <code>IEnumerable&lt;T&gt;</code> implemented as iterators (<code>yield return</code>). Composing them builds a chain of enumerators; nothing executes until something enumerates it.</li>
+      <li><b>Deferred</b>: <code>Where</code>, <code>Select</code>, <code>Take</code>, <code>Skip</code>, <code>OrderBy</code>, <code>GroupBy</code>, <code>Join</code>, <code>Distinct</code>… <b>Immediate</b>: <code>ToList</code>, <code>ToArray</code>, <code>ToDictionary</code>, <code>Count</code>, <code>Sum</code>, <code>First</code>, <code>Any</code>, <code>Max</code>, <code>Aggregate</code>…</li>
+      <li><b>Pull-based streaming</b>: elements flow one at a time through the whole chain; <code>First()</code> and <code>Take(2)</code> stop as soon as they have enough.</li>
+      <li>Each enumeration re-runs the query against the <b>current</b> source: changes to the source after defining the query are visible, and expensive sources (database, file, HTTP) are hit again.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="tracer">
+    <h2>4. Deferred execution tracer ▶</h2>
+    <p class="lead"><code>var q = numbers.Where(IsEven).Select(Times10);</code> over <code>[1..8]</code>, with logging inside each lambda. Choose what the code does next and read the log in execution order.</p>
+    <div class="form">
+      <label><span>Then the code…</span><select id="tr-a">
+        <option value="none">does nothing with q</option>
+        <option value="foreach" selected>foreach (var x in q)</option>
+        <option value="first">q.First()</option>
+        <option value="take">q.Take(2).ToList()</option>
+        <option value="twice">q.Count() then foreach (var x in q)</option>
+        <option value="tolist">var list = q.ToList(); then list.Count + foreach list</option>
+        <option value="mutate">numbers.Add(10); then q.ToList()</option>
+        <option value="orderby">q.OrderByDescending(x =&gt; x).First()</option>
+      </select></label>
+    </div>
+    <div class="kpis" id="tr-kpis"></div>
+    <div class="log" id="tr-log"></div>
+    <div class="callout info" id="tr-note"></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="operators">
+    <h2>5. Streaming vs buffering operators</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Kind</th><th>Operators</th><th>Memory</th></tr>
+      <tr><td>Streaming</td><td><code>Where</code>, <code>Select</code>, <code>SelectMany</code>, <code>Take</code>, <code>Skip</code>, <code>Concat</code>, <code>Zip</code>, <code>Chunk</code></td><td>O(1): one element at a time</td></tr>
+      <tr><td>Buffering (deferred, but reads everything on first MoveNext)</td><td><code>OrderBy</code>, <code>GroupBy</code>, <code>Reverse</code>, <code>Distinct</code> (set grows), <code>Join</code> (inner side), <code>ToLookup</code></td><td>O(n)</td></tr>
+      <tr><td>Immediate aggregates</td><td><code>Count</code>, <code>Sum</code>, <code>Min</code>/<code>Max</code>, <code>Aggregate</code>, <code>ToList</code>, <code>ToDictionary</code></td><td>Depends on result</td></tr>
+      <tr><td>Short-circuiting</td><td><code>First</code>, <code>Any</code>, <code>All</code> (stops at first false), <code>Contains</code>, <code>Take</code></td><td>Stops early</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="expr">
+    <h2>6. IQueryable &amp; expression trees</h2>
+<pre>Func&lt;Order, bool&gt;             f = o =&gt; o.Total &gt; 100;   <span class="kw">// compiled IL: can only be executed</span>
+Expression&lt;Func&lt;Order, bool&gt;&gt; e = o =&gt; o.Total &gt; 100;   <span class="kw">// data structure describing the code</span>
+<span class="kw">// e.Body = BinaryExpression(GreaterThan, MemberExpression(o.Total), ConstantExpression(100))</span>
+
+IQueryable&lt;Order&gt; q = db.Orders.Where(o =&gt; o.Total &gt; 100);   <span class="kw">// Queryable.Where takes an Expression</span>
+<span class="kw">// EF Core walks the tree → SELECT … FROM Orders WHERE Total &gt; 100</span></pre>
+    <ul>
+      <li><code>IQueryable&lt;T&gt;</code> methods (<code>Queryable.Where</code> etc.) take <b>expression trees</b>; the provider (EF Core, Cosmos, OData) translates them to SQL or another query language when enumerated.</li>
+      <li><code>IEnumerable&lt;T&gt;</code> methods take delegates and run in memory. The <b>static type</b> of the variable decides which <code>Where</code> is called: assigning a query to <code>IEnumerable&lt;T&gt;</code> or calling <code>AsEnumerable()</code> switches the rest to in-memory.</li>
+      <li>Untranslatable calls (your own C# method inside a <code>Where</code>) throw at runtime in EF Core 3+, except in the final <code>Select</code>, where client evaluation is allowed.</li>
+      <li>Expression trees power dynamic filters (build predicates at runtime with <code>Expression.AndAlso</code>), mapping libraries, and <code>Compile()</code> to fast delegates (cache them; compiling is expensive).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="queryable">
+    <h2>7. Where does the filter run? ▶</h2>
+    <p class="lead">The same-looking query, written four ways against an <code>Orders</code> table. See the SQL that EF Core would send, and how much data crosses the network.</p>
+    <div class="form">
+      <label><span>How the query is written</span><select id="qy-w">
+        <option value="server" selected>db.Orders.Where(…).Select(dto).Take(20)</option>
+        <option value="noselect">db.Orders.Where(…).Take(20) (full entities)</option>
+        <option value="enumerable">IEnumerable&lt;Order&gt; all = db.Orders; all.Where(…).Take(20)</option>
+        <option value="tolist">db.Orders.ToList().Where(…).Take(20)</option>
+      </select></label>
+      <label><span>Rows in Orders <b id="qy-nv"></b></span><input type="range" id="qy-n" min="3" max="8" step="0.1" value="6"></label>
+      <label><span>Rows matching the filter <b id="qy-sv"></b></span><input type="range" id="qy-s" min="0.1" max="50" step="0.1" value="5"></label>
+      <label><span>Bytes per full row <b id="qy-bv"></b></span><input type="range" id="qy-b" min="100" max="5000" step="100" value="800"></label>
+    </div>
+<pre id="qy-sql"></pre>
+    <div class="kpis" id="qy-kpis"></div>
+    <div class="callout info" id="qy-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="perf">
+    <h2>8. LINQ performance</h2>
+    <ul>
+      <li>LINQ to Objects costs delegate calls and an enumerator allocation per operator; fine almost everywhere. In very hot paths (per-request inner loops, parsers), a plain loop over an array or span avoids allocations.</li>
+      <li>Recent .NET releases heavily optimised LINQ (vectorised <code>Sum</code>/<code>Min</code>/<code>Max</code>, specialised iterators for arrays and lists, fused <code>Where().Select()</code>); upgrading the runtime often helps more than rewriting.</li>
+      <li>Use <code>Any()</code> instead of <code>Count() &gt; 0</code> on lazy sequences; <code>TryGetNonEnumeratedCount</code> when you only want a cheap count.</li>
+      <li>Materialise once (<code>ToList()</code>) when you need to enumerate several times; analysers warn about possible multiple enumeration.</li>
+      <li>Lookups inside loops: build a <code>Dictionary</code> / <code>ToLookup</code> once instead of <code>list.First(x =&gt; x.Id == id)</code> per item (O(n²)).</li>
+      <li>For CPU-bound work on big collections, PLINQ (<code>AsParallel()</code>) can help (parallelism lesson).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>What is deferred execution and when can it bite you?</summary>LINQ operators like Where and Select build a query that runs only when enumerated, and runs again on each enumeration. It bites when the source changes between definition and enumeration, when an expensive source (DB, HTTP, file) is enumerated several times (Count() then foreach), when a DbContext is disposed before the query is enumerated, and when exceptions surface far from where the query was written. Materialise with ToList() when you need a snapshot.</details>
+    <details><summary>IEnumerable vs IQueryable?</summary>IEnumerable runs operators in memory with compiled delegates; IQueryable builds expression trees that a provider translates and runs remotely (SQL). The static type decides which extension method binds, so casting an EF query to IEnumerable or calling AsEnumerable/ToList too early pulls the data into memory and filters there.</details>
+    <details><summary>What is a closure and what does it cost?</summary>A lambda that uses outer variables captures the variables themselves (not their values), so the compiler moves them into a heap-allocated display class shared by the lambda and the method. That costs an allocation per scope and can extend object lifetimes. Static lambdas forbid captures; avoid capturing in hot paths.</details>
+    <details><summary>How do events cause memory leaks?</summary>The event source keeps references to all subscriber delegates, and through their targets to the subscriber objects. If the source lives longer (static, singleton, long-lived service) and subscribers never unsubscribe, they can’t be collected. Unsubscribe in Dispose, scope publishers correctly, or use weak event patterns.</details>
+    <details><summary>Why would EF Core throw "could not be translated"?</summary>The expression tree contains something the provider can’t express in SQL, typically a call to your own C# method or an unsupported .NET API inside Where / OrderBy. Rewrite with translatable expressions, move the logic into the final projection, or (knowingly) switch to client evaluation after filtering on the server.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 4. Tracer ---------- */
+  function trace(action) {
+    const numbers = [1, 2, 3, 4, 5, 6, 7, 8];
+    const log = []; let preds = 0, sels = 0, enums = 0;
+    const q = { *[Symbol.iterator]() { enums++; log.push(['h', '— enumeration #' + enums + ' starts —']); for (const n of numbers) { preds++; log.push(['w', 'Where(IsEven) checks ' + n]); if (n % 2 === 0) { sels++; log.push(['s', '  Select(Times10) maps ' + n + ' → ' + n * 10]); yield n * 10; } } } };
+    log.push(['h', 'var q = numbers.Where(IsEven).Select(Times10);   // nothing logged: query defined only']);
+    let result = '(nothing)';
+    const take = (it, k) => { const out = []; if (k === 0) return out; for (const x of it) { out.push(x); if (out.length >= k) break; } return out; };
+    if (action === 'foreach') { const r = []; for (const x of q) { log.push(['o', '    foreach body receives ' + x]); r.push(x); } result = '[' + r + ']'; }
+    else if (action === 'first') { const r = take(q, 1); log.push(['o', 'First() returns ' + r[0] + ' and stops pulling']); result = String(r[0]); }
+    else if (action === 'take') { const r = take(q, 2); log.push(['o', 'Take(2) has enough: stops after ' + r.length + ' elements']); result = '[' + r + ']'; }
+    else if (action === 'twice') { let c = 0; for (const x of q) c++; log.push(['o', 'Count() = ' + c]); const r = []; for (const x of q) { r.push(x); log.push(['o', '    foreach body receives ' + x]); } result = 'count ' + c + ', [' + r + ']'; }
+    else if (action === 'tolist') { const list = [...q]; log.push(['o', 'ToList() materialised [' + list + ']']); log.push(['o', 'list.Count = ' + list.length + ' (no re-run)']); list.forEach(x => log.push(['o', '    foreach over list receives ' + x])); result = '[' + list + ']'; }
+    else if (action === 'mutate') { numbers.push(10); log.push(['h', 'numbers.Add(10)   // after the query was defined']); const list = [...q]; log.push(['o', 'ToList() = [' + list + ']']); result = '[' + list + ']'; }
+    else if (action === 'orderby') { log.push(['h', 'OrderByDescending must see every element before yielding the first']); const all = [...q].sort((a, b) => b - a); log.push(['o', 'sorted buffer [' + all + '], First() = ' + all[0]]); result = String(all[0]); }
+    return { log, preds, sels, enums, result };
+  }
+  function renderTr() {
+    const a = $('tr-a').value, r = trace(a);
+    $('tr-kpis').innerHTML = [['Result', r.result, '', a], ['Enumerations of q', r.enums, r.enums > 1 ? 'bad' : 'good', r.enums > 1 ? 'pipeline ran twice' : r.enums ? 'once' : 'never ran'], ['IsEven calls', r.preds, r.preds > 8 ? 'meh' : 'good', 'source has ' + (a === 'mutate' ? 9 : 8) + ' items'], ['Times10 calls', r.sels, '', 'only for even numbers']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('tr-log').innerHTML = r.log.map(([k, t]) => '<div class="' + k + '">' + t.replace(/</g, '&lt;') + '</div>').join('');
+    $('tr-note').innerHTML = { none: 'Defining a query runs nothing. If <code>numbers</code> came from a DbContext, a file or an HTTP call, no I/O has happened yet, and it will happen later, wherever the query is finally enumerated.',
+      foreach: 'Elements flow one at a time: Where checks 1 (rejected), checks 2, Select maps it, the loop body runs, and only then is 3 pulled. Streaming keeps memory constant.',
+      first: 'Short-circuit: only two elements were ever examined. The rest of the source is never touched.',
+      take: 'Take(2) stops pulling as soon as it has two items: 4 checks instead of 8.',
+      twice: 'Count() enumerates the whole pipeline, then foreach runs it all again: every lambda executes twice. Against a database that is two queries; against a non-repeatable source (a stream), the second enumeration may be empty. Materialise once.',
+      tolist: 'ToList() runs the pipeline once and stores the result; later uses are plain list operations.',
+      mutate: 'The query read the source at enumeration time, so the 10 added afterwards is included. A query is a recipe, not a snapshot.',
+      orderby: 'OrderBy is deferred but buffering: it must consume every element before it can yield the first. First() after OrderBy still evaluates the whole source (use MaxBy for this).' }[a];
+    return r;
+  }
+  $('tr-a').onchange = renderTr;
+  renderTr();
+
+  /* ---------- 7. IQueryable ---------- */
+  const big = v => v >= 1e9 ? (v / 1e9).toFixed(1) + 'B' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(1) + 'k' : v.toFixed(0);
+  const bytes = v => v >= 1e9 ? (v / 1e9).toFixed(1) + ' GB' : v >= 1e6 ? (v / 1e6).toFixed(1) + ' MB' : v >= 1e3 ? (v / 1e3).toFixed(1) + ' KB' : v.toFixed(0) + ' B';
+  function queryable(o) {
+    const match = Math.round(o.rows * o.sel);
+    const dtoBytes = 60;
+    const SQL = {
+      server: 'SELECT TOP(20) o.Id, o.Total, o.CreatedAt\nFROM Orders AS o\nWHERE o.Total > 100\n-- filter, projection and limit all run in the database',
+      noselect: 'SELECT TOP(20) o.*\nFROM Orders AS o\nWHERE o.Total > 100\n-- filtered on the server, but every column comes back and entities are tracked',
+      enumerable: 'SELECT o.*\nFROM Orders AS o\n-- the static type is IEnumerable<Order>: Where/Take bind to Enumerable,\n-- so EF streams the whole table and filters in memory',
+      tolist: 'SELECT o.*\nFROM Orders AS o\n-- ToList() runs first: the whole table is loaded and tracked, then filtered'
+    };
+    let rowsSent, rowBytes, scanned, memRows;
+    if (o.w === 'server') { rowsSent = Math.min(20, match); rowBytes = dtoBytes; scanned = 'index seek / partial scan'; memRows = rowsSent; }
+    else if (o.w === 'noselect') { rowsSent = Math.min(20, match); rowBytes = o.b; scanned = 'index seek / partial scan'; memRows = rowsSent; }
+    else if (o.w === 'enumerable') { rowsSent = match >= 20 ? Math.min(o.rows, Math.round(20 / Math.max(o.sel, 1e-9))) : o.rows; rowBytes = o.b; scanned = 'full scan until 20 found (streamed)'; memRows = 1; }
+    else { rowsSent = o.rows; rowBytes = o.b; scanned = 'full table'; memRows = o.rows; }
+    const transfer = rowsSent * rowBytes;
+    const ms = 2 + transfer / 1e8 * 1000 + rowsSent * 0.002 * (o.w === 'server' ? 0.2 : 1);   // ~100 MB/s + materialisation
+    return { sql: SQL[o.w], rowsSent, transfer, ms, memRows, memBytes: memRows * (o.w === 'server' ? dtoBytes : o.b * 2), scanned, match };
+  }
+  function renderQy() {
+    const o = { w: $('qy-w').value, rows: Math.round(Math.pow(10, +$('qy-n').value)), sel: +$('qy-s').value / 100, b: +$('qy-b').value };
+    $('qy-nv').textContent = big(o.rows); $('qy-sv').textContent = (o.sel * 100).toFixed(1) + '%'; $('qy-bv').textContent = o.b + ' B';
+    const r = queryable(o);
+    $('qy-sql').textContent = r.sql;
+    $('qy-kpis').innerHTML = [
+      ['Rows sent to the app', big(r.rowsSent), r.rowsSent > 1000 ? 'bad' : 'good', 'to return 20 results'],
+      ['Data transferred', bytes(r.transfer), r.transfer > 1e7 ? 'bad' : r.transfer > 1e5 ? 'meh' : 'good', r.scanned],
+      ['Peak app memory', bytes(r.memBytes), r.memBytes > 1e8 ? 'bad' : r.memBytes > 1e6 ? 'meh' : 'good', o.w === 'tolist' ? 'whole table tracked' : o.w === 'enumerable' ? 'streamed one row at a time' : 'only the page'],
+      ['Approx. time', r.ms >= 1000 ? (r.ms / 1000).toFixed(1) + ' s' : Math.round(r.ms) + ' ms', r.ms > 1000 ? 'bad' : r.ms > 100 ? 'meh' : 'good', 'network + materialisation']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('qy-note').innerHTML = { server: 'Everything stays IQueryable until the end, so EF translates the filter, the projection and the limit into one efficient SQL statement. Add <code>AsNoTracking()</code> for read-only queries.',
+      noselect: 'Filtering happens in SQL, but loading full entities sends every column (including large text) and change-tracks them. Project to a DTO with <code>Select</code> when you only display data.',
+      enumerable: 'Nothing looks wrong in code review: the variable is just typed <code>IEnumerable&lt;Order&gt;</code>. That single type annotation moved the filter from SQL to C#: the database streams rows until 20 matches are found, or the whole table if fewer match. Often fine in tests with 50 rows; slow in production.',
+      tolist: 'ToList() before filtering loads and tracks the entire table on every request: the classic “works locally, times out in production” bug.' }[o.w];
+    return r;
+  }
+  ['qy-w', 'qy-n', 'qy-s', 'qy-b'].forEach(id => { $(id).oninput = renderQy; $(id).onchange = renderQy; });
+  renderQy();
+
+  window.__linqSim = { trace, queryable };
+})();
+</script>
+</body>
+</html>

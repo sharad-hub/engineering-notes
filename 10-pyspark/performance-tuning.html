@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Spark Performance Tuning &amp; Reading the Spark UI: Executor Sizing, Shuffle Partitions, Caching, Pruning</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #059669; --c-soft: #d1fae5; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #064e3b; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .code { font: .84rem/1.5 Consolas, monospace; background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 8px 12px; margin: 8px 0; white-space: pre; overflow-x: auto; }
+  .mem { display: flex; height: 34px; border-radius: 8px; overflow: hidden; margin: 8px 0 2px; font-size: .72rem; color: #fff; }
+  .mem div { display: flex; align-items: center; justify-content: center; overflow: hidden; white-space: nowrap; padding: 0 4px; }
+  .case { border: 1px solid var(--border); border-radius: 12px; padding: 10px 14px; margin: 12px 0; background: var(--bg); }
+  .case h4 { margin: 0 0 6px; }
+  .case table { font-size: .8rem; margin: 6px 0; }
+  .case table td, .case table th { text-align: right; font-family: Consolas, monospace; }
+  .case table td:first-child, .case table th:first-child { text-align: left; font-family: inherit; }
+  .case .ctx { font-size: .84rem; color: var(--muted); }
+  .case .opts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .case .opts button { font: inherit; font-size: .82rem; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); cursor: pointer; }
+  .case .opts button.right { background: var(--ok); color: #fff; border-color: var(--ok); }
+  .case .opts button.wrong { background: var(--bad); color: #fff; border-color: var(--bad); }
+  .case .res { margin-top: 8px; font-size: .88rem; }
+  .score { font-weight: 600; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#059669">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← PySpark topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🩺 Performance tuning &amp; the Spark UI</h1>
+    <p>Part 7 of the Data Engineering series. A repeatable tuning method, what each Spark UI tab tells you and which stage metrics to read, sizing executors (cores, heap, overhead), choosing shuffle partitions, caching and storage levels, partition pruning and predicate pushdown and what silently breaks them. With an executor sizing calculator and a “diagnose this stage” drill</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#method">1. A tuning method</a>
+    <a href="#ui">2. Reading the Spark UI</a>
+    <a href="#executors">3. Sizing executors</a>
+    <a href="#shuffle">4. Shuffle partitions</a>
+    <a href="#cache">5. Caching &amp; storage levels</a>
+    <a href="#pruning">6. Pruning &amp; pushdown</a>
+    <a href="#sim">7. Executor sizing calculator ▶</a>
+    <a href="#drill">8. Diagnose the stage ▶</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="method">
+    <h2>1. A tuning method</h2>
+    <ol>
+      <li><b>Measure first</b>: record the baseline duration, input size and cost; make the run reproducible (same data, same cluster).</li>
+      <li><b>Find the expensive stage</b>: in the Jobs and Stages tabs, sort by duration. Usually one or two stages take most of the time.</li>
+      <li><b>Classify the bottleneck</b> with the stage’s summary metrics: too much data read (pruning), too much shuffled (join strategy, early aggregation), uneven tasks (skew), spill (partition size or memory), GC (memory pressure, caching), many tiny tasks (small files), or plain CPU (UDFs, heavy expressions).</li>
+      <li><b>Fix the biggest cost</b> with the smallest change, preferring data and query changes (filter earlier, select fewer columns, broadcast, compact files) over cluster settings.</li>
+      <li><b>Re-measure</b> and keep the change only if it helped. Change one thing at a time.</li>
+    </ol>
+    <p>Most wins come from reading less data and shuffling less. Bigger clusters are the last lever, not the first.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="ui">
+    <h2>2. Reading the Spark UI</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Tab</th><th>Look for</th></tr>
+      <tr><td><b>Jobs</b></td><td>Which action triggered which job, job durations, failed jobs; the event timeline shows idle executors and gaps between jobs (driver-side work)</td></tr>
+      <tr><td><b>Stages</b></td><td>Input, shuffle read/write, spill per stage. On a stage page: <b>summary metrics</b> (min / 25th / median / 75th / max) for duration, GC time, input, shuffle read, spill; the task list sorted by duration; the event timeline (scheduler delay, deserialization, compute)</td></tr>
+      <tr><td><b>SQL / DataFrame</b></td><td>The physical plan with real metrics per operator: rows output, files read, pruned partitions, size of broadcast, sort spill; AQE’s final plan</td></tr>
+      <tr><td><b>Storage</b></td><td>Cached DataFrames, fraction cached, memory vs disk; forgotten caches eating memory</td></tr>
+      <tr><td><b>Executors</b></td><td>Per-executor task time, GC time (red when above 10%), failed tasks, shuffle, lost executors; a single slow or failing host</td></tr>
+      <tr><td><b>Environment</b></td><td>The effective configuration: confirm settings actually applied</td></tr>
+      <tr><td><b>Structured Streaming</b></td><td>Input rate vs processing rate, batch duration, state size</td></tr>
+    </table></div>
+    <p>Key reading: compare <b>max to median</b> task duration (skew when max is many times the median), check <b>spill</b> (memory and disk) and <b>GC time</b> as a share of task time, and check <b>number of tasks</b> against total cores.</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="executors">
+    <h2>3. Sizing executors</h2>
+    <ul>
+      <li><b>Cores per executor</b>: 4–5 is a common sweet spot. One core per executor wastes memory on per-JVM overhead and multiplies broadcast copies; very fat executors (16+ cores) suffer long GC pauses and contend on I/O.</li>
+      <li><b>Memory</b>: the container is heap (<code>spark.executor.memory</code>) plus overhead (<code>memoryOverhead</code>, default 10% with a 384 MB minimum; raise it for Python UDFs, pandas UDFs and Arrow). Off-heap memory and PySpark workers use overhead space.</li>
+      <li>Inside the heap: 300 MB reserved, then <code>spark.memory.fraction</code> (0.6) is unified memory for execution and storage; the rest is user memory for your objects and Spark internals.</li>
+      <li>Leave roughly one core and some memory per node for the OS and node daemons.</li>
+      <li><b>Managed platforms</b> differ: Databricks runs one executor per worker node using all its cores, so you choose node types instead of executor settings; Glue sizes by DPU / worker type; EMR Serverless and Synapse/Fabric pools by executor size presets.</li>
+      <li><b>Dynamic allocation</b> scales executors between <code>minExecutors</code> and <code>maxExecutors</code> with the task backlog; it needs shuffle tracking or an external shuffle service so shuffle files survive removed executors.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="shuffle">
+    <h2>4. Shuffle partitions</h2>
+    <ul>
+      <li>Target about 100–200 MB of shuffle data per partition: <code>partitions ≈ shuffle size ÷ 128 MB</code>, rounded up to a multiple of total cores so the last wave is full.</li>
+      <li>The default 200 is wrong for both 1 GB (tiny tasks) and 5 TB (25 GB tasks that spill) shuffles. With AQE, set a high starting number and let coalescing shrink it.</li>
+      <li>Symptoms of too few: spill in every task, long GC, out-of-memory. Too many: tasks of a few hundred milliseconds where scheduling overhead dominates, and many small output files.</li>
+    </ul>
+<pre>spark.conf.set("spark.sql.adaptive.enabled", "true")
+spark.conf.set("spark.sql.shuffle.partitions", "2000")                     <span class="kw"># start high...</span>
+spark.conf.set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "128m")  <span class="kw"># ...and let AQE coalesce to ~128 MB</span></pre>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="cache">
+    <h2>5. Caching &amp; storage levels</h2>
+    <ul>
+      <li>Cache only a DataFrame that is <b>reused by several actions</b> and is expensive to recompute (for example, after a heavy join, used for three outputs). Caching something used once only costs memory.</li>
+      <li><code>df.cache()</code> on a DataFrame is <code>persist(StorageLevel.MEMORY_AND_DISK)</code>: columnar, compressed in memory, spilling to disk. Other levels: <code>MEMORY_ONLY</code>, <code>DISK_ONLY</code>, <code>*_2</code> (replicated), <code>OFF_HEAP</code>.</li>
+      <li>Caching is lazy: it fills on the first action. Call <code>unpersist()</code> when done; forgotten caches crowd out execution memory and raise GC.</li>
+      <li>Alternatives: write the intermediate result to a Delta/Parquet table (survives failures, shareable); <code>checkpoint()</code> to cut very long lineages in iterative jobs; the Databricks disk cache keeps remote Parquet/Delta files on local SSDs automatically.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="pruning">
+    <h2>6. Pruning &amp; pushdown</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Optimization</th><th>Effect</th><th>What breaks it</th></tr>
+      <tr><td><b>Column pruning</b></td><td>Reads only selected columns from Parquet/Delta</td><td><code>select("*")</code> carried to the end; UDFs over whole rows; reading JSON/CSV</td></tr>
+      <tr><td><b>Partition pruning</b></td><td>Skips whole folders (<code>PartitionFilters</code> in the plan)</td><td>A function on the partition column (<code>to_date(event_ts)</code> instead of <code>event_date</code>), casting the column, filtering after a UDF</td></tr>
+      <tr><td><b>Predicate pushdown</b></td><td>Skips row groups / files using min-max statistics (<code>PushedFilters</code>)</td><td>Unsorted data (statistics span everything), non-deterministic or UDF filters, type mismatches (string vs int)</td></tr>
+      <tr><td><b>Dynamic partition pruning</b></td><td>A filter on a dimension prunes the fact table’s partitions at runtime through a join</td><td>Fact not partitioned by the join key; dimension side not selective</td></tr>
+      <tr><td><b>Data skipping</b> (Delta / Iceberg)</td><td>Per-file statistics in the transaction log skip files without opening them</td><td>Data not clustered by the filter column: run Z-ORDER or liquid clustering</td></tr>
+    </table></div>
+<pre>events.filter(F.to_date("event_ts") == "2026-12-01")      <span class="kw"># PartitionFilters: [] , scans every folder</span>
+events.filter(F.col("event_date") == "2026-12-01")        <span class="kw"># PartitionFilters: [event_date = 2026-12-01]</span></pre>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="sim">
+    <h2>7. Executor sizing calculator ▶</h2>
+    <p class="lead">A classic self-managed sizing recipe (YARN or Kubernetes) for a fixed cluster. Change the cores per executor and see how memory per task, slots and recommended shuffle partitions change.</p>
+    <div class="form">
+      <label><span>Worker nodes <b id="ex-nv"></b></span><input type="range" id="ex-n" min="1" max="50" step="1" value="10"></label>
+      <label><span>Cores per node <b id="ex-cv"></b></span><input type="range" id="ex-c" min="4" max="96" step="4" value="16"></label>
+      <label><span>Memory per node <b id="ex-mv"></b></span><input type="range" id="ex-m" min="16" max="768" step="16" value="64"></label>
+      <label><span>Cores per executor <b id="ex-ev"></b></span><input type="range" id="ex-e" min="1" max="16" step="1" value="5"></label>
+      <label><span>Overhead factor</span><select id="ex-o"><option value="0.1" selected>10% (JVM-only jobs)</option><option value="0.2">20% (PySpark with UDFs)</option><option value="0.4">40% (pandas UDFs / Arrow heavy)</option></select></label>
+      <label><span>Largest shuffle in the job <b id="ex-sv"></b></span><input type="range" id="ex-s" min="0" max="4" step="0.05" value="2.5"></label>
+    </div>
+    <div class="kpis" id="ex-kpis"></div>
+    <div class="mem" id="ex-mem"></div>
+    <div class="barcap" style="font-size:.76rem;color:var(--muted)" id="ex-memcap"></div>
+    <div class="code" id="ex-code"></div>
+    <div class="callout info" id="ex-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="drill">
+    <h2>8. Diagnose the stage ▶</h2>
+    <p class="lead">Each card shows the summary metrics of the slowest stage from a real-looking job, as on the Spark UI stage page. Pick the main problem. <span class="score" id="dg-score"></span></p>
+    <div id="dg"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>A Spark job is slow. How do you investigate?</summary>Open the Spark UI, find the stage that takes most of the time, and read its summary metrics: input and shuffle sizes, max vs median duration, spill and GC. Check the SQL tab’s plan for missing pruning, the join strategy and row counts per operator. Then classify the bottleneck (I/O, shuffle, skew, memory, CPU/UDF, small files), fix the biggest cost with a data or query change first, and re-measure one change at a time.</details>
+    <details><summary>How do you size executors for a 10-node cluster with 16 cores and 64 GB each?</summary>Reserve 1 core and about 1 GB per node: 15 cores and 63 GB usable. With 5 cores per executor that’s 3 executors per node, 30 in total (minus one for the YARN application master): about 21 GB per executor container, so roughly 19 GB heap plus 2 GB overhead, 145 task slots, and about 2.3 GB of unified memory per running task. Then size shuffle partitions to the data, as a multiple of 145 slots.</details>
+    <details><summary>What is spill, and is it bad?</summary>Spill happens when an operator (sort, aggregation, join) runs out of execution memory and writes intermediate data to local disk, then merges it back. It isn’t an error, but it adds disk I/O and serialization, often doubling task time. Large spill usually means partitions are too big (too few shuffle partitions or skew) or memory per task is too low.</details>
+    <details><summary>When should you cache, and when is it harmful?</summary>Cache when the same expensive intermediate DataFrame feeds several actions in the same application. It is harmful when the data is used once, when it is larger than memory and spills (sometimes slower than recomputing from Parquet), when it’s never unpersisted, or when it hides stale data in long-running applications. Writing to a table is often better for large or shared intermediates.</details>
+    <details><summary>Your filter on a date doesn’t prune partitions. Why?</summary>The filter is not on the partition column itself, or it wraps the column in a function or cast (to_date(ts), substring, a string compared with a date), or comes after a UDF. Check the FileScan node: PartitionFilters should list the predicate. Rewrite to filter directly on the partition column with a literal of the right type, or use generated/hidden partitioning (Delta generated columns, Iceberg transforms) so filters on the source column can prune.</details>
+    <details><summary>What causes a long tail of one or two slow tasks besides skew?</summary>A slow or overloaded node (check the Executors tab for the same host), a non-splittable large file (a big gzip CSV), a hot spot in remote storage throttling, or a task retry after a failure. Speculative execution (spark.speculation) re-launches slow tasks on another executor when data sizes are equal but one host is slow; it doesn’t help with skew.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const MB = 1024 * 1024, GB = 1024 * MB;
+  const gb = b => (b / GB).toFixed(b >= 10 * GB ? 0 : 1) + ' GB';
+
+  function sizing(o) {
+    const notes = [];
+    const usableCores = o.coresNode - 1, usableMem = o.memNode - 1;           // GB
+    const epn = Math.max(0, Math.floor(usableCores / o.cpe));
+    let executors = epn * o.nodes - 1;                                         // one container for the YARN AM / driver
+    if (epn === 0) { notes.push('Cores per executor exceed the usable cores of a node: no executor fits.'); executors = 0; }
+    const container = epn ? usableMem / epn : 0;                               // GB
+    const overhead = Math.max(0.384, container * o.ovf / (1 + o.ovf));
+    const heap = Math.max(0, container - overhead);
+    const unified = Math.max(0, (heap - 0.3) * 0.6);
+    const perTask = o.cpe ? unified / o.cpe : 0;
+    const slots = Math.max(0, executors * o.cpe);
+    const idleCores = o.nodes * o.coresNode - slots;
+    const partsRaw = Math.ceil(o.shuffleBytes / (128 * MB));
+    const parts = slots ? Math.max(slots, Math.ceil(partsRaw / slots) * slots) : partsRaw;
+    const perPart = o.shuffleBytes / Math.max(1, parts);
+    if (o.cpe === 1) notes.push('One core per executor: every executor repeats JVM overhead, broadcast variables are copied ' + executors + ' times, and tasks can’t share cached data within an executor.');
+    if (o.cpe > 6 && epn) notes.push(o.cpe + ' cores per executor means a ' + heap.toFixed(0) + ' GB heap shared by many concurrent tasks: expect longer GC pauses and contention on storage I/O. 4–5 cores is the usual sweet spot.');
+    if (heap > 64) notes.push('Heaps above about 64 GB suffer long garbage collection pauses; prefer more, smaller executors.');
+    if (perTask < 1 && executors > 0) notes.push('Only ' + (perTask * 1024).toFixed(0) + ' MB of unified memory per running task: sorts and joins will spill. Use fewer cores per executor or nodes with more memory per core.');
+    if (usableCores % o.cpe && epn) notes.push((usableCores % o.cpe) + ' usable core' + (usableCores % o.cpe > 1 ? 's' : '') + ' per node stay idle because ' + usableCores + ' isn’t divisible by ' + o.cpe + '.');
+    if (perPart > 300 * MB) notes.push('Shuffle partitions would be ' + (perPart / MB).toFixed(0) + ' MB each.');
+    return { epn, executors, container, overhead, heap, unified, perTask, slots, idleCores, parts, perPart, notes };
+  }
+
+  function render() {
+    const o = { nodes: +$('ex-n').value, coresNode: +$('ex-c').value, memNode: +$('ex-m').value, cpe: +$('ex-e').value, ovf: +$('ex-o').value, shuffleBytes: Math.pow(10, +$('ex-s').value) * GB };
+    $('ex-nv').textContent = o.nodes; $('ex-cv').textContent = o.coresNode; $('ex-mv').textContent = o.memNode + ' GB'; $('ex-ev').textContent = o.cpe; $('ex-sv').textContent = gb(o.shuffleBytes);
+    const r = sizing(o);
+    $('ex-kpis').innerHTML = [
+      ['Executors', r.executors.toLocaleString(), r.executors > 0 ? 'good' : 'bad', r.epn + ' per node (1 slot kept for the driver / AM)'],
+      ['Task slots', r.slots.toLocaleString(), r.idleCores > o.nodes * 2 ? 'meh' : 'good', r.idleCores + ' cores not used for tasks'],
+      ['Heap + overhead', r.heap.toFixed(1) + ' + ' + r.overhead.toFixed(1) + ' GB', r.heap > 64 ? 'bad' : 'good', 'container ' + r.container.toFixed(1) + ' GB'],
+      ['Memory per task', (r.perTask * 1024).toFixed(0) + ' MB', r.perTask < 1 ? 'bad' : r.perTask < 2 ? 'meh' : 'good', 'unified (execution + storage) ÷ cores']].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const reserved = Math.min(0.3, r.heap), unified = r.unified, user = Math.max(0, r.heap - reserved - unified), tot = r.container || 1;
+    const seg = (v, c, t) => v > 0 ? '<div style="width:' + (v / tot * 100).toFixed(1) + '%;background:' + c + '" title="' + t + '">' + t + '</div>' : '';
+    $('ex-mem').innerHTML = seg(unified, '#059669', 'unified ' + unified.toFixed(1) + ' GB') + seg(user, '#0891b2', 'user ' + user.toFixed(1) + ' GB') + seg(reserved, '#64748b', 'reserved') + seg(r.overhead, '#b45309', 'overhead ' + r.overhead.toFixed(1) + ' GB');
+    $('ex-memcap').textContent = 'One executor container: unified memory = (heap − 300 MB) × 0.6, shared by ' + o.cpe + ' concurrent task' + (o.cpe > 1 ? 's' : '') + '.';
+    $('ex-code').textContent = 'spark-submit \\\n  --num-executors ' + r.executors + ' \\\n  --executor-cores ' + o.cpe + ' \\\n  --executor-memory ' + Math.floor(r.heap) + 'g \\\n  --conf spark.executor.memoryOverhead=' + Math.ceil(r.overhead * 1024) + 'm \\\n  --conf spark.sql.shuffle.partitions=' + r.parts + '   # ' + gb(o.shuffleBytes) + ' ÷ 128 MB, rounded up to a multiple of ' + r.slots + ' slots \\\n  --conf spark.sql.adaptive.enabled=true \\\n  job.py';
+    $('ex-note').innerHTML = (r.notes.length ? r.notes : ['A balanced layout: about ' + (r.perTask * 1024).toFixed(0) + ' MB of execution memory per task and ' + r.slots + ' slots.']).join(' ');
+    return r;
+  }
+  ['ex-n', 'ex-c', 'ex-m', 'ex-e', 'ex-s'].forEach(id => { $(id).oninput = render; });
+  $('ex-o').onchange = render;
+  render();
+
+  // ---- diagnosis drill ----
+  const OPTS = ['Data skew', 'Too few shuffle partitions', 'Small files / tiny tasks', 'GC / memory pressure', 'Slow node (straggler)', 'Python UDF bottleneck', 'Missing partition pruning'];
+  const RAW = [
+    { t: 'Nightly join of orders and customers', ctx: 'Stage 14: 200 tasks, 199 finished in under a minute, 1 running for 48 minutes.',
+      m: [['Duration', '2 s', '3 s', '3 s', '4 s', '48 min'], ['Shuffle read', '40 MB', '50 MB', '52 MB', '55 MB', '38 GB'], ['Spill (disk)', '0', '0', '0', '0', '61 GB'], ['GC time', '0.1 s', '0.1 s', '0.2 s', '0.2 s', '2.1 min']],
+      a: 0, why: 'All metrics are even except one task whose shuffle read is about 700× the median: one key holds a huge share of rows. Check counts by join key; broadcast the small side, rely on AQE skew join, or salt the hot key.' },
+    { t: 'Aggregating a year of clickstream', ctx: 'Stage 6: 200 tasks on 160 cores, total shuffle read 2 TB.',
+      m: [['Duration', '9.0 min', '9.6 min', '10 min', '10.4 min', '11 min'], ['Shuffle read', '9.5 GB', '9.9 GB', '10 GB', '10.2 GB', '10.5 GB'], ['Spill (disk)', '14 GB', '15 GB', '15 GB', '16 GB', '16 GB'], ['GC time', '40 s', '45 s', '50 s', '55 s', '60 s']],
+      a: 1, why: 'Tasks are even (no skew) but every task reads about 10 GB and spills: 2 TB over the default 200 partitions is far too much per partition. Use about 2 TB ÷ 128 MB ≈ 16,000 partitions (or enable AQE with a high starting number).' },
+    { t: 'Reading a landing folder of IoT events', ctx: 'Stage 0 (scan): 48,210 tasks on 64 cores, stage took 25 minutes for 3 GB of input. Scheduler delay averages 0.4 s per task.',
+      m: [['Duration', '0.02 s', '0.03 s', '0.04 s', '0.05 s', '0.3 s'], ['Input size', '12 KB', '30 KB', '45 KB', '60 KB', '1 MB'], ['Spill (disk)', '0', '0', '0', '0', '0'], ['GC time', '0', '0', '0', '0', '0']],
+      a: 2, why: 'Tens of thousands of kilobyte-sized inputs: listing, opening files and scheduling cost far more than processing. Compact the source (OPTIMIZE, auto compaction, batching the producer), read incrementally with Auto Loader, and raise openCostInBytes / maxPartitionBytes to pack more files per task.' },
+    { t: 'Feature engineering job with many cached DataFrames', ctx: 'Stage 22: 800 tasks of 128 MB input each. Storage tab: 7 cached DataFrames use 78% of executor storage memory. Executors tab shows GC time in red.',
+      m: [['Duration', '2.0 min', '2.2 min', '2.5 min', '2.8 min', '3.1 min'], ['Input size', '127 MB', '128 MB', '128 MB', '128 MB', '129 MB'], ['Spill (disk)', '0', '0', '0', '0', '0'], ['GC time', '50 s', '60 s', '70 s', '80 s', '95 s']],
+      a: 3, why: 'Even task sizes, no spill, but GC takes around 45% of task time while cached data fills the heap. Unpersist DataFrames that are no longer needed, cache only reused results, persist with serialized or disk levels, or give executors more memory per core.' },
+    { t: 'Hourly ETL that sometimes takes 3× longer', ctx: 'Stage 3: 600 tasks of equal input. Executors tab: executor 17 (host ip-10-0-3-7) has 6× the average task time and 4 failed tasks; other executors look normal.',
+      m: [['Duration', '30 s', '32 s', '33 s', '35 s', '3.4 min'], ['Input size', '128 MB', '128 MB', '128 MB', '128 MB', '128 MB'], ['Spill (disk)', '0', '0', '0', '0', '0'], ['GC time', '1 s', '1 s', '1 s', '2 s', '2 s']],
+      a: 4, why: 'Slow tasks have the same input as fast ones and all run on one host: the node is degraded (bad disk, noisy neighbour, network). Enable spark.speculation to re-run slow tasks elsewhere, and replace or exclude the node (spark.excludeOnFailure).' },
+    { t: 'Masking PII in customer records', ctx: 'Stage 2: 400 tasks of 128 MB. SQL tab shows a BatchEvalPython node above the scan. On workers, python processes use 100% CPU while JVM CPU is low.',
+      m: [['Duration', '4.0 min', '4.2 min', '4.5 min', '4.8 min', '5.0 min'], ['Input size', '127 MB', '128 MB', '128 MB', '128 MB', '129 MB'], ['Spill (disk)', '0', '0', '0', '0', '0'], ['GC time', '1 s', '1 s', '2 s', '2 s', '3 s']],
+      a: 5, why: 'Even, slow tasks with no spill or GC, a BatchEvalPython operator and busy Python workers: a row-at-a-time Python UDF dominates. Rewrite with built-in functions (regexp_replace, substring, sha2) or a pandas UDF.' },
+    { t: 'Dashboard query for one day of events', ctx: 'Stage 0 read 4.2 TB for a query that should read one day (about 12 GB). Plan: FileScan parquet events PartitionFilters: [] PushedFilters: [] ... Filter (to_date(event_ts) = 2026-12-01). Table is partitioned by event_date.',
+      m: [['Duration', '6 s', '7 s', '7 s', '8 s', '9 s'], ['Input size', '120 MB', '125 MB', '128 MB', '128 MB', '130 MB'], ['Spill (disk)', '0', '0', '0', '0', '0'], ['GC time', '0.2 s', '0.2 s', '0.3 s', '0.3 s', '0.4 s']],
+      a: 6, why: 'Tasks are healthy but there are 34,000 of them: the filter is on to_date(event_ts), not on the partition column, so PartitionFilters is empty and every folder is scanned. Filter on event_date directly (or use a generated column).' }
+  ];
+  const CASES = [2, 0, 5, 3, 6, 1, 4].map(i => RAW[i]);       // mixed order so answers don’t follow the button order
+  const state = CASES.map(() => null);
+  function drawDrill() {
+    $('dg').innerHTML = CASES.map((c, i) => '<div class="case"><h4>' + (i + 1) + '. ' + c.t + '</h4><div class="ctx">' + c.ctx + '</div>' +
+      '<div class="tablewrap"><table><tr><th>Metric</th><th>Min</th><th>25th</th><th>Median</th><th>75th</th><th>Max</th></tr>' + c.m.map(r => '<tr>' + r.map(x => '<td>' + x + '</td>').join('') + '</tr>').join('') + '</table></div>' +
+      '<div class="opts">' + OPTS.map((o, k) => '<button data-c="' + i + '" data-k="' + k + '" class="' + (state[i] === null ? '' : k === c.a ? 'right' : k === state[i] ? 'wrong' : '') + '">' + o + '</button>').join('') + '</div>' +
+      (state[i] === null ? '' : '<div class="res"><b>' + (state[i] === c.a ? '✓ Correct. ' : '✗ It’s ' + OPTS[c.a].toLowerCase() + '. ') + '</b>' + c.why + '</div>') + '</div>').join('');
+    $('dg').querySelectorAll('button').forEach(b => b.onclick = () => { const i = +b.dataset.c; if (state[i] !== null) return; state[i] = +b.dataset.k; drawDrill(); });
+    const done = state.filter(s => s !== null).length, right = state.filter((s, i) => s === CASES[i].a).length;
+    $('dg-score').textContent = done ? 'Score: ' + right + ' of ' + done : '';
+  }
+  drawDrill();
+
+  window.__tuneSim = { sizing, CASES, OPTS };
+})();
+</script>
+</body>
+</html>

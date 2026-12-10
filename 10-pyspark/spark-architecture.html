@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Spark Architecture: Driver, Executors, Lazy Evaluation, Catalyst, Jobs, Stages, Tasks, Shuffle</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #e11d48; --c-soft: #ffe4e6; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #4c0519; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .code { font: .84rem/1.5 Consolas, monospace; background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 8px 12px; margin: 8px 0; white-space: pre; overflow-x: auto; }
+  .stages { display: flex; flex-wrap: wrap; gap: 8px; align-items: stretch; margin: 10px 0; }
+  .stg { flex: 1 1 170px; border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); font-size: .8rem; }
+  .stg h4 { margin: 0 0 4px; font-size: .86rem; }
+  .stg h4 small { display: block; font: 600 .72rem Consolas, monospace; color: var(--muted); }
+  .stg ul { margin: 0; padding-left: 16px; }
+  .stg .io { margin-top: 4px; color: var(--muted); font: .74rem Consolas, monospace; }
+  .stg.job { border-style: dashed; }
+  .arrow { align-self: center; color: var(--c); font-weight: 700; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .anat { display: grid; grid-template-columns: 1fr 2fr; gap: 10px; margin: 10px 0; font-size: .82rem; }
+  .anat .box { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .anat .ex { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 6px; }
+  .anat .ex div { border: 1px solid var(--c); border-radius: 8px; padding: 4px 6px; background: var(--c-soft); font: .74rem Consolas, monospace; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } .anat { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#e11d48">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← PySpark topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔥 Spark architecture</h1>
+    <p>Part 4 of the Data Engineering series. The driver, executors and cluster manager, DataFrames vs RDDs, lazy evaluation, transformations and actions, how Catalyst turns code into a physical plan, jobs, stages and tasks, narrow vs wide transformations and what a shuffle really does, partitions and parallelism, and PySpark’s Python side. With a job and stage simulator that also prints the physical plan</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#anatomy">1. Anatomy of a Spark application</a>
+    <a href="#lazy">2. DataFrames &amp; lazy evaluation</a>
+    <a href="#catalyst">3. Catalyst &amp; Tungsten</a>
+    <a href="#stages">4. Jobs, stages, tasks &amp; shuffle</a>
+    <a href="#sim">5. Job &amp; stage simulator ▶</a>
+    <a href="#memory">6. Executor memory in brief</a>
+    <a href="#python">7. The Python side of PySpark</a>
+    <a href="#where">8. Where Spark runs</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="anatomy">
+    <h2>1. Anatomy of a Spark application</h2>
+    <div class="anat">
+      <div class="box"><b>Driver</b><br>Runs your program (main / notebook), builds the plan, splits it into jobs, stages and tasks, schedules tasks and collects results. One per application.</div>
+      <div class="box"><b>Executors</b> (JVM processes on worker nodes): run tasks in <b>slots</b> (one per core), cache data, write and serve shuffle files.
+        <div class="ex"><div>Executor 1<br>4 cores = 4 slots</div><div>Executor 2<br>4 cores = 4 slots</div><div>Executor 3<br>4 cores = 4 slots</div></div></div>
+    </div>
+    <ul>
+      <li>A <b>cluster manager</b> (YARN, Kubernetes, Spark standalone, or the Databricks / EMR / Synapse / Fabric control planes) allocates executors to the application; dynamic allocation adds and removes them with load.</li>
+      <li><b>Parallelism = total slots</b>: 3 executors × 4 cores run 12 tasks at a time. A stage with 1,000 tasks runs in about 84 waves.</li>
+      <li><b>Deploy mode</b>: client (driver on the machine you submit from, like a notebook) or cluster (driver inside the cluster, for production jobs).</li>
+      <li>The driver is a single point of failure and a memory bottleneck: <code>collect()</code> on a big DataFrame pulls everything into it.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="lazy">
+    <h2>2. DataFrames &amp; lazy evaluation</h2>
+<pre>from pyspark.sql import SparkSession, functions as F
+
+spark = SparkSession.builder.appName("orders").getOrCreate()
+
+orders = spark.read.parquet("abfss://lake@acct.dfs.core.windows.net/silver/orders")   <span class="kw"># nothing read yet (only metadata)</span>
+paid = (orders
+        .filter(F.col("status") == "paid")                      <span class="kw"># transformation: lazy</span>
+        .withColumn("gross", F.col("amount") * 1.21)            <span class="kw"># transformation: lazy</span>
+        .groupBy("customer_id").agg(F.sum("gross").alias("revenue")))
+paid.explain(mode="formatted")                                   <span class="kw"># shows the plan, still no job</span>
+paid.write.mode("overwrite").parquet(".../gold/revenue")          <span class="kw"># action: now a job runs</span></pre>
+    <ul>
+      <li><b>Transformations</b> (select, filter, withColumn, join, groupBy, orderBy, repartition) only build a plan. <b>Actions</b> (count, collect, show, take, write, foreach, toPandas) trigger execution.</li>
+      <li>Laziness lets Spark optimize the whole pipeline: push the filter into the file scan, read only needed columns, combine steps into one pass.</li>
+      <li>Every action recomputes the lineage from the source unless you <code>cache()</code> / <code>persist()</code> an intermediate result you reuse.</li>
+      <li><b>DataFrame vs RDD</b>: DataFrames have a schema, are optimized by Catalyst and executed by Tungsten in a compact binary format. RDDs are low-level collections of objects with no optimizer; use them only for things DataFrames can’t express. Typed Datasets exist in Scala/Java; in Python you use DataFrames.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="catalyst">
+    <h2>3. Catalyst &amp; Tungsten</h2>
+    <ol>
+      <li><b>Unresolved logical plan</b> from your DataFrame or SQL code.</li>
+      <li><b>Analysis</b>: resolve tables and columns against the catalog (errors like “cannot resolve column” happen here, at definition time, not execution time).</li>
+      <li><b>Logical optimization</b>: rule-based rewrites: predicate pushdown, column pruning, constant folding, combining filters, simplifying expressions, join reordering with statistics (cost-based optimizer).</li>
+      <li><b>Physical planning</b>: choose operators (broadcast hash join vs sort-merge join, hash vs sort aggregate) and insert <b>Exchange</b> (shuffle) nodes.</li>
+      <li><b>Code generation</b>: whole-stage codegen fuses operators of a stage into one Java function (the <code>*(1)</code> markers in plans).</li>
+      <li><b>Adaptive Query Execution</b> (AQE, on by default since Spark 3.2) re-optimizes at shuffle boundaries with real statistics: coalesces small partitions, switches to broadcast joins, splits skewed partitions.</li>
+    </ol>
+    <p><b>Tungsten</b> stores rows in compact off-heap binary format and avoids Java object overhead and garbage collection, which is why built-in functions are much faster than Python UDFs.</p>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="stages">
+    <h2>4. Jobs, stages, tasks &amp; shuffle</h2>
+    <ul>
+      <li>Each <b>action</b> creates one or more <b>jobs</b>. Some operations start extra jobs (sampling for orderBy, building a broadcast, schema inference).</li>
+      <li>A job is split into <b>stages</b> at <b>shuffle boundaries</b>. Within a stage, consecutive <b>narrow</b> transformations (filter, select, withColumn, map-side partial aggregation) are pipelined in one pass over each partition.</li>
+      <li><b>Wide</b> transformations need data from many input partitions per output partition: groupBy, join (unless broadcast), distinct, orderBy, repartition, window functions with PARTITION BY. They cause a <b>shuffle</b>.</li>
+      <li>A <b>task</b> processes one partition in one stage. Number of tasks = number of partitions: for file scans it follows file sizes (<code>spark.sql.files.maxPartitionBytes</code>, 128 MB), after a shuffle <code>spark.sql.shuffle.partitions</code> (default 200, adjusted by AQE).</li>
+      <li><b>Shuffle</b>: each map task writes its output to local disk, split by target partition; reduce tasks fetch their piece from every map task over the network. It costs disk, network, serialization and memory, so it is the first thing to reduce.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="sim">
+    <h2>5. Job &amp; stage simulator ▶</h2>
+    <p class="lead">Build a pipeline over an orders table and see the jobs, stages and tasks Spark would run, the shuffle volume, a rough duration, and the physical plan. Timing uses simple assumptions (about 128 MB/s per task); real numbers depend on data and hardware.</p>
+    <div class="form">
+      <label><span>Orders data <b id="sp-gv"></b></span><input type="range" id="sp-g" min="0" max="3.5" step="0.05" value="2"></label>
+      <label><span>Number of files <b id="sp-fv"></b></span><input type="range" id="sp-f" min="0" max="5" step="0.1" value="2.5"></label>
+      <label><span>Executors <b id="sp-xv"></b></span><input type="range" id="sp-x" min="1" max="64" step="1" value="8"></label>
+      <label><span>Cores per executor <b id="sp-cv"></b></span><input type="range" id="sp-c" min="1" max="16" step="1" value="4"></label>
+      <label><span>spark.sql.shuffle.partitions</span><select id="sp-sp"><option value="8">8</option><option value="200" selected>200 (default)</option><option value="2000">2000</option></select></label>
+      <label class="ck"><input type="checkbox" id="sp-aqe" checked> Adaptive Query Execution</label>
+      <label class="ck"><input type="checkbox" id="sp-filter" checked> filter(status == 'paid')</label>
+      <label class="ck"><input type="checkbox" id="sp-with" checked> withColumn('gross', …)</label>
+      <label class="ck"><input type="checkbox" id="sp-join" checked> join(customers, 'customer_id')</label>
+      <label><span>customers table size <b id="sp-dv"></b></span><input type="range" id="sp-d" min="0" max="4.3" step="0.05" value="1.1"></label>
+      <label class="ck"><input type="checkbox" id="sp-group" checked> groupBy('customer_id').agg(sum)</label>
+      <label class="ck"><input type="checkbox" id="sp-rep"> repartition(16)</label>
+      <label class="ck"><input type="checkbox" id="sp-order"> orderBy(desc('revenue'))</label>
+      <label><span>Action</span><select id="sp-act"><option value="write" selected>write.parquet(…)</option><option value="count">count()</option><option value="show">show()</option><option value="collect">collect()</option></select></label>
+    </div>
+    <div class="stages" id="sp-stages"></div>
+    <div class="kpis" id="sp-kpis"></div>
+    <div class="code" id="sp-plan"></div>
+    <div class="callout info" id="sp-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="memory">
+    <h2>6. Executor memory in brief</h2>
+    <ul>
+      <li>Executor memory = JVM heap (<code>spark.executor.memory</code>) + overhead (<code>spark.executor.memoryOverhead</code>, off-heap, Python workers, network buffers). Containers killed for exceeding the limit usually need more overhead, especially with Python UDFs.</li>
+      <li>Inside the heap, <b>unified memory</b> (about 60% by default) is shared between <b>execution</b> (shuffles, joins, sorts, aggregations) and <b>storage</b> (cached data); execution can evict cached blocks.</li>
+      <li>When execution memory runs out, operators <b>spill</b> to disk: slower but not fatal. Huge partitions (skew, too few shuffle partitions) cause heavy spill or out-of-memory errors.</li>
+      <li>The tuning lesson covers sizing executors, shuffle partitions and reading the Spark UI in depth.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="python">
+    <h2>7. The Python side of PySpark</h2>
+    <ul>
+      <li>Your Python code runs on the driver and talks to the JVM through <b>Py4J</b> (or, with <b>Spark Connect</b>, through a gRPC client that sends unresolved plans to a remote server: the model behind Databricks serverless and shared clusters).</li>
+      <li>DataFrame operations written with <code>pyspark.sql.functions</code> run entirely in the JVM: no Python on executors, full Catalyst optimization.</li>
+      <li><b>Python UDFs</b> ship rows to Python worker processes on each executor and back: serialization cost and no optimization. <b>Pandas UDFs</b> (vectorized, Arrow-based) are much faster; built-in functions are fastest.</li>
+      <li><code>toPandas()</code> and <code>collect()</code> bring all data to the driver: fine for small results only (enable Arrow for faster conversion).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="where">
+    <h2>8. Where Spark runs</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Platform</th><th>Notes</th></tr>
+      <tr><td>Azure Databricks / Databricks on AWS</td><td>Managed Spark with Photon (native vectorized engine), Delta Lake, Unity Catalog, serverless compute</td></tr>
+      <tr><td>Microsoft Fabric Spark / Synapse Spark pools</td><td>Spark integrated with OneLake / ADLS, notebooks and pipelines; Fabric uses Delta tables by default</td></tr>
+      <tr><td>Amazon EMR (EC2, EKS, Serverless)</td><td>Open-source Spark with AWS integrations; EMR Serverless for no-cluster jobs</td></tr>
+      <tr><td>AWS Glue</td><td>Serverless Spark ETL jobs with the Glue Data Catalog; DPUs as the billing unit</td></tr>
+      <tr><td>Kubernetes (Spark operator)</td><td>Self-managed on AKS / EKS</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>What happens when you call an action in Spark?</summary>The driver takes the logical plan built by the transformations, Catalyst analyzes and optimizes it, chooses a physical plan, and the DAG scheduler splits it into stages at shuffle boundaries. Each stage becomes a set of tasks, one per partition, which the task scheduler sends to executor slots. Stages run in dependency order; shuffle data flows between them; results are written or returned to the driver.</details>
+    <details><summary>Narrow vs wide transformations?</summary>Narrow: each output partition depends on one input partition (filter, select, withColumn, union): pipelined in one stage, no data movement. Wide: an output partition needs data from many input partitions (groupBy, join, distinct, orderBy, repartition): requires a shuffle and a new stage. Minimizing and shrinking wide steps is the core of Spark tuning.</details>
+    <details><summary>Why is Spark lazy?</summary>So it can see the whole pipeline before running anything and optimize it: push filters to the source, prune columns, merge operations into single passes, choose join strategies, and avoid materializing intermediate results. It also means errors in data (not schema) show up only when an action runs.</details>
+    <details><summary>How many tasks will this stage have?</summary>One per partition. For a file scan, roughly total input size / maxPartitionBytes (128 MB), but at least one per file chunk, with small files packed together. After a shuffle, spark.sql.shuffle.partitions (200 by default), which AQE coalesces to fit the actual data size. After repartition(n) or coalesce(n), n.</details>
+    <details><summary>DataFrame or RDD?</summary>DataFrame (or Spark SQL) in almost all cases: schema, Catalyst optimizations, Tungsten memory format, and in PySpark, no Python on executors for built-in functions. RDDs for low-level control over partitioning or for data that doesn’t fit a tabular schema, accepting that you lose the optimizer.</details>
+    <details><summary>Why can collect() crash a job that otherwise works?</summary>It moves the entire result to the driver’s memory. Large results exceed <code>spark.driver.maxResultSize</code> or the driver heap and fail, even though the executors could process the data fine. Write results to storage, or use take(n), limit, or aggregate first.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const MB = 1024 * 1024, GB = 1024 * MB;
+  const RATE = 128 * MB;                   // bytes per second per task (rough)
+
+  function plan(o) {
+    const slots = o.executors * o.cores;
+    const stages = [], jobs = [], notes = [];
+    let jobId = 0;
+    const filesPart = Math.ceil(o.files * 4 * MB / (128 * MB));
+    const scanTasks = Math.max(1, Math.ceil(o.sizeBytes / (128 * MB)), Math.min(o.files, filesPart));
+    let size = o.sizeBytes, shuffleTotal = 0;
+    const coalesce = bytes => o.aqe ? Math.max(1, Math.min(o.sp, Math.ceil(bytes / (64 * MB)))) : o.sp;
+    const broadcast = o.join && (o.dimBytes <= 10 * MB || (o.aqe && o.dimBytes <= 30 * MB));
+    const staticBroadcast = o.join && o.dimBytes <= 10 * MB;
+    // stage 1: scan orders
+    let cur = { name: 'Scan orders', ops: ['FileScan parquet orders'], tasks: scanTasks, inBytes: size, shuffleRead: 0, shuffleWrite: 0 };
+    if (o.filter) { cur.ops.push('Filter status = paid'); size *= 0.3; }
+    if (o.withCol) cur.ops.push('Project gross = amount * 1.21');
+    if (o.join && broadcast) {
+      jobs.push({ id: ++jobId, why: 'build broadcast of customers' });
+      stages.push({ name: 'Scan customers (broadcast)', ops: ['FileScan parquet customers', 'BroadcastExchange'], tasks: Math.max(1, Math.ceil(o.dimBytes / (128 * MB))), inBytes: o.dimBytes, shuffleRead: 0, shuffleWrite: 0, job: jobId, aux: true });
+      cur.ops.push('BroadcastHashJoin (probe side, no shuffle)');
+      size *= 1.15;
+      if (!staticBroadcast) notes.push('AQE switched the sort-merge join to a broadcast join at runtime because customers turned out small enough.');
+    }
+    const mainJob = ++jobId;
+    jobs.push({ id: mainJob, why: 'action: ' + o.action });
+    const finish = (st, writeBytes) => { st.shuffleWrite = writeBytes; shuffleTotal += writeBytes; st.job = mainJob; stages.push(st); };
+    if (o.join && !broadcast) {
+      finish(cur, size);
+      const dimStage = { name: 'Scan customers', ops: ['FileScan parquet customers', 'Exchange hashpartitioning(customer_id)'], tasks: Math.max(1, Math.ceil(o.dimBytes / (128 * MB))), inBytes: o.dimBytes, shuffleRead: 0, shuffleWrite: 0 };
+      finish(dimStage, o.dimBytes);
+      const t = coalesce(size + o.dimBytes);
+      cur = { name: 'Sort-merge join', ops: ['Exchange (read both sides)', 'Sort both sides', 'SortMergeJoin'], tasks: t, inBytes: 0, shuffleRead: size + o.dimBytes, shuffleWrite: 0 };
+      size *= 1.15;
+    }
+    if (o.group) {
+      cur.ops.push('HashAggregate (partial sum)');
+      const aggBytes = Math.max(1 * MB, size * 0.03);
+      finish(cur, aggBytes);
+      cur = { name: 'Final aggregate', ops: ['Exchange hashpartitioning(customer_id)', 'HashAggregate (final sum)'], tasks: coalesce(aggBytes), inBytes: 0, shuffleRead: aggBytes, shuffleWrite: 0 };
+      size = aggBytes;
+    }
+    if (o.rep) {
+      finish(cur, size);
+      cur = { name: 'After repartition(16)', ops: ['Exchange RoundRobinPartitioning(16)'], tasks: 16, inBytes: 0, shuffleRead: size, shuffleWrite: 0 };
+    }
+    if (o.order) {
+      jobs.splice(jobs.length - 1, 0, { id: mainJob, why: 'sample keys for range partitioning' });
+      jobs.forEach((j, i) => { j.id = i + 1; });
+      finish(cur, size);
+      cur = { name: 'Global sort', ops: ['Exchange rangepartitioning(revenue DESC)', 'Sort'], tasks: coalesce(size), inBytes: 0, shuffleRead: size, shuffleWrite: 0 };
+    }
+    let resultBytes = size, outFiles = 0, collectFail = false;
+    if (o.action === 'write') { cur.ops.push('Write parquet'); outFiles = cur.tasks; }
+    if (o.action === 'count') { cur.ops.push('partial count'); finish(cur, cur.tasks * 64); cur = { name: 'Final count', ops: ['Exchange SinglePartition', 'count'], tasks: 1, inBytes: 0, shuffleRead: cur.tasks * 64, shuffleWrite: 0 }; resultBytes = 8; }
+    if (o.action === 'show') { cur.ops.push('CollectLimit 21'); resultBytes = 21 * 200; }
+    if (o.action === 'collect') { cur.ops.push('collect to driver'); collectFail = resultBytes > 1 * GB; }
+    finish(cur, 0);
+    // timing
+    let seconds = 0, maxTaskBytes = 0;
+    stages.forEach(s => {
+      const bytes = s.inBytes + s.shuffleRead;
+      const perTask = bytes / s.tasks;
+      maxTaskBytes = Math.max(maxTaskBytes, perTask);
+      s.waves = Math.ceil(s.tasks / slots);
+      s.seconds = s.waves * (perTask / RATE + 0.05) + (s.shuffleRead ? 1 : 0.5);
+      if (o.action === 'show' && s === stages[stages.length - 1] && !o.group && !o.order && !o.join) s.seconds = Math.min(s.seconds, perTask / RATE + 1);
+      seconds += s.seconds;
+    });
+    const tasks = stages.reduce((n, s) => n + s.tasks, 0);
+    const outFileMB = outFiles ? resultBytes / outFiles / MB : 0;
+    return { stages, jobs, tasks, shuffleTotal, seconds, slots, scanTasks, broadcast, collectFail, outFiles, outFileMB, maxTaskBytes, notes, resultBytes };
+  }
+
+  function planText(o, r) {
+    const L = [];
+    let d = 0;
+    const add = (s, pre) => { L.push(' '.repeat(Math.max(0, d - 1) * 3) + (pre !== undefined ? pre : (L.length ? '+- ' : '')) + s); d++; };
+    if (o.action === 'write') add('Execute InsertIntoHadoopFsRelationCommand parquet, Overwrite');
+    if (o.aqe) add('AdaptiveSparkPlan isFinalPlan=false');
+    if (o.action === 'show') add('CollectLimit 21');
+    if (o.action === 'count') { add('HashAggregate(keys=[], functions=[count(1)])'); add('Exchange SinglePartition'); add('HashAggregate(keys=[], functions=[partial_count(1)])'); }
+    if (o.order) { add('Sort [revenue DESC NULLS LAST], true'); add('Exchange rangepartitioning(revenue DESC NULLS LAST, ' + o.sp + ')'); }
+    if (o.rep) add('Exchange RoundRobinPartitioning(16)');
+    if (o.group) { add('HashAggregate(keys=[customer_id], functions=[sum(gross)])'); add('Exchange hashpartitioning(customer_id, ' + o.sp + ')'); add('HashAggregate(keys=[customer_id], functions=[partial_sum(gross)])'); }
+    const scan = 'FileScan parquet orders [order_id,customer_id,status,amount]' + (o.filter ? ' PushedFilters: [IsNotNull(status), EqualTo(status,paid)]' : '');
+    const mainChain = [];
+    if (o.withCol) mainChain.push('Project [order_id, customer_id, amount, (amount * 1.21) AS gross]');
+    if (o.filter) mainChain.push('Filter (isnotnull(status) AND (status = paid))');
+    mainChain.push(scan);
+    if (o.join) {
+      if (r.broadcast) {
+        add('BroadcastHashJoin [customer_id], [customer_id], Inner, BuildRight');
+        const ind = ' '.repeat(Math.max(0, d - 1) * 3);
+        mainChain.forEach((s, i) => L.push(ind + (i === 0 ? ':- ' : ':  ' + '   '.repeat(i - 1) + '+- ') + s));
+        L.push(ind + '+- BroadcastExchange HashedRelationBroadcastMode');
+        L.push(ind + '   +- FileScan parquet customers [customer_id,segment]');
+      } else {
+        add('SortMergeJoin [customer_id], [customer_id], Inner');
+        const ind = ' '.repeat(Math.max(0, d - 1) * 3);
+        L.push(ind + ':- Sort [customer_id ASC NULLS FIRST], false');
+        L.push(ind + ':  +- Exchange hashpartitioning(customer_id, ' + o.sp + ')');
+        mainChain.forEach((s, i) => L.push(ind + ':     ' + '   '.repeat(i) + '+- ' + s));
+        L.push(ind + '+- Sort [customer_id ASC NULLS FIRST], false');
+        L.push(ind + '   +- Exchange hashpartitioning(customer_id, ' + o.sp + ')');
+        L.push(ind + '      +- Filter isnotnull(customer_id)');
+        L.push(ind + '         +- FileScan parquet customers [customer_id,segment]');
+      }
+    } else mainChain.forEach(s => add(s));
+    return '== Physical Plan ==\n' + L.join('\n');
+  }
+
+  const size = b => b >= GB ? (b / GB).toFixed(b >= 10 * GB ? 0 : 1) + ' GB' : b >= MB ? (b / MB).toFixed(b >= 10 * MB ? 0 : 1) + ' MB' : b >= 1024 ? Math.round(b / 1024) + ' KB' : Math.round(b) + ' B';
+  const dur = s => s < 60 ? s.toFixed(s < 10 ? 1 : 0) + ' s' : s < 3600 ? (s / 60).toFixed(1) + ' min' : (s / 3600).toFixed(1) + ' h';
+
+  function read() {
+    return { sizeBytes: Math.round(Math.pow(10, +$('sp-g').value) * GB), files: Math.round(Math.pow(10, +$('sp-f').value)), executors: +$('sp-x').value, cores: +$('sp-c').value, sp: +$('sp-sp').value, aqe: $('sp-aqe').checked,
+      filter: $('sp-filter').checked, withCol: $('sp-with').checked, join: $('sp-join').checked, dimBytes: Math.round(Math.pow(10, +$('sp-d').value) * MB), group: $('sp-group').checked, rep: $('sp-rep').checked, order: $('sp-order').checked, action: $('sp-act').value };
+  }
+  function render() {
+    const o = read();
+    $('sp-gv').textContent = size(o.sizeBytes); $('sp-fv').textContent = o.files.toLocaleString(); $('sp-xv').textContent = o.executors; $('sp-cv').textContent = o.cores + ' (' + o.executors * o.cores + ' slots)'; $('sp-dv').textContent = size(o.dimBytes);
+    const r = plan(o);
+    $('sp-stages').innerHTML = r.stages.map((s, i) => (i ? '<span class="arrow">→</span>' : '') + '<div class="stg' + (s.aux ? ' job' : '') + '"><h4>Stage ' + i + ' <small>' + s.tasks.toLocaleString() + ' tasks · ' + s.waves + ' wave' + (s.waves > 1 ? 's' : '') + '</small></h4><b>' + s.name + '</b><ul>' + s.ops.map(x => '<li>' + x + '</li>').join('') + '</ul><div class="io">' + (s.inBytes ? 'read ' + size(s.inBytes) + ' ' : '') + (s.shuffleRead ? 'shuffle read ' + size(s.shuffleRead) + ' ' : '') + (s.shuffleWrite ? 'shuffle write ' + size(s.shuffleWrite) : '') + ' · ~' + dur(s.seconds) + '</div></div>').join('');
+    $('sp-kpis').innerHTML = [
+      ['Jobs / stages / tasks', r.jobs.length + ' / ' + r.stages.length + ' / ' + r.tasks.toLocaleString(), '', r.jobs.map(j => j.why).join('; ')],
+      ['Shuffle written', size(r.shuffleTotal), r.shuffleTotal > 100 * GB ? 'bad' : r.shuffleTotal > 10 * GB ? 'meh' : 'good', r.broadcast ? 'join broadcast: no join shuffle' : o.join ? 'both join sides shuffled' : ''],
+      ['Rough duration', dur(r.seconds), r.seconds > 1800 ? 'bad' : r.seconds > 300 ? 'meh' : 'good', r.slots + ' slots'],
+      [o.action === 'write' ? 'Output files' : 'Result to driver', o.action === 'write' ? r.outFiles.toLocaleString() : size(r.resultBytes), (o.action === 'write' && r.outFileMB < 16 && r.outFiles > 20) || r.collectFail ? 'bad' : 'good', o.action === 'write' ? '~' + r.outFileMB.toFixed(1) + ' MB each' : r.collectFail ? 'exceeds maxResultSize (1 GB)' : 'fits in the driver']].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('sp-plan').textContent = planText(o, r);
+    const notes = r.notes.slice();
+    if (r.collectFail) notes.push('collect() would pull ' + size(r.resultBytes) + ' into the driver and fail with “Total size of serialized results … is bigger than spark.driver.maxResultSize”. Write to storage instead.');
+    if (o.files > r.scanTasks * 4) notes.push(o.files.toLocaleString() + ' small files are packed into ' + r.scanTasks.toLocaleString() + ' scan tasks, but listing and opening each file still costs time: compact them.');
+    if (!o.aqe && o.sp === 200 && r.shuffleTotal < 2 * GB && (o.group || o.join)) notes.push('Without AQE every shuffle produces 200 tasks even for tiny data: most of the time goes to scheduling overhead, and writes produce 200 small files.');
+    if (r.maxTaskBytes > 2 * GB) notes.push('Some tasks process ' + size(r.maxTaskBytes) + ' each: expect spills or out-of-memory errors. Raise shuffle partitions (or let AQE size them).');
+    if (o.join && !r.broadcast) notes.push('customers (' + size(o.dimBytes) + ') is above the broadcast threshold, so both sides are shuffled and sorted. If it is reasonably small, a broadcast hint avoids shuffling the big orders side.');
+    if (o.order) notes.push('orderBy needs a global sort: an extra job samples the data to choose range boundaries, then a full shuffle. Sort only when the output really needs it.');
+    if (o.rep && o.group) notes.push('repartition(16) after the aggregation adds another shuffle; coalesce(16) would merge partitions without one.');
+    if (o.action === 'write' && r.outFiles > 100 && r.outFileMB < 16) notes.push('Writing ' + r.outFiles + ' files of ~' + r.outFileMB.toFixed(1) + ' MB creates a small files problem for the next reader.');
+    if (!notes.length) notes.push('A lean plan: narrow steps pipelined in each stage and only the shuffles the logic needs.');
+    $('sp-note').innerHTML = notes.join(' ');
+    return r;
+  }
+  ['sp-g', 'sp-f', 'sp-x', 'sp-c', 'sp-d'].forEach(id => { $(id).oninput = render; });
+  ['sp-sp', 'sp-aqe', 'sp-filter', 'sp-with', 'sp-join', 'sp-group', 'sp-rep', 'sp-order', 'sp-act'].forEach(id => { $(id).onchange = render; });
+  render();
+
+  window.__sparkSim = { plan, planText };
+})();
+</script>
+</body>
+</html>

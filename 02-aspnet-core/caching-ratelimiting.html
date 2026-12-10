@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Caching and Rate Limiting in ASP.NET Core</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #059669; --c-soft: #d1fae5; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #022c22; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  svg.chart { width: 100%; height: 170px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; }
+  svg.chart text { font: 11px "Segoe UI", sans-serif; fill: var(--muted); }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: .78rem; color: var(--muted); margin-top: 4px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#059669">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← ASP.NET Core topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🚦 Caching and rate limiting</h1>
+    <p>Part 6 of the ASP.NET Core series. The caching layers of an API (HTTP caching, output caching, IMemoryCache, Redis and HybridCache), cache-aside, invalidation and stampedes, then the rate limiting middleware: fixed window, sliding window, token bucket and concurrency limiters, partitions, and limits across many instances. With a rate limiter simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#layers">1. Caching layers</a>
+    <a href="#output">2. Output caching</a>
+    <a href="#data">3. Data caching &amp; HybridCache</a>
+    <a href="#pitfalls">4. Invalidation &amp; stampedes</a>
+    <a href="#rl">5. Rate limiting middleware</a>
+    <a href="#sim">6. Rate limiter simulator ▶</a>
+    <a href="#distributed">7. Limits across instances</a>
+    <a href="#qa">8. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="layers">
+    <h2>1. Caching layers</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Layer</th><th>What</th><th>Controlled by</th></tr>
+      <tr><td>Browser / CDN / proxy</td><td>Whole HTTP responses</td><td><code>Cache-Control</code>, <code>ETag</code> / <code>If-None-Match</code> (304), <code>Vary</code></td></tr>
+      <tr><td>Response caching middleware</td><td>Responses, following HTTP rules strictly</td><td>Client headers; rarely useful for APIs (a client can bypass it)</td></tr>
+      <tr><td><b>Output caching</b> (.NET 7+)</td><td>Responses on the server</td><td>Server policies, tags for eviction, Redis store (.NET 8+)</td></tr>
+      <tr><td><code>IMemoryCache</code></td><td>Objects in process</td><td>Fast, per instance, lost on restart, needs a size limit</td></tr>
+      <tr><td><code>IDistributedCache</code> (Redis)</td><td>Serialized bytes, shared</td><td>Survives restarts, shared by instances, network hop</td></tr>
+      <tr><td><b>HybridCache</b> (.NET 9+)</td><td>L1 memory + L2 distributed</td><td>Stampede protection, tags, serialization built in</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="output">
+    <h2>2. Output caching</h2>
+<pre>builder.Services.AddOutputCache(o =&gt;
+{
+    o.AddBasePolicy(b =&gt; b.Expire(TimeSpan.FromSeconds(30)));
+    o.AddPolicy("products", b =&gt; b.Expire(TimeSpan.FromMinutes(5)).SetVaryByQuery("page", "category").Tag("products"));
+});
+builder.Services.AddStackExchangeRedisOutputCache(o =&gt; o.Configuration = redisCs);   <span class="kw">// shared across instances</span>
+
+app.UseOutputCache();                                       <span class="kw">// after UseCors / auth middleware</span>
+app.MapGet("/products", GetProducts).CacheOutput("products");
+app.MapPut("/products/{id}", async (…, IOutputCacheStore store, CancellationToken ct) =&gt;
+{ …; await store.EvictByTagAsync("products", ct); });</pre>
+    <ul>
+      <li>By default only GET/HEAD with 200 responses are cached, and <b>not</b> for authenticated requests or responses that set cookies: caching per-user data by mistake leaks it to other users. Vary by user / tenant explicitly if you must.</li>
+      <li>Built-in <b>resource locking</b>: concurrent requests for the same missing entry wait for one to fill it.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="data">
+    <h2>3. Data caching &amp; HybridCache</h2>
+<pre>builder.Services.AddHybridCache(o =&gt; o.DefaultEntryOptions = new() { Expiration = TimeSpan.FromMinutes(10), LocalCacheExpiration = TimeSpan.FromMinutes(1) });
+
+public Task&lt;Product?&gt; GetAsync(int id, CancellationToken ct) =&gt;
+    cache.GetOrCreateAsync($"tenant:{tenant}:product:{id}",                 <span class="kw">// key includes tenant</span>
+        async token =&gt; await db.Products.AsNoTracking().FirstOrDefaultAsync(p =&gt; p.Id == id, token),
+        tags: ["products"], cancellationToken: ct).AsTask();</pre>
+    <ul>
+      <li><b>Cache-aside</b>: read from cache; on a miss load from the source and store. The cache is an optimization: the app must work (slower) when Redis is down, so use timeouts and fall back to the source.</li>
+      <li>Expiration: absolute (bounded staleness) plus optional sliding (keep hot entries). Always bound memory: <code>SizeLimit</code> for IMemoryCache, <code>maxmemory</code> + eviction policy for Redis.</li>
+      <li>Short local TTL + longer distributed TTL keeps instances close to each other while sparing Redis.</li>
+      <li>Serialize compactly (System.Text.Json source gen, MessagePack); large values hurt Redis latency for everyone.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="pitfalls">
+    <h2>4. Invalidation &amp; stampedes</h2>
+    <ul>
+      <li><b>Invalidation</b>: on writes, evict by key or tag; or publish change events (Redis pub/sub, Service Bus) so every instance evicts its L1 copy. Accept bounded staleness where the business allows: it is much simpler.</li>
+      <li><b>Stampede</b> (thundering herd): a hot key expires and hundreds of requests hit the database at once. Fixes: per-key locking / request coalescing (HybridCache and output cache do this), jittered TTLs, early refresh in the background.</li>
+      <li><b>Key design</b>: include everything that changes the result (tenant, culture, version, user if per-user). A missing tenant in the key is a data leak.</li>
+      <li><b>Negative caching</b>: cache "not found" briefly to stop repeated misses for non-existent IDs.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="rl">
+    <h2>5. Rate limiting middleware</h2>
+<pre>builder.Services.AddRateLimiter(o =&gt;
+{
+    o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    o.AddPolicy("per-client", ctx =&gt; RateLimitPartition.GetTokenBucketLimiter(
+        partitionKey: ctx.User.FindFirst("azp")?.Value ?? ctx.Connection.RemoteIpAddress?.ToString() ?? "anon",
+        factory: _ =&gt; new TokenBucketRateLimiterOptions
+        {
+            TokenLimit = 20, TokensPerPeriod = 10, ReplenishmentPeriod = TimeSpan.FromSeconds(1), QueueLimit = 0
+        }));
+    o.OnRejected = (ctx, _) =&gt; { ctx.HttpContext.Response.Headers.RetryAfter = "1"; return ValueTask.CompletedTask; };
+});
+app.UseRateLimiter();                                   <span class="kw">// after UseRouting / auth when partitioning by user</span>
+app.MapGet("/search", Search).RequireRateLimiting("per-client");</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Algorithm</th><th>How</th><th>Good for</th></tr>
+      <tr><td>Fixed window</td><td>N requests per window; counter resets at the boundary</td><td>Simple quotas; allows up to 2N around a boundary</td></tr>
+      <tr><td>Sliding window</td><td>Window split into segments; counts the last full window</td><td>Smoother limits without boundary bursts</td></tr>
+      <tr><td>Token bucket</td><td>Bucket of N tokens refilled at a rate; each request takes one</td><td>Allowing short bursts while capping the average</td></tr>
+      <tr><td>Concurrency</td><td>At most N requests in flight</td><td>Protecting expensive endpoints / downstream resources</td></tr>
+    </table></div>
+    <p>Partition by client (API key, client ID, user, tenant), falling back to IP. Return <b>429</b> with <code>Retry-After</code>. A <code>QueueLimit</code> above zero makes requests wait instead of failing, adding latency. A global limiter (<code>GlobalLimiter</code>) protects the whole instance.</p>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="sim">
+    <h2>6. Rate limiter simulator ▶</h2>
+    <p class="lead">One client sends requests to an API with several instances behind a round-robin load balancer. Each instance has its own in-memory limiter, configured for “10 requests per second”. 5 seconds of traffic, bars per 100 ms.</p>
+    <div class="form">
+      <label><span>Algorithm</span><select id="rl-a"><option value="fixed" selected>Fixed window (10 per 1 s)</option><option value="sliding">Sliding window (10 per 1 s, 4 segments)</option><option value="token">Token bucket (20 tokens, +10/s)</option><option value="conc">Concurrency (10 in flight)</option></select></label>
+      <label><span>Traffic</span><select id="rl-t"><option value="edge" selected>Burst around each window boundary</option><option value="steady">Steady stream</option><option value="spike">One spike of 40 at 2 s</option></select></label>
+      <label><span>Client rate (steady) <b id="rl-rv"></b></span><input type="range" id="rl-r" min="2" max="60" step="1" value="15"></label>
+      <label><span>Instances <b id="rl-nv"></b></span><input type="range" id="rl-n" min="1" max="6" step="1" value="1"></label>
+      <label><span>Request duration (concurrency) <b id="rl-dv"></b></span><input type="range" id="rl-d" min="50" max="3000" step="50" value="400"></label>
+    </div>
+    <svg class="chart" id="rl-chart" viewBox="0 0 600 170" preserveAspectRatio="none"></svg>
+    <div class="legend"><span><i style="background:#16a34a"></i>accepted</span><span><i style="background:#dc2626"></i>rejected (429)</span></div>
+    <div class="kpis" id="rl-kpis"></div>
+    <div class="callout info" id="rl-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="distributed">
+    <h2>7. Limits across instances</h2>
+    <ul>
+      <li>The built-in limiters are <b>in memory, per instance</b>. With 6 pods, "10 per second" really means up to 60 per second, and it changes when autoscaling adds pods.</li>
+      <li>Options: divide the limit by the instance count (approximate, breaks when scaling); a distributed limiter on <b>Redis</b> (atomic Lua script or <code>INCR</code> + <code>EXPIRE</code>, e.g. RedisRateLimiting library); or enforce quotas at the <b>gateway</b> (Azure API Management <code>rate-limit-by-key</code> / <code>quota-by-key</code>, AWS API Gateway usage plans, Front Door / WAF rate rules).</li>
+      <li>Common design: coarse per-client quotas at the gateway, plus per-instance concurrency limits that protect each pod and its dependencies.</li>
+      <li>Rate limiting protects you; clients should also back off (retry with jitter after 429, honoring <code>Retry-After</code>).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Interview Q&amp;A</h2>
+    <details><summary>Output caching vs response caching vs IMemoryCache vs Redis?</summary>Response caching follows HTTP cache headers, so clients control it; it’s mostly for public content. Output caching is server-controlled response caching with policies, tags, eviction and stampede protection, optionally stored in Redis. IMemoryCache stores objects in one process: fastest, but per instance. Redis (IDistributedCache) is shared and survives restarts at the cost of a network hop. HybridCache combines memory and Redis with stampede protection.</details>
+    <details><summary>What is a cache stampede and how do you prevent it?</summary>When a popular entry expires, many concurrent requests miss and all hit the database. Prevent with request coalescing / per-key locks so one caller refreshes while others wait (HybridCache, output cache do it), jitter on TTLs, refreshing before expiry, and serving stale data while refreshing.</details>
+    <details><summary>Fixed window vs sliding window vs token bucket?</summary>Fixed window counts per discrete window and lets up to double the limit through around a boundary. Sliding window counts over the last window using segments, smoothing that. Token bucket allows bursts up to the bucket size while enforcing an average refill rate. Concurrency limiting caps in-flight requests rather than rate.</details>
+    <details><summary>Your rate limit is 100/min per client but clients get 300/min. Why?</summary>The ASP.NET Core rate limiter is in memory per instance and there are three instances behind a load balancer. Enforce it centrally: at the API gateway (APIM rate-limit-by-key) or with a Redis-backed limiter, or divide per instance as an approximation.</details>
+    <details><summary>What do you put in a cache key?</summary>Everything that changes the result: entity ID, tenant, user if data is per user, culture, API version, query parameters, and a schema version so a deployment with a new shape doesn’t read old entries. Missing the tenant or user in the key leaks data between customers.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  function arrivals(kind, rate) {
+    const a = [];
+    if (kind === 'steady') { for (let t = 0; t < 5000; t += 1000 / rate) a.push(t); }
+    else if (kind === 'spike') { for (let t = 0; t < 5000; t += 250) a.push(t); for (let i = 0; i < 40; i++) a.push(2000 + i * 5); }
+    else { for (let w = 1; w <= 4; w++) for (let i = 0; i < 10; i++) { a.push(w * 1000 - 100 + i * 9); a.push(w * 1000 + 5 + i * 9); } }
+    return a.sort((x, y) => x - y);
+  }
+  function limiter(algo, dur) {
+    if (algo === 'fixed') { let win = -1, n = 0; return t => { const w = Math.floor(t / 1000); if (w !== win) { win = w; n = 0; } return n < 10 ? (n++, true) : false; }; }
+    if (algo === 'sliding') { const seg = {}; return t => { const s = Math.floor(t / 250); let c = 0; for (let k = s - 3; k <= s; k++) c += seg[k] || 0; if (c >= 10) return false; seg[s] = (seg[s] || 0) + 1; return true; }; }
+    if (algo === 'token') { let tokens = 20, last = 0; return t => { tokens = Math.min(20, tokens + Math.floor(t / 1000) * 10 - Math.floor(last / 1000) * 10); last = t; if (tokens >= 1) { tokens--; return true; } return false; }; }
+    const ends = []; return t => { while (ends.length && ends[0] <= t) ends.shift(); if (ends.length >= 10) return false; ends.push(t + dur); ends.sort((x, y) => x - y); return true; };
+  }
+  function simulate(o) {
+    const arr = arrivals(o.traffic, o.rate), lims = Array.from({ length: o.inst }, () => limiter(o.algo, o.dur));
+    const bins = Array.from({ length: 50 }, () => [0, 0]), acc = [];
+    arr.forEach((t, i) => { const ok = lims[i % o.inst](t); bins[Math.min(49, Math.floor(t / 100))][ok ? 0 : 1]++; if (ok) acc.push(t); });
+    let maxWin = 0; for (let i = 0, j = 0; i < acc.length; i++) { while (acc[i] - acc[j] >= 1000) j++; maxWin = Math.max(maxWin, i - j + 1); }
+    return { sent: arr.length, accepted: acc.length, rejected: arr.length - acc.length, maxWin, bins };
+  }
+  function draw(r) {
+    const W = 600, H = 170, P = 24, bw = (W - 2 * P) / 50, mx = Math.max(4, ...r.bins.map(b => b[0] + b[1]));
+    let h = '';
+    r.bins.forEach((b, i) => {
+      const x = P + i * bw, ha = b[0] / mx * (H - 34), hr = b[1] / mx * (H - 34);
+      h += '<rect x="' + (x + 1).toFixed(1) + '" y="' + (H - 18 - ha).toFixed(1) + '" width="' + (bw - 2).toFixed(1) + '" height="' + ha.toFixed(1) + '" fill="#16a34a"/>';
+      h += '<rect x="' + (x + 1).toFixed(1) + '" y="' + (H - 18 - ha - hr).toFixed(1) + '" width="' + (bw - 2).toFixed(1) + '" height="' + hr.toFixed(1) + '" fill="#dc2626"/>';
+    });
+    for (let s = 0; s <= 5; s++) h += '<line x1="' + (P + s * 10 * bw) + '" y1="8" x2="' + (P + s * 10 * bw) + '" y2="' + (H - 18) + '" stroke="currentColor" opacity=".15"/><text x="' + (P + s * 10 * bw - 6) + '" y="' + (H - 4) + '">' + s + 's</text>';
+    h += '<text x="2" y="14">' + mx + '</text>';
+    $('rl-chart').innerHTML = h;
+  }
+  function render() {
+    const o = { algo: $('rl-a').value, traffic: $('rl-t').value, rate: +$('rl-r').value, inst: +$('rl-n').value, dur: +$('rl-d').value };
+    $('rl-rv').textContent = o.rate + '/s'; $('rl-nv').textContent = o.inst; $('rl-dv').textContent = o.dur + ' ms';
+    const r = simulate(o); draw(r);
+    const intended = 10;
+    $('rl-kpis').innerHTML = [['Sent', r.sent, '', 'in 5 s'], ['Accepted', r.accepted, '', Math.round(r.accepted / 5) + '/s on average'], ['Rejected (429)', r.rejected, r.rejected ? 'meh' : 'good', Math.round(r.rejected / Math.max(1, r.sent) * 100) + '%'], ['Max in any 1 s', r.maxWin, r.maxWin > intended * 1.5 ? 'bad' : r.maxWin > intended ? 'meh' : 'good', 'intended limit: ' + intended]]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('rl-note').innerHTML = o.inst > 1 && r.maxWin > intended * 1.5 ? 'Each of the ' + o.inst + ' instances enforces its own limit, so the client gets up to ' + r.maxWin + ' requests through in one second instead of 10. Enforce per-client limits at the gateway or with Redis.' :
+      o.algo === 'fixed' && o.traffic === 'edge' ? 'Fixed windows reset at the boundary: 10 requests just before and 10 just after pass, so ' + r.maxWin + ' requests land within one second. Sliding windows close this gap.' :
+      o.algo === 'sliding' ? 'The sliding window counts the last four 250 ms segments, so the burst after the boundary is rejected: never more than 10 in any second (per instance).' :
+      o.algo === 'token' ? 'The bucket starts full (20 tokens), so an initial burst of 20 passes, then the refill rate of 10/s caps the average. Bursts are allowed by design.' :
+      'The concurrency limiter doesn’t care about rate, only about requests in flight: with ' + o.dur + ' ms requests it allows about ' + Math.round(10 * 1000 / o.dur) + ' requests per second per instance.';
+    return r;
+  }
+  ['rl-r', 'rl-n', 'rl-d'].forEach(id => { $(id).oninput = render; });
+  ['rl-a', 'rl-t'].forEach(id => { $(id).onchange = render; });
+  render();
+
+  window.__rlSim = { simulate };
+})();
+</script>
+</body>
+</html>

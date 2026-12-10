@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EF Core in Production: Tracking, N+1, Performance, Concurrency</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #4338ca; --c-soft: #e0e7ff; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #1e1b4b; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .form .chk { flex-direction: row; align-items: center; gap: 6px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .sql { font-family: Consolas, monospace; font-size: .8rem; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; max-height: 170px; overflow: auto; white-space: pre-wrap; }
+  .tl { display: grid; gap: 4px; margin: 10px 0; font-size: .86rem; }
+  .tl div { display: grid; grid-template-columns: 70px 1fr; gap: 10px; padding: 5px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); }
+  .tl div b { font-family: Consolas, monospace; }
+  .tl div.a { border-left: 4px solid #2563eb; } .tl div.b { border-left: 4px solid #db2777; } .tl div.x { border-left: 4px solid var(--bad); background: var(--c-soft); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#4338ca">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← .NET / C# topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🗃️ EF Core in production: tracking, N+1, performance and concurrency</h1>
+    <p>Part 11 of the .NET / C# series. DbContext lifetime and change tracking, loading related data without N+1 or cartesian explosions, projections, compiled queries, pooling and bulk updates, optimistic concurrency with row versions, migrations, and why a query that is fast on your laptop is slow in production. With a query-shape simulator and a concurrency simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#context">1. DbContext &amp; change tracking</a>
+    <a href="#tracking">2. Tracking vs no-tracking</a>
+    <a href="#loading">3. Loading related data</a>
+    <a href="#sim">4. Query shape simulator ▶</a>
+    <a href="#perf">5. Query performance toolkit</a>
+    <a href="#concurrency">6. Optimistic concurrency ▶</a>
+    <a href="#migrations">7. Migrations, transactions, resilience</a>
+    <a href="#prod">8. Fast locally, slow in prod</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="context">
+    <h2>1. DbContext &amp; change tracking</h2>
+    <ul>
+      <li>A <code>DbContext</code> is a <b>unit of work</b>: it opens connections on demand, tracks loaded entities, and turns changes into SQL on <code>SaveChanges</code> (in one transaction).</li>
+      <li>It is <b>not thread-safe</b> and meant to be short-lived: registered as <b>Scoped</b> in ASP.NET Core (one per request). Never make it a singleton or share it between parallel tasks ("A second operation was started on this context instance" is the error). In background services, create a scope or use <code>IDbContextFactory&lt;T&gt;</code>.</li>
+      <li>The change tracker keeps a snapshot of original values for each tracked entity; <code>DetectChanges</code> compares them on save. Thousands of tracked entities make every <code>SaveChanges</code> and many queries slower.</li>
+      <li><b>Identity resolution</b>: within a context, a row with a given key is materialized once; querying it again returns the same instance.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="tracking">
+    <h2>2. Tracking vs no-tracking</h2>
+<pre>var dto = await db.Orders.AsNoTracking().Where(o =&gt; o.Id == id).Select(o =&gt; new OrderDto(o.Id, o.Total)).FirstOrDefaultAsync(ct);
+
+var order = await db.Orders.FirstAsync(o =&gt; o.Id == id, ct);   <span class="kw">// tracked: going to change it</span>
+order.Status = OrderStatus.Shipped;
+await db.SaveChangesAsync(ct);                                   <span class="kw">// UPDATE Orders SET Status = @p0 WHERE Id = @p1</span></pre>
+    <ul>
+      <li>Read-only queries: <code>AsNoTracking()</code> (or set <code>QueryTrackingBehavior.NoTracking</code> on read contexts). Faster and less memory. <code>AsNoTrackingWithIdentityResolution()</code> if you need de-duplicated instances.</li>
+      <li>Projections with <code>Select</code> into DTOs are not tracked at all and fetch only the needed columns: the best default for API reads.</li>
+      <li>Updates of disconnected entities: <code>db.Update(entity)</code> marks every column modified; prefer load-modify-save, or <code>ExecuteUpdateAsync</code> for set-based changes.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="loading">
+    <h2>3. Loading related data</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Strategy</th><th>SQL</th><th>Risk</th></tr>
+      <tr><td>Lazy loading (proxies)</td><td>One query per navigation access</td><td><b>N+1</b>: a loop over 500 orders touching <code>o.Items</code> runs 501 queries</td></tr>
+      <tr><td><code>Include</code> / <code>ThenInclude</code></td><td>One query with JOINs</td><td><b>Cartesian explosion</b> with two or more collection includes: rows = orders × items × payments</td></tr>
+      <tr><td><code>Include</code> + <code>AsSplitQuery()</code></td><td>One query per included collection</td><td>More round trips; no consistent snapshot without a transaction</td></tr>
+      <tr><td><code>Select</code> projection</td><td>One query, only the columns needed; aggregates in SQL</td><td>Not tracked (usually what you want for reads)</td></tr>
+      <tr><td>Explicit loading</td><td><code>db.Entry(o).Collection(x =&gt; x.Items).LoadAsync()</code></td><td>N+1 again if called in a loop</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="sim">
+    <h2>4. Query shape simulator ▶</h2>
+    <p class="lead">An API returns orders with their line items and payments. Pick a loading strategy and compare your laptop with production. Row sizes and costs are rough estimates.</p>
+    <div class="form">
+      <label><span>Orders returned <b id="ef-nv"></b></span><input type="range" id="ef-n" min="1" max="2000" step="1" value="200"></label>
+      <label><span>Items per order <b id="ef-mv"></b></span><input type="range" id="ef-m" min="0" max="50" step="1" value="8"></label>
+      <label><span>Payments per order <b id="ef-pv"></b></span><input type="range" id="ef-p" min="0" max="10" step="1" value="2"></label>
+      <label><span>Strategy</span><select id="ef-s"><option value="lazy">Lazy loading (loop touches navigations)</option><option value="include" selected>Include(Items).Include(Payments)</option><option value="split">Include … AsSplitQuery()</option><option value="project">Select projection into DTO</option></select></label>
+      <label><span>Production database</span><select id="ef-env"><option value="zone">Azure SQL, same region (1.5 ms RTT)</option><option value="region">Other region (35 ms RTT)</option></select></label>
+      <label class="chk"><input type="checkbox" id="ef-t" checked> <span>Tracking on (no AsNoTracking)</span></label>
+    </div>
+    <div class="kpis" id="ef-kpis"></div>
+    <div class="sql" id="ef-sql"></div>
+    <div class="callout info" id="ef-note"></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="perf">
+    <h2>5. Query performance toolkit</h2>
+<pre><span class="kw">// see the SQL</span>
+var sql = query.ToQueryString();
+optionsBuilder.LogTo(Console.WriteLine, LogLevel.Information).EnableSensitiveDataLogging(); <span class="kw">// dev only</span>
+
+<span class="kw">// set-based writes without loading entities (EF Core 7+)</span>
+await db.Products.Where(p =&gt; p.CategoryId == id).ExecuteUpdateAsync(s =&gt; s.SetProperty(p =&gt; p.Price, p =&gt; p.Price * 1.1m), ct);
+await db.Sessions.Where(s =&gt; s.ExpiresAt &lt; now).ExecuteDeleteAsync(ct);
+
+<span class="kw">// compiled query: skip LINQ translation on every call</span>
+private static readonly Func&lt;AppDb, int, Task&lt;Order?&gt;&gt; ById =
+    EF.CompileAsyncQuery((AppDb db, int id) =&gt; db.Orders.FirstOrDefault(o =&gt; o.Id == id));
+
+builder.Services.AddDbContextPool&lt;AppDb&gt;(o =&gt; o.UseSqlServer(cs));   <span class="kw">// reuse context instances</span></pre>
+    <ul>
+      <li><b>Indexes</b> on filter, join and sort columns are the biggest win; check the actual execution plan, not just the LINQ.</li>
+      <li><b>Filter and page in SQL</b>: <code>Where</code>, <code>OrderBy</code>, <code>Skip/Take</code> (or keyset paging) before materializing. A <code>ToList()</code> too early or an untranslatable method pulls whole tables (IQueryable vs IEnumerable, LINQ lesson).</li>
+      <li><b>Compiled queries</b> and <b>context pooling</b> cut CPU per request for very hot, simple queries. EF caches translated queries already, so measure first.</li>
+      <li><b>Batching</b>: <code>SaveChanges</code> batches inserts and updates into few round trips; <code>AddRange</code> 10,000 entities is fine, but bulk-load millions with <code>SqlBulkCopy</code> or a bulk library.</li>
+      <li><b>Parameterization</b>: EF parameterizes values, so plans are reused. Beware parameter sniffing (a plan compiled for a rare value) and <code>Contains</code> on large lists (EF 8 sends them as JSON / OPENJSON).</li>
+      <li><b>Raw SQL</b> when needed: <code>FromSql($"…{id}")</code> stays parameterized; <code>SqlQuery&lt;T&gt;</code> for unmapped types. Never concatenate user input.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="concurrency">
+    <h2>6. Optimistic concurrency ▶</h2>
+<pre>public class Product
+{
+    public int Id { get; set; }
+    public decimal Price { get; set; }
+    public int Stock { get; set; }
+    [Timestamp] public byte[] RowVersion { get; set; } = default!;   <span class="kw">// SQL Server rowversion, changed on every update</span>
+}
+<span class="kw">// UPDATE Products SET Price = @p0 WHERE Id = @p1 AND RowVersion = @p2;  0 rows → DbUpdateConcurrencyException</span></pre>
+    <p class="lead">Two users open the same product (Price 10, Stock 3) and save. Choose the edits and the strategy.</p>
+    <div class="form">
+      <label><span>User A sets</span><select id="cc-a"><option value="price12" selected>Price = 12</option><option value="stock2">Stock = 2 (sold one, read-modify-write)</option></select></label>
+      <label><span>User B sets</span><select id="cc-b"><option value="price15" selected>Price = 15</option><option value="stock2">Stock = 2 (sold one, read-modify-write)</option><option value="stock9">Stock = 9 (restock)</option></select></label>
+      <label><span>Strategy</span><select id="cc-s"><option value="none">No concurrency token</option><option value="store">RowVersion, store wins (reload, tell user)</option><option value="client" selected>RowVersion, client wins (retry with fresh token)</option><option value="atomic">Atomic SQL (ExecuteUpdate Stock - 1)</option></select></label>
+    </div>
+    <div class="tl" id="cc-tl"></div>
+    <div class="kpis" id="cc-kpis"></div>
+    <div class="callout info" id="cc-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="migrations">
+    <h2>7. Migrations, transactions, resilience</h2>
+    <ul>
+      <li><b>Migrations</b>: generate with <code>dotnet ef migrations add</code>, review the SQL (<code>dotnet ef migrations script --idempotent</code>), and apply from the pipeline with a <b>migration bundle</b> (<code>efbundle</code>) before the new version rolls out. Don’t call <code>Database.Migrate()</code> at startup when several instances start at once.</li>
+      <li>Zero-downtime changes are <b>expand / contract</b>: add the nullable column, deploy code that writes both, backfill, switch reads, then drop the old column in a later release.</li>
+      <li><b>Transactions</b>: <code>SaveChanges</code> is atomic on its own. Use <code>BeginTransactionAsync</code> for several saves, or a <code>TransactionScope</code> with care (async flow option). Cross-service consistency needs the outbox pattern, not distributed transactions (microservices course).</li>
+      <li><b>Transient faults</b>: <code>UseSqlServer(cs, o =&gt; o.EnableRetryOnFailure())</code>. With retries enabled, wrap manual transactions in <code>db.Database.CreateExecutionStrategy().ExecuteAsync(…)</code> so the whole unit is retried.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="prod">
+    <h2>8. Fast locally, slow in prod</h2>
+    <ol>
+      <li><b>Round trips × latency</b>: N+1 or split queries cost 0.2 ms each locally and 1.5–35 ms in the cloud (simulator above).</li>
+      <li><b>Data volume</b>: 100 rows locally, 5 million in prod. A missing index or a scan only shows up with real data; test with production-like volumes.</li>
+      <li><b>Different plans</b>: parameter sniffing, outdated statistics, different compatibility level. Compare the actual execution plans; check Query Store.</li>
+      <li><b>Client-side work</b>: a premature <code>AsEnumerable()</code> / <code>ToList()</code> streams the table over the network.</li>
+      <li><b>Contention</b>: locks from other workloads, connection pool exhaustion (max 100 per connection string by default) under concurrency, DTU / vCore limits.</li>
+      <li><b>Find it</b>: OpenTelemetry / Application Insights dependency traces show query count and duration per request; log slow queries with an <code>IDbCommandInterceptor</code>.</li>
+    </ol>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>What is the N+1 problem and how do you fix it in EF Core?</summary>Loading a list with one query and then running one more query per item for related data, typically through lazy loading or explicit loading in a loop. Fix with Include (or AsSplitQuery for several collections) or, best for reads, a Select projection that fetches exactly the needed data in one query. Detect it by logging SQL or looking at query counts per request in traces.</details>
+    <details><summary>Single query vs split query?</summary>A single query with JOINs is one round trip and a consistent snapshot, but with several collection includes the rows multiply (cartesian explosion) and duplicate parent data. Split queries run one query per collection: more round trips but far fewer rows. Use split for multiple or large collections, single for references and small collections.</details>
+    <details><summary>Why should DbContext be scoped, and what if you need it in a singleton or background service?</summary>It is not thread-safe and accumulates tracked entities, so it should live for one unit of work. A singleton or hosted service should create a scope per unit of work (IServiceScopeFactory) or use IDbContextFactory to create short-lived contexts. Injecting it directly into a singleton is a captive dependency.</details>
+    <details><summary>How does optimistic concurrency work in EF Core?</summary>A concurrency token (rowversion or a property marked IsConcurrencyToken) is included in the WHERE clause of UPDATE and DELETE. If another user changed the row, zero rows are affected and EF throws DbUpdateConcurrencyException. You catch it and decide: reload and tell the user (store wins), overwrite with fresh original values (client wins), or merge. For counters, use an atomic UPDATE instead.</details>
+    <details><summary>How do you make bulk updates efficient?</summary>Don’t load entities to change them one by one: use ExecuteUpdate / ExecuteDelete (EF 7+) for set-based SQL, SaveChanges batching for moderate numbers of entities, and SqlBulkCopy or a bulk extension for large imports. Disable tracking for read-heavy parts.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 4. Query shape ---------- */
+  const ENV = { local: { rtt: 0.2, mbps: 500 }, zone: { rtt: 1.5, mbps: 120 }, region: { rtt: 35, mbps: 40 } };
+  const SZ = { o: 220, i: 110, p: 90, dto: 60 };
+  function shape(o) {
+    const N = o.n, M = o.m, P = o.p;
+    let queries, rows, bytes, entities;
+    if (o.s === 'lazy') { queries = 1 + 2 * N; rows = N + N * M + N * P; bytes = N * SZ.o + N * M * SZ.i + N * P * SZ.p; entities = rows; }
+    else if (o.s === 'include') { const per = Math.max(1, M) * Math.max(1, P); queries = 1; rows = N * per; bytes = rows * (SZ.o + SZ.i + SZ.p); entities = N + N * M + N * P; }
+    else if (o.s === 'split') { queries = 3; rows = N + N * M + N * P; bytes = N * SZ.o + N * M * (SZ.i + 8) + N * P * (SZ.p + 8); entities = rows; }
+    else { queries = 1; rows = N; bytes = N * SZ.dto + N * Math.min(M, 50) * 24; entities = 0; }
+    const trackUs = o.s === 'project' ? 0 : entities * (o.track ? 2.0 : 0.7);     // materialize + track
+    const serverMs = queries * 0.08 + rows * 0.0015;
+    const time = e => queries * e.rtt + bytes / (e.mbps * 1000) + serverMs + trackUs / 1000;
+    return { queries, rows, bytes, entities, local: time(ENV.local), prod: time(ENV[o.env]), dupFactor: o.s === 'include' ? rows / Math.max(1, N + N * M + N * P) : 1 };
+  }
+  const fmtMs = v => v >= 1000 ? (v / 1000).toFixed(2) + ' s' : v >= 10 ? Math.round(v) + ' ms' : v.toFixed(1) + ' ms';
+  const fmtB = b => b >= 1e6 ? (b / 1e6).toFixed(1) + ' MB' : b >= 1e3 ? (b / 1e3).toFixed(0) + ' KB' : b + ' B';
+  const SQL = {
+    lazy: 'SELECT … FROM Orders WHERE …\nSELECT … FROM OrderItems WHERE OrderId = @p0\nSELECT … FROM Payments WHERE OrderId = @p0\nSELECT … FROM OrderItems WHERE OrderId = @p1\nSELECT … FROM Payments WHERE OrderId = @p1\n… (repeated for every order)',
+    include: 'SELECT o.*, i.*, p.*\nFROM Orders o\nLEFT JOIN OrderItems i ON i.OrderId = o.Id\nLEFT JOIN Payments p ON p.OrderId = o.Id\nWHERE …\nORDER BY o.Id, i.Id, p.Id',
+    split: 'SELECT o.* FROM Orders o WHERE … ORDER BY o.Id\nSELECT i.*, o.Id FROM Orders o JOIN OrderItems i ON i.OrderId = o.Id WHERE … ORDER BY o.Id\nSELECT p.*, o.Id FROM Orders o JOIN Payments p ON p.OrderId = o.Id WHERE … ORDER BY o.Id',
+    project: 'SELECT o.Id, o.Number, o.Total,\n  (SELECT COUNT(*) FROM OrderItems i WHERE i.OrderId = o.Id) AS ItemCount,\n  (SELECT SUM(p.Amount) FROM Payments p WHERE p.OrderId = o.Id) AS Paid\nFROM Orders o WHERE …'
+  };
+  function renderEf() {
+    const o = { n: +$('ef-n').value, m: +$('ef-m').value, p: +$('ef-p').value, s: $('ef-s').value, env: $('ef-env').value, track: $('ef-t').checked };
+    $('ef-nv').textContent = o.n; $('ef-mv').textContent = o.m; $('ef-pv').textContent = o.p;
+    const r = shape(o);
+    $('ef-kpis').innerHTML = [['SQL queries', r.queries, r.queries > 20 ? 'bad' : r.queries > 3 ? 'meh' : 'good', 'round trips'], ['Rows returned', r.rows.toLocaleString(), r.dupFactor > 3 ? 'bad' : 'good', r.dupFactor > 1.05 ? r.dupFactor.toFixed(1) + '× duplication' : 'no duplication'], ['On your laptop', fmtMs(r.local), r.local > 500 ? 'bad' : r.local > 100 ? 'meh' : 'good', 'DB on localhost'], ['In production', fmtMs(r.prod), r.prod > 1000 ? 'bad' : r.prod > 200 ? 'meh' : 'good', fmtB(r.bytes) + ' over the network']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('ef-sql').textContent = SQL[o.s];
+    const ratio = r.prod / Math.max(r.local, 0.01);
+    $('ef-note').innerHTML = o.s === 'lazy' ? r.queries + ' queries: tolerable at ' + fmtMs(r.local) + ' locally, ' + fmtMs(r.prod) + ' in production (' + ratio.toFixed(0) + '× slower) because every round trip pays network latency. This is the classic “fine locally, slow in prod” N+1.' :
+      o.s === 'include' && r.dupFactor > 3 ? 'Two collection includes multiply rows: each order comes back ' + (Math.max(1, o.m) * Math.max(1, o.p)) + ' times. EF Core warns about this; add <code>AsSplitQuery()</code> or project.' :
+      o.s === 'split' ? 'Three round trips with no duplicated rows. Good for several collections; wrap in a transaction (or accept small inconsistencies) if data changes between queries.' :
+      o.s === 'project' ? 'Only the columns the API returns, aggregates computed in SQL, nothing tracked: the cheapest read. Use it for list endpoints.' :
+      'One query; duplication is low here. ' + (o.track ? 'For a read-only endpoint add AsNoTracking to save the tracking work.' : '');
+    return r;
+  }
+  ['ef-n', 'ef-m', 'ef-p'].forEach(id => { $(id).oninput = renderEf; });
+  ['ef-s', 'ef-env', 'ef-t'].forEach(id => { $(id).onchange = renderEf; });
+  renderEf();
+
+  /* ---------- 6. Concurrency ---------- */
+  const EDIT = { price12: { f: 'Price', v: 12 }, price15: { f: 'Price', v: 15 }, stock2: { f: 'Stock', v: 2, dec: true }, stock9: { f: 'Stock', v: 9 } };
+  function concurrency(a, b, s) {
+    const db = { Price: 10, Stock: 3, ver: 1 }, ev = [];
+    const A = EDIT[a], B = EDIT[b];
+    ev.push(['a', 'A reads', 'Price 10, Stock 3, RowVersion 1']);
+    ev.push(['b', 'B reads', 'Price 10, Stock 3, RowVersion 1']);
+    const apply = (who, e) => {
+      if (s === 'atomic' && e.dec) { db.Stock -= 1; db.ver++; ev.push([who, who + ' saves', 'UPDATE … SET Stock = Stock - 1 → Stock ' + db.Stock]); return; }
+      if (s === 'none' || who === 'A') { db[e.f] = e.v; db.ver++; ev.push([who, who + ' saves', 'UPDATE … SET ' + e.f + ' = ' + e.v + (s === 'none' ? '' : ' WHERE RowVersion = 1') + ' → 1 row']); return; }
+      ev.push(['x', 'B saves', 'UPDATE … SET ' + e.f + ' = ' + e.v + ' WHERE RowVersion = 1 → 0 rows → DbUpdateConcurrencyException']);
+      if (s === 'store') { ev.push(['b', 'B reloads', 'Price ' + db.Price + ', Stock ' + db.Stock + ': B’s change discarded, user asked to redo']); return 'discarded'; }
+      ev.push(['b', 'B retries', 'original values = database values (RowVersion ' + db.ver + '), keeps ' + e.f + ' = ' + e.v]);
+      db[e.f] = e.v; db.ver++; ev.push(['b', 'B saves', 'UPDATE … SET ' + e.f + ' = ' + e.v + ' WHERE RowVersion = ' + (db.ver - 1) + ' → 1 row']);
+    };
+    apply('A', A); const bRes = apply('B', B);
+    // what a fully serial execution would give
+    const serial = { Price: 10, Stock: 3 };
+    [A, B].forEach(e => { if (e.dec) serial.Stock -= 1; else serial[e.f] = e.v; });
+    const lost = [];
+    if (A.dec && B.dec && db.Stock !== serial.Stock && bRes !== 'discarded') lost.push('one sale (stock should be ' + serial.Stock + ')');
+    if (A.f === B.f && !A.dec && !B.dec && s === 'none') lost.push('A’s price, silently');
+    if (bRes === 'discarded') lost.push('none silently (B must redo)');
+    return { db, ev, lost, serial };
+  }
+  function renderCc() {
+    let a = $('cc-a').value; const b = $('cc-b').value, s = $('cc-s').value;
+    const r = concurrency(a, b, s);
+    $('cc-tl').innerHTML = r.ev.map(e => '<div class="' + e[0].toLowerCase() + '"><b>' + e[1] + '</b><span>' + e[2] + '</span></div>').join('');
+    const silent = r.lost.length && !/none silently/.test(r.lost[0]);
+    $('cc-kpis').innerHTML = [['Final Price', r.db.Price, '', ''], ['Final Stock', r.db.Stock, '', 'serial result: ' + r.serial.Stock], ['Lost update', silent ? 'YES' : 'no', silent ? 'bad' : 'good', r.lost.join('; ') || 'both changes applied'], ['Round trips', r.ev.filter(e => /saves|retries|reloads/.test(e[1])).length, '', 'saves + reloads']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('cc-note').innerHTML = s === 'none' ? 'Without a token, EF only writes changed columns, so edits to different fields both survive; edits to the same field are last-write-wins, and read-modify-write counters lose updates.' :
+      s === 'store' ? 'The database version is kept and B is told to redo. Safe and simple; best for human edits of the same record.' :
+      s === 'atomic' ? 'For counters, skip read-modify-write: let the database compute <code>Stock = Stock - 1</code> (add <code>WHERE Stock &gt; 0</code> to prevent overselling). No exceptions, no lost sales.' :
+      'Client wins retries with fresh original values. Fine when B’s intent does not depend on what it read; wrong for “I read 3, I sell one, so 2”: that intent must be recomputed or done atomically.';
+    return r;
+  }
+  ['cc-a', 'cc-b', 'cc-s'].forEach(id => { $(id).onchange = renderCc; });
+  renderCc();
+
+  window.__efSim = { shape, concurrency };
+})();
+</script>
+</body>
+</html>

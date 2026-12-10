@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Design a News Feed</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #4f46e5; --c-soft: #e0e7ff; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #1e1b4b; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .path { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; font-size: .84rem; }
+  .path span { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); text-align: center; }
+  .path span small { display: block; color: var(--muted); font-size: .72rem; }
+  .path i { color: var(--muted); font-style: normal; }
+  .feeds { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 10px 0; }
+  .feeds h4 { margin: 0 0 6px; font-size: .9rem; }
+  .post { border: 1px solid var(--border); border-radius: 10px; padding: 7px 10px; background: var(--card); margin-bottom: 6px; font-size: .84rem; }
+  .post b { display: flex; justify-content: space-between; gap: 8px; }
+  .post b small { font: 600 .76rem Consolas, monospace; color: var(--c); }
+  .post span { color: var(--muted); font-size: .76rem; }
+  .post .mv { font-size: .72rem; font-weight: 700; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } .feeds { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#4f46e5">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>📰 Design a news feed</h1>
+    <p>Part 17 of the System Design series. The home timeline of a social network: requirements and estimates, data model for posts and the follow graph, fan-out on write vs fan-out on read and the hybrid that handles celebrities, the publish and read paths, ranking, pagination, counters and the failure modes of a cache-heavy system. With a fan-out strategy simulator on a realistic follower distribution and a feed ranking playground</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#req">1. Requirements &amp; estimates</a>
+    <a href="#api">2. API</a>
+    <a href="#data">3. Data model</a>
+    <a href="#fanout">4. Fan-out: write, read or hybrid</a>
+    <a href="#fsim">5. Fan-out simulator ▶</a>
+    <a href="#paths">6. Publish and read paths</a>
+    <a href="#rank">7. Ranking ▶</a>
+    <a href="#page">8. Pagination &amp; consistency</a>
+    <a href="#counters">9. Likes, counters &amp; hot posts</a>
+    <a href="#cache">10. Caching layers &amp; failure modes</a>
+    <a href="#clouds">11. Azure &amp; AWS reference</a>
+    <a href="#incidents">12. Real-world incidents</a>
+    <a href="#qa">13. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="req">
+    <h2>1. Requirements &amp; estimates</h2>
+    <div class="two">
+      <div>
+        <h3>Functional</h3>
+        <ul>
+          <li>Users create posts (text, images, video links).</li>
+          <li>Users follow other users (asymmetric, like X / Instagram; symmetric friendships work the same way).</li>
+          <li><b>Home feed</b>: posts from people you follow, newest or ranked, infinite scroll.</li>
+          <li>Likes, comments and their counts shown on posts.</li>
+          <li><i>Out of scope</i>: search, ads, recommendations from non-followed accounts (mention as extensions).</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Non-functional &amp; numbers</h3>
+        <ul>
+          <li>300M DAU, average 200 follows, heavy-tailed: some accounts have 100M+ followers.</li>
+          <li>Each user posts ~1 per day → ~3,500 posts/s average, 10k+ peak.</li>
+          <li>Each user opens the feed ~10 times a day → ~35k feed loads/s, 100k+ peak.</li>
+          <li>Feed load p99 &lt; 200 ms; new posts visible to followers within seconds (eventual consistency is fine); your own post visible to you immediately.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="api">
+    <h2>2. API</h2>
+<pre>POST   /v1/posts                 { "text": "…", "mediaIds": ["m_1"] }  → 201 { "postId": "1876…" }   <span class="kw">(Snowflake ID: time-ordered)</span>
+GET    /v1/feed?limit=20&amp;cursor=…  → 200 { "items": [ { post, author, counts, viewerHasLiked } ], "nextCursor": "…" }
+POST   /v1/users/{id}/follow      DELETE /v1/users/{id}/follow
+POST   /v1/posts/{id}/likes       DELETE /v1/posts/{id}/likes</pre>
+    <p>The cursor encodes the position (last score + post ID for ranked feeds, or the last post ID for chronological), never an offset.</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="data">
+    <h2>3. Data model</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Data</th><th>Store</th><th>Key design</th></tr>
+      <tr><td><b>Posts</b></td><td>Wide-column / document store (Cassandra, Cosmos DB, DynamoDB) or sharded MySQL</td><td>Partition by post ID (lookup) and an author index: <code>(author_id) → post_id DESC</code> for profile pages and pull fan-out</td></tr>
+      <tr><td><b>Follow graph</b></td><td>Two tables, or a graph store (TAO at Meta is a cache over sharded MySQL)</td><td><code>followers(user_id) → follower_id</code> for fan-out on write; <code>following(user_id) → followee_id</code> for fan-out on read. Both directions, written together</td></tr>
+      <tr><td><b>Home timelines</b></td><td>Redis sorted sets / lists, or a timeline service</td><td><code>timeline:{user}</code> → last ~800 post IDs with scores; only IDs, not content</td></tr>
+      <tr><td><b>Counters</b></td><td>Separate counter service / Redis + periodic flush</td><td>Sharded per post for hot posts (section 9)</td></tr>
+      <tr><td><b>Media</b></td><td>Object storage + CDN</td><td>See the blob storage lesson</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="fanout">
+    <h2>4. Fan-out: write, read or hybrid</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Approach</th><th>On post</th><th>On feed load</th><th>Good</th><th>Bad</th></tr>
+      <tr><td><b>Fan-out on write</b> (push)</td><td>Insert the post ID into every follower's timeline</td><td>Read one precomputed list</td><td>Very fast reads; simple ranking over a small candidate set</td><td>Celebrity posts = millions of writes; wasted work for inactive followers; slow delivery for big accounts</td></tr>
+      <tr><td><b>Fan-out on read</b> (pull)</td><td>Just store the post</td><td>Query recent posts of everyone you follow and merge</td><td>Cheap writes; always fresh; no wasted work</td><td>Expensive reads: hundreds of queries per load; hard to meet latency at scale</td></tr>
+      <tr><td><b>Hybrid</b></td><td>Push for normal accounts; skip accounts above a follower threshold</td><td>Read the timeline + pull recent posts from the few celebrities you follow, merge</td><td>Bounded write amplification and bounded read fan-in</td><td>Two code paths; threshold tuning</td></tr>
+    </table></div>
+    <div class="callout info">Also skip <b>inactive followers</b>: don't push into timelines of users who haven't logged in for 30 days; rebuild their timeline by pulling when they return. That alone removes a large share of fan-out writes.</div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="fsim">
+    <h2>5. Fan-out simulator ▶</h2>
+    <p class="lead">Follower counts follow a power law: most accounts have a few hundred followers, a few have tens of millions. The simulator draws a realistic distribution with the given average and skew, then computes the load of each strategy.</p>
+    <div class="form">
+      <label><span>Daily active users <b id="fs-uv"></b></span><input type="range" id="fs-u" min="6" max="9" step="0.1" value="8.5"></label>
+      <label><span>Average follows per user <b id="fs-kv"></b></span><input type="range" id="fs-k" min="20" max="1000" step="10" value="200"></label>
+      <label><span>Skew (lower = more celebrities) <b id="fs-av"></b></span><input type="range" id="fs-a" min="1.1" max="2.5" step="0.05" value="1.3"></label>
+      <label><span>Posts per user per day <b id="fs-pv"></b></span><input type="range" id="fs-p" min="0.1" max="5" step="0.1" value="1"></label>
+      <label><span>Feed loads per user per day <b id="fs-lv"></b></span><input type="range" id="fs-l" min="1" max="50" step="1" value="10"></label>
+      <label><span>Celebrity threshold (followers) <b id="fs-tv"></b></span><input type="range" id="fs-t" min="3" max="7" step="0.1" value="5"></label>
+      <label><span>Fan-out workers, timeline inserts/s <b id="fs-wv"></b></span><input type="range" id="fs-w" min="5" max="7" step="0.1" value="6"></label>
+    </div>
+    <div class="kpis" id="fs-kpis"></div>
+    <div class="tablewrap"><table id="fs-table"></table></div>
+    <div class="callout info" id="fs-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="paths">
+    <h2>6. Publish and read paths</h2>
+    <h3>Publish</h3>
+    <div class="path">
+      <span>Client</span><i>→</i>
+      <span>Post service<small>validate, store post, ID</small></span><i>→</i>
+      <span>Event stream<small>PostCreated</small></span><i>→</i>
+      <span>Fan-out workers<small>page through followers</small></span><i>→</i>
+      <span>Timeline cache<small>ZADD + trim to 800</small></span>
+    </div>
+    <ul>
+      <li>The post write returns as soon as the post is stored; fan-out is asynchronous. Followers' feeds update within seconds.</li>
+      <li>Workers page through followers in batches of ~1,000, skip inactive users and those who muted the author, and pipeline Redis writes.</li>
+      <li>Other consumers of <code>PostCreated</code>: search indexing, notifications ("X posted for the first time in a while"), moderation, analytics.</li>
+    </ul>
+    <h3>Read</h3>
+    <div class="path">
+      <span>Client</span><i>→</i>
+      <span>Feed service</span><i>→</i>
+      <span>Timeline IDs<small>+ celebrity posts pulled</small></span><i>→</i>
+      <span>Filter<small>deleted, blocked, muted, seen</small></span><i>→</i>
+      <span>Rank</span><i>→</i>
+      <span>Hydrate<small>multi-get posts, authors, counts</small></span><i>→</i>
+      <span>Page + cursor</span>
+    </div>
+    <div class="callout warn"><b>Hydration is the hidden cost.</b> A page of 20 items needs 20 posts, ~20 authors, 20 sets of counts and "did I like it" flags: batch everything into multi-gets against caches (post cache, user cache, counter cache), never one query per item.</div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="rank">
+    <h2>7. Ranking ▶</h2>
+    <p class="lead">Chronological feeds are simple and predictable; ranked feeds show what the user is most likely to care about. Production rankers are ML models over hundreds of features, in two stages: candidate generation (timeline + extra sources, ~500–1,000 items), then scoring and re-ranking with diversity rules. Here's the same idea with a hand-tuned formula: move the weights and watch the order change.</p>
+    <div class="form">
+      <label><span>Freshness half-life <b id="rk-hv"></b></span><input type="range" id="rk-h" min="1" max="48" step="1" value="6"></label>
+      <label><span>Weight: affinity to author <b id="rk-av"></b></span><input type="range" id="rk-a" min="0" max="3" step="0.1" value="1.5"></label>
+      <label><span>Weight: engagement <b id="rk-ev"></b></span><input type="range" id="rk-e" min="0" max="3" step="0.1" value="1"></label>
+      <label><span>Weight: has media <b id="rk-mv"></b></span><input type="range" id="rk-m" min="0" max="2" step="0.1" value="0.3"></label>
+      <label><span>Diversity: penalty for repeated author <b id="rk-dv"></b></span><input type="range" id="rk-d" min="0" max="0.9" step="0.05" value="0.5"></label>
+    </div>
+    <div class="feeds"><div><h4>Chronological</h4><div id="rk-chrono"></div></div><div><h4>Ranked</h4><div id="rk-ranked"></div></div></div>
+    <p class="simnote">score = (w<sub>aff</sub>·affinity + w<sub>eng</sub>·log(1+engagement)/log(1+max) + w<sub>media</sub>·media) × 0.5<sup>age / half-life</sup>, then each further post from an author already shown is multiplied by (1 − penalty).</p>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="page">
+    <h2>8. Pagination &amp; consistency</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Cursor pagination</b>: <code>score &lt; last_score OR (score = last_score AND id &lt; last_id)</code>. Offsets break when new posts arrive while scrolling (duplicates and skips).</li>
+          <li><b>Ranked feeds</b> are usually computed per session: rank a candidate set once, cache it under a session key, and page through it; "new posts" appear as a pill at the top instead of reshuffling what the user is reading.</li>
+          <li><b>Your own post</b>: merge the user's recent posts into their own feed at read time (read-your-writes) instead of waiting for fan-out.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Deletes, edits, blocks</b>: don't try to remove IDs from millions of timelines synchronously; filter at read time (deleted flag in the post cache, block list per viewer), and clean up lazily.</li>
+          <li><b>Unfollow</b>: filter by the current follow set at read time; fan-out workers check it too.</li>
+          <li><b>Privacy changes</b> (account goes private) must be enforced at read time for the same reason.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="counters">
+    <h2>9. Likes, counters &amp; hot posts</h2>
+    <ul>
+      <li><b>Likes are two things</b>: the relationship (user liked post: needed for "you liked this" and unlike) in a table partitioned by post or user, and the <b>count</b> shown to everyone.</li>
+      <li><b>Hot counters</b>: a viral post receives thousands of likes per second; a single row is a hotspot. Use sharded counters (N sub-counters, sum on read, cached), or increment in Redis and flush to the database periodically.</li>
+      <li><b>Approximate is fine</b>: "1.2M likes" doesn't need to be exact or instantly consistent; the user's own like must show immediately (client-side optimistic update).</li>
+      <li><b>Hot posts</b> in caches: replicate hot keys across cache shards or keep a small in-process cache in the feed service to avoid one Redis shard melting.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="cache">
+    <h2>10. Caching layers &amp; failure modes</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Cache</th><th>Contents</th><th>If it fails</th></tr>
+      <tr><td>Timeline cache</td><td>Post IDs per active user</td><td>Fall back to pull for affected users (expensive): rebuild gradually, rate-limited, and serve a degraded "recent from top followees" feed meanwhile</td></tr>
+      <tr><td>Post / user cache</td><td>Hydration data</td><td>Database load explodes: request coalescing, stale-while-revalidate, warm standby replicas of the cache</td></tr>
+      <tr><td>Counter cache</td><td>Like / comment counts</td><td>Show cached or hidden counts; never block the feed on counts</td></tr>
+      <tr><td>Ranked session cache</td><td>Ranked candidate list per session</td><td>Recompute or fall back to chronological</td></tr>
+    </table></div>
+    <div class="callout warn"><b>Graceful degradation order</b>: drop ranking (chronological), drop counts, drop celebrity merge, serve stale timelines, and only then fail. A feed that shows something is far better than an error page.</div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="clouds">
+    <h2>11. Azure &amp; AWS reference</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Component</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Posts, follows, likes</td><td>Cosmos DB (or Azure Database for PostgreSQL with Citus)</td><td>DynamoDB / Keyspaces (or Aurora sharded)</td></tr>
+      <tr><td>Timelines and caches</td><td>Azure Managed Redis (clustered)</td><td>ElastiCache for Redis / Valkey</td></tr>
+      <tr><td>Post events and fan-out</td><td>Event Hubs (Kafka API) + Container Apps / AKS workers</td><td>MSK / Kinesis + ECS / EKS workers</td></tr>
+      <tr><td>Ranking models</td><td>Azure Machine Learning online endpoints</td><td>SageMaker endpoints</td></tr>
+      <tr><td>Media</td><td>Blob Storage + Front Door</td><td>S3 + CloudFront</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="incidents">
+    <h2>12. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>Fan-out queue hours behind after a celebrity post</td><td>Pure fan-out on write; one post meant 80M timeline inserts ahead of everyone else's posts</td><td>Hybrid: pull for celebrities; separate fan-out queues by follower count</td></tr>
+      <tr><td>Feed latency 10× after a Redis failover</td><td>Replica promoted cold; every request fell back to pull and hydration from the database</td><td>Replicated cache with warm replicas, rate-limited rebuilds, degraded feed mode</td></tr>
+      <tr><td>Deleted posts kept appearing in feeds</td><td>Delete only removed the post row in one region; feeds hydrated from a stale cache</td><td>Tombstones propagated through caches; filter deleted at read time</td></tr>
+      <tr><td>Blocked user's posts still visible</td><td>Block applied to future fan-out only, not existing timelines</td><td>Apply block lists at read time</td></tr>
+      <tr><td>Database CPU spike every time a post went viral</td><td>Like count incremented on the post row in the main table</td><td>Sharded counters in a separate store, batched flushes</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="qa">
+    <h2>13. Interview Q&amp;A</h2>
+    <details><summary>Fan-out on write or on read?</summary>Hybrid. Push post IDs into followers' precomputed timelines for normal accounts (cheap reads, which dominate), but not for accounts above a follower threshold (say 100k–1M) whose posts are pulled and merged at read time. Skip inactive followers during fan-out and rebuild their timelines on return. This bounds both the write amplification per post and the number of pulls per feed load.</details>
+    <details><summary>What do you store in the timeline cache?</summary>Only post IDs (and maybe a score and author ID), capped at a few hundred to a thousand per user, for active users only. Content is hydrated at read time from post and user caches, so edits, deletes and counts are always current and the timeline cache stays small: ~800 × 16 bytes ≈ 13 KB per user.</details>
+    <details><summary>How do you rank the feed?</summary>Two stages. Candidate generation gathers ~500–1,000 posts (timeline, celebrity pulls, maybe recommendations). A ranking model scores each with features like author affinity, predicted engagement, freshness, content type and the user's recent behaviour; then re-ranking applies business rules: diversity (don't show five posts by one author in a row), freshness boosts, integrity demotions, ads insertion. Evaluate offline and with A/B tests on long-term metrics, not just clicks.</details>
+    <details><summary>How do you make a new post appear immediately for its author?</summary>Read-your-writes at the feed service: merge the author's own recent posts (from the post store or a small per-user cache) into their feed response, rather than waiting for asynchronous fan-out. Clients can also insert the post optimistically.</details>
+    <details><summary>How do you handle someone with 100 million followers?</summary>Don't fan out their posts. Followers pull them at read time: each follower follows only a handful of such accounts, so the read cost is a few extra cached queries ("recent posts by author X" is one hot, highly cacheable list). Notifications for big accounts go through a separate, throttled pipeline.</details>
+    <details><summary>What happens if the timeline cache is lost?</summary>The system must degrade rather than stampede the database: rebuild timelines lazily on each user's next request, using pull from followees' recent posts with rate limiting and request coalescing; meanwhile serve a simpler feed. Run the cache replicated across zones so a node loss promotes a warm replica.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const big = v => v >= 1e9 ? (v / 1e9).toFixed(1) + 'B' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(v >= 1e4 ? 0 : 1) + 'k' : v.toFixed(v < 10 ? 1 : 0);
+  const dur = s => s >= 3600 ? (s / 3600).toFixed(1) + ' h' : s >= 60 ? (s / 60).toFixed(1) + ' min' : s.toFixed(s < 10 ? 1 : 0) + ' s';
+  const bytes = b => b >= 1e12 ? (b / 1e12).toFixed(1) + ' TB' : b >= 1e9 ? (b / 1e9).toFixed(0) + ' GB' : (b / 1e6).toFixed(0) + ' MB';
+
+  /* ---------- 5. Fan-out simulator ---------- */
+  function followerDist(U, K, alpha) {
+    // weighted quantile grid: uniform body + log-spaced tail out to the single largest account (q = 1 - 1/U)
+    const xmin = K * (alpha - 1) / alpha, q = [], w = [];
+    const M = 20000; for (let i = 0; i < M; i++) { q.push((i + 0.5) / M * 0.99); w.push(0.99 / M); }
+    const top = Math.log10(U), steps = 600;
+    let prev = 0.99;
+    for (let j = 1; j <= steps; j++) { const e = 2 + (top - 2) * j / steps, qq = 1 - Math.pow(10, -e); q.push((prev + qq) / 2); w.push(qq - prev); prev = qq; }
+    const raw = q.map(x => Math.min(U, xmin * Math.pow(1 - x, -1 / alpha)));
+    let mean = 0, tw = 0; raw.forEach((v, i) => { mean += v * w[i]; tw += w[i]; }); mean /= tw;
+    const scale = K / mean, f = raw.map(v => Math.min(U, v * scale));
+    const quant = p => Math.min(U, xmin * Math.pow(1 - p, -1 / alpha) * scale);
+    return { f, w: w.map(x => x / tw), quant, max: Math.min(U, xmin * Math.pow(U, 1 / alpha) * scale) };
+  }
+  function fanout(o) {
+    const d = followerDist(o.U, o.K, o.alpha);
+    let sumAll = 0, sumBelow = 0, celebs = 0;
+    d.f.forEach((v, i) => { sumAll += v * d.w[i]; if (v < o.thr) sumBelow += v * d.w[i]; else celebs += d.w[i]; });
+    const meanF = sumAll, meanBelow = sumBelow, celebEdgeShare = 1 - sumBelow / sumAll;
+    const postsPerSec = o.U * o.posts / 86400, loadsPerSec = o.U * o.loads / 86400, maxF = d.max;
+    const celebsFollowed = o.K * celebEdgeShare;
+    const S = [
+      { id: 'push', name: 'Fan-out on write', writes: postsPerSec * meanF, perLoad: 1, maxFan: maxF, mem: o.U * 800 * 16 },
+      { id: 'pull', name: 'Fan-out on read', writes: 0, perLoad: o.K, maxFan: 0, mem: 0 },
+      { id: 'hybrid', name: 'Hybrid (pull above threshold)', writes: postsPerSec * meanBelow, perLoad: 1 + celebsFollowed, maxFan: Math.min(maxF, o.thr), mem: o.U * 800 * 16 }
+    ];
+    S.forEach(s => { s.readQps = loadsPerSec * s.perLoad; s.maxFanTime = s.maxFan / o.workers; });
+    return { S, meanF, maxF, p50: d.quant(0.5), p99: d.quant(0.99), p9999: d.quant(0.9999), celebShare: celebs, celebEdgeShare, celebsFollowed, postsPerSec, loadsPerSec };
+  }
+  function renderFs() {
+    const o = { U: Math.round(Math.pow(10, +$('fs-u').value)), K: +$('fs-k').value, alpha: +$('fs-a').value, posts: +$('fs-p').value, loads: +$('fs-l').value, thr: Math.round(Math.pow(10, +$('fs-t').value)), workers: Math.round(Math.pow(10, +$('fs-w').value)) };
+    $('fs-uv').textContent = big(o.U); $('fs-kv').textContent = o.K; $('fs-av').textContent = o.alpha.toFixed(2); $('fs-pv').textContent = o.posts; $('fs-lv').textContent = o.loads; $('fs-tv').textContent = big(o.thr); $('fs-wv').textContent = big(o.workers) + '/s';
+    const r = fanout(o);
+    $('fs-kpis').innerHTML = [
+      ['Median followers', big(r.p50), '', 'mean ' + big(r.meanF)],
+      ['Top 1% / top 0.01%', big(r.p99) + ' / ' + big(r.p9999), '', 'largest account ≈ ' + big(r.maxF)],
+      ['Accounts above threshold', (r.celebShare * 100).toFixed(r.celebShare < 0.001 ? 3 : 2) + '%', '', 'but ' + Math.round(r.celebEdgeShare * 100) + '% of all follow edges'],
+      ['Posts / feed loads per second', big(r.postsPerSec) + ' / ' + big(r.loadsPerSec), '', 'average, multiply by ~3 for peak']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const minW = Math.min(...r.S.filter(s => s.writes > 0).map(s => s.writes));
+    $('fs-table').innerHTML = '<tr><th>Strategy</th><th>Timeline writes/s</th><th>Lookups per feed load</th><th>Read queries/s</th><th>Biggest single fan-out</th><th>Timeline cache</th></tr>' +
+      r.S.map(s => '<tr><td><b>' + s.name + '</b></td><td class="' + (s.writes === 0 ? 'good' : s.writes > minW * 3 ? 'bad' : 'meh') + '">' + big(s.writes) + '</td><td class="' + (s.perLoad <= 3 ? 'good' : s.perLoad <= 20 ? 'meh' : 'bad') + '">' + s.perLoad.toFixed(s.perLoad < 10 ? 1 : 0) + '</td><td>' + big(s.readQps) + '</td><td class="' + (s.maxFanTime > 600 ? 'bad' : s.maxFanTime > 30 ? 'meh' : 'good') + '">' + (s.maxFan ? big(s.maxFan) + ' inserts, ' + dur(s.maxFanTime) : '—') + '</td><td>' + (s.mem ? bytes(s.mem) : '—') + '</td></tr>').join('');
+    const h = r.S[2], p = r.S[0];
+    $('fs-note').innerHTML = 'Only ' + (r.celebShare * 100).toFixed(r.celebShare < 0.001 ? 3 : 2) + '% of accounts are above ' + big(o.thr) + ' followers, yet they hold ' + Math.round(r.celebEdgeShare * 100) + '% of follow edges. Hybrid cuts timeline writes from ' + big(p.writes) + '/s to ' + big(h.writes) + '/s and caps the worst fan-out at ' + dur(h.maxFanTime) + ' (pure push: ' + dur(p.maxFanTime) + ' for one post), while each feed load pulls only ~' + (h.perLoad - 1).toFixed(1) + ' celebrity lists. Pure pull would need ' + o.K + ' lookups per load. Not modelled: skipping inactive followers, which cuts push writes further.';
+    return r;
+  }
+  ['fs-u', 'fs-k', 'fs-a', 'fs-p', 'fs-l', 'fs-t', 'fs-w'].forEach(id => { $(id).oninput = renderFs; $(id).onchange = renderFs; });
+  renderFs();
+
+  /* ---------- 7. Ranking ---------- */
+  const POSTS = [
+    { id: 1, author: 'Priya (close friend)', text: 'We got engaged! 💍', age: 20, aff: 0.95, eng: 900, media: 1 },
+    { id: 2, author: 'Tech News Daily', text: 'Cloud outage hits several services', age: 0.5, aff: 0.2, eng: 4000, media: 0 },
+    { id: 3, author: 'Tech News Daily', text: 'New phone announced', age: 1, aff: 0.2, eng: 2500, media: 1 },
+    { id: 4, author: 'Tech News Daily', text: 'Five tips for better passwords', age: 2, aff: 0.2, eng: 300, media: 0 },
+    { id: 5, author: 'Sam (coworker)', text: 'Slides from today’s architecture talk', age: 3, aff: 0.6, eng: 40, media: 1 },
+    { id: 6, author: 'Celebrity chef', text: 'My 10-minute pasta', age: 5, aff: 0.4, eng: 50000, media: 1 },
+    { id: 7, author: 'Mum', text: 'Photos from the garden', age: 30, aff: 0.9, eng: 12, media: 1 },
+    { id: 8, author: 'Local running club', text: 'Sunday 10k route changed', age: 8, aff: 0.5, eng: 25, media: 0 }
+  ];
+  function rank(w) {
+    const maxE = Math.log1p(Math.max(...POSTS.map(p => p.eng)));
+    const base = POSTS.map(p => {
+      const parts = { aff: w.aff * p.aff, eng: w.eng * Math.log1p(p.eng) / maxE, media: w.media * p.media };
+      const decay = Math.pow(0.5, p.age / w.half);
+      return { p, parts, decay, raw: (parts.aff + parts.eng + parts.media) * decay };
+    });
+    const out = [], seen = {}, pool = base.slice();
+    while (pool.length) {
+      pool.forEach(x => { x.score = x.raw * Math.pow(1 - w.div, seen[x.p.author] || 0); });
+      pool.sort((a, b) => b.score - a.score);
+      const pick = pool.shift(); seen[pick.p.author] = (seen[pick.p.author] || 0) + 1; out.push(pick);
+    }
+    return out;
+  }
+  const ageS = h => h < 1 ? Math.round(h * 60) + ' min ago' : Math.round(h) + ' h ago';
+  function renderRk() {
+    const w = { half: +$('rk-h').value, aff: +$('rk-a').value, eng: +$('rk-e').value, media: +$('rk-m').value, div: +$('rk-d').value };
+    $('rk-hv').textContent = w.half + ' h'; $('rk-av').textContent = w.aff.toFixed(1); $('rk-ev').textContent = w.eng.toFixed(1); $('rk-mv').textContent = w.media.toFixed(1); $('rk-dv').textContent = Math.round(w.div * 100) + '%';
+    const chrono = POSTS.slice().sort((a, b) => a.age - b.age), ranked = rank(w);
+    const cpos = {}; chrono.forEach((p, i) => cpos[p.id] = i);
+    const card = (p, extra) => '<div class="post"><b><span>' + p.author + '</span>' + (extra || '') + '</b>' + p.text + '<br><span>' + ageS(p.age) + ' · affinity ' + p.aff + ' · ' + big(p.eng) + ' engagements' + (p.media ? ' · 📷' : '') + '</span></div>';
+    $('rk-chrono').innerHTML = chrono.map(p => card(p)).join('');
+    $('rk-ranked').innerHTML = ranked.map((x, i) => { const mv = cpos[x.p.id] - i; return card(x.p, '<small>' + x.score.toFixed(2) + ' <span class="mv" style="color:' + (mv > 0 ? 'var(--ok)' : mv < 0 ? 'var(--bad)' : 'var(--muted)') + '">' + (mv > 0 ? '▲' + mv : mv < 0 ? '▼' + (-mv) : '=') + '</span></small>'); }).join('');
+    return ranked;
+  }
+  ['rk-h', 'rk-a', 'rk-e', 'rk-m', 'rk-d'].forEach(id => { $(id).oninput = renderRk; $(id).onchange = renderRk; });
+  renderRk();
+
+  window.__feedSim = { followerDist, fanout, rank, POSTS };
+})();
+</script>
+</body>
+</html>

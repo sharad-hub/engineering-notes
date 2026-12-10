@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Azure Networking: VNets, NSGs, Private Endpoints and DNS (and AWS VPC)</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0891b2; --c-soft: #cffafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #164e63; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .form .chk { flex-direction: row; align-items: center; gap: 6px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  table.rules td { font: .82rem Consolas, monospace; }
+  table.rules tr.hit td { background: var(--c-soft); font-weight: 700; }
+  table.rules tr.off td { opacity: .4; }
+  table.rules input[type=number] { width: 70px; font: inherit; padding: 2px 4px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); color: var(--text); }
+  .verdict { border: 2px solid var(--border); border-radius: 10px; padding: 10px 12px; margin: 10px 0; font-size: .92rem; }
+  .verdict.good { border-color: var(--ok); } .verdict.bad { border-color: var(--bad); } .verdict.meh { border-color: var(--warn); }
+  .dns { font: .82rem/1.7 Consolas, monospace; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; white-space: pre-wrap; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#0891b2">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure Cloud topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🕸️ Networking: VNets, NSGs, private endpoints and DNS</h1>
+    <p>Part 2 of the Azure &amp; AWS Cloud series. Address planning, subnets and NSGs, routing through a firewall, hub-and-spoke with peering, service endpoints vs private endpoints, private DNS (the part everyone gets wrong), inbound and outbound for PaaS, and the AWS VPC equivalents. With a CIDR sizer, an NSG rule evaluator and a private endpoint DNS resolver</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#vnet">1. VNets, subnets, addressing ▶</a>
+    <a href="#nsg">2. NSGs</a>
+    <a href="#nsgsim">3. NSG evaluator ▶</a>
+    <a href="#hub">4. Hub-spoke, routing, firewall</a>
+    <a href="#private">5. Private endpoints vs service endpoints</a>
+    <a href="#dnssim">6. Private DNS resolver ▶</a>
+    <a href="#paas">7. PaaS inbound &amp; outbound</a>
+    <a href="#aws">8. The AWS side: VPC</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="vnet">
+    <h2>1. VNets, subnets, addressing ▶</h2>
+    <ul>
+      <li>A <b>VNet</b> is a private address space in one region and subscription (<code>10.1.0.0/16</code>), split into <b>subnets</b>. Traffic within a VNet is routed by default.</li>
+      <li>Plan non-overlapping ranges across all VNets, regions and on-premises from day one: overlapping ranges can’t be peered or connected by VPN, and re-addressing later is painful.</li>
+      <li>Some services need <b>dedicated or delegated subnets</b>: GatewaySubnet, AzureFirewallSubnet, AzureBastionSubnet, App Service VNet integration, Container Apps environments, AKS node (and with Azure CNI, pod) subnets.</li>
+      <li>Azure reserves <b>5 addresses</b> per subnet (network, gateway, 2 for DNS, broadcast). AWS also reserves 5.</li>
+    </ul>
+    <div class="form">
+      <label><span>Subnet size <b id="cd-pv"></b></span><input type="range" id="cd-p" min="16" max="29" step="1" value="24"></label>
+      <label><span>AKS nodes in this subnet <b id="cd-nv"></b></span><input type="range" id="cd-n" min="0" max="100" step="1" value="10"></label>
+      <label><span>Max pods per node <b id="cd-mv"></b></span><input type="range" id="cd-m" min="10" max="250" step="10" value="30"></label>
+      <label><span>AKS network model</span><select id="cd-cni"><option value="overlay" selected>Azure CNI Overlay (pods use a separate range)</option><option value="flat">Azure CNI (pods take VNet IPs)</option></select></label>
+    </div>
+    <div class="kpis" id="cd-kpis"></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="nsg">
+    <h2>2. NSGs</h2>
+    <ul>
+      <li>A <b>Network Security Group</b> is a stateful layer-4 firewall attached to a subnet and/or a NIC. Rules have a priority (100–4096, lower first), direction, source, destination, port, protocol and allow/deny; the <b>first matching rule wins</b>.</li>
+      <li><b>Default rules</b> (priority 65000+) allow traffic within the VNet (the <code>VirtualNetwork</code> tag includes peered VNets and on-premises prefixes), allow Azure Load Balancer probes, and deny everything else inbound; outbound to the internet is allowed by default.</li>
+      <li><b>Service tags</b> (<code>AzureFrontDoor.Backend</code>, <code>Storage.WestEurope</code>, <code>AzureMonitor</code>) and <b>application security groups</b> keep rules readable without IP lists.</li>
+      <li>Stateful: allowing inbound 443 also allows the responses. With NSGs on both subnet and NIC, traffic must pass both.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="nsgsim">
+    <h2>3. NSG evaluator ▶</h2>
+    <p class="lead">Inbound rules of the web subnet. Toggle rules, change priorities, then send a packet.</p>
+    <div class="tablewrap"><table class="rules" id="ns-t"></table></div>
+    <div class="form">
+      <label>Source<select id="ns-s"><option value="internet">Internet 203.0.113.7</option><option value="afd" selected>Front Door backend (AzureFrontDoor.Backend)</option><option value="vnet">App subnet 10.1.2.4 (VirtualNetwork)</option><option value="onprem">On-premises 192.168.10.5 via VPN (VirtualNetwork)</option><option value="lb">Azure Load Balancer probe 168.63.129.16</option></select></label>
+      <label>Destination port<select id="ns-p"><option>443</option><option>8080</option><option>3389</option><option>22</option></select></label>
+    </div>
+    <div class="verdict" id="ns-v"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="hub">
+    <h2>4. Hub-spoke, routing, firewall</h2>
+<pre class="dns">                on-premises
+                    │ ExpressRoute / VPN
+          ┌─────── HUB VNet 10.0.0.0/16 ───────┐
+          │ VPN/ER gateway · Azure Firewall     │
+          │ Bastion · DNS Private Resolver      │
+          └──────┬───────────────────┬──────────┘
+          peering│                   │peering
+     SPOKE orders 10.1.0.0/16   SPOKE payments 10.2.0.0/16</pre>
+    <ul>
+      <li><b>Peering</b> connects VNets over the Microsoft backbone (also across regions). It is <b>not transitive</b>: spoke A can’t reach spoke B through the hub unless traffic is routed via a firewall/NVA in the hub.</li>
+      <li><b>User-defined routes</b> (route tables) send <code>0.0.0.0/0</code> and spoke-to-spoke traffic to the Azure Firewall private IP for inspection and egress filtering. "Use remote gateway" lets spokes use the hub’s VPN/ExpressRoute.</li>
+      <li><b>Azure Virtual WAN</b> is the managed version of this topology for many branches and regions.</li>
+      <li>Typical guardrail: policies that forbid public IPs in spokes; all ingress through Front Door / Application Gateway with WAF, all egress through the firewall.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="private">
+    <h2>5. Private endpoints vs service endpoints</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Service endpoint</th><th>Private endpoint (Private Link)</th></tr>
+      <tr><td>What</td><td>Your subnet reaches the service’s <b>public</b> endpoint over the backbone, identified by subnet</td><td>A NIC with a <b>private IP</b> in your subnet mapped to one resource</td></tr>
+      <tr><td>Service firewall</td><td>"Allow from subnet X"</td><td>Public network access can be fully disabled</td></tr>
+      <tr><td>On-premises / peered access</td><td>No</td><td>Yes, via VPN/ExpressRoute and peering</td></tr>
+      <tr><td>Data exfiltration</td><td>Reaches any account of that service (unless endpoint policies)</td><td>Only the mapped resource</td></tr>
+      <tr><td>DNS</td><td>No change</td><td><b>Needs private DNS</b> so the name resolves to the private IP</td></tr>
+      <tr><td>Cost</td><td>Free</td><td>Per endpoint hour + per GB</td></tr>
+    </table></div>
+    <p>With a private endpoint, <code>stordersprod.blob.core.windows.net</code> becomes a CNAME to <code>stordersprod.privatelink.blob.core.windows.net</code>. Clients that can see the <b>private DNS zone</b> <code>privatelink.blob.core.windows.net</code> get the private IP; everyone else gets the public IP, which fails if public access is disabled. Keep the original hostname in connection strings (TLS certificates are for it).</p>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="dnssim">
+    <h2>6. Private DNS resolver ▶</h2>
+    <p class="lead">A storage account has a private endpoint in the orders spoke. Choose the client and the DNS setup, and follow the name resolution.</p>
+    <div class="form">
+      <label>Client<select id="dn-c"><option value="spoke" selected>VM / AKS pod in the orders spoke</option><option value="otherspoke">App in the payments spoke</option><option value="onprem">Server on-premises (via ExpressRoute)</option><option value="internet">Laptop on the internet</option></select></label>
+      <label>Private DNS zone linked to<select id="dn-z"><option value="none">no VNet</option><option value="spoke">orders spoke only</option><option value="hub" selected>hub VNet only</option><option value="all">hub and all spokes</option></select></label>
+      <label>Spoke VNets’ DNS servers<select id="dn-s"><option value="azure">Azure-provided (168.63.129.16)</option><option value="hub" selected>Custom: DNS Private Resolver in hub</option></select></label>
+      <label class="chk"><input type="checkbox" id="dn-f"> On-prem DNS forwards blob.core.windows.net to the resolver’s inbound endpoint</label>
+      <label class="chk"><input type="checkbox" id="dn-pub"> Storage public network access enabled</label>
+    </div>
+    <div class="dns" id="dn-out"></div>
+    <div class="verdict" id="dn-v"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="paas">
+    <h2>7. PaaS inbound &amp; outbound</h2>
+    <ul>
+      <li><b>Inbound</b> to App Service / Functions: a private endpoint on the app makes it reachable only from your network (put Front Door Premium or Application Gateway in front for public traffic). Access restrictions limit public inbound by IP or service tag.</li>
+      <li><b>Outbound</b> from App Service / Functions into your VNet: <b>VNet integration</b> (a delegated subnet), so the app can reach private endpoints and on-premises. Inbound and outbound are separate features.</li>
+      <li>Container Apps environments and AKS run inside your VNet (internal or external ingress).</li>
+      <li><b>Egress IPs</b>: a NAT Gateway on the subnet gives a stable outbound IP (allow-listed by partners) and avoids SNAT port exhaustion under many outbound connections.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="aws">
+    <h2>8. The AWS side: VPC</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Azure</th><th>AWS</th><th>Notes</th></tr>
+      <tr><td>VNet / subnet</td><td>VPC / subnet</td><td>AWS subnets are bound to one AZ; Azure subnets span zones</td></tr>
+      <tr><td>NSG (stateful, allow + deny)</td><td>Security group (stateful, allow only) + Network ACL (stateless, allow + deny, per subnet)</td><td>Security groups can reference other security groups</td></tr>
+      <tr><td>Peering / hub with Firewall / Virtual WAN</td><td>VPC peering / Transit Gateway + Network Firewall / Cloud WAN</td><td>Peering is non-transitive in both</td></tr>
+      <tr><td>Private endpoint (Private Link)</td><td>Interface VPC endpoint (PrivateLink)</td><td>AWS can set private DNS on the endpoint automatically within the VPC</td></tr>
+      <tr><td>Service endpoint</td><td>Gateway endpoint (S3, DynamoDB)</td><td>Route-table based, free</td></tr>
+      <tr><td>Private DNS zone + DNS Private Resolver</td><td>Route 53 private hosted zone + Route 53 Resolver endpoints</td><td>Same hybrid DNS pattern</td></tr>
+      <tr><td>NAT Gateway</td><td>NAT Gateway (per AZ)</td><td>AWS charges per GB processed: watch egress cost</td></tr>
+      <tr><td>ExpressRoute / VPN Gateway</td><td>Direct Connect / Site-to-Site VPN</td><td></td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>Private endpoint vs service endpoint?</summary>A service endpoint keeps using the service’s public endpoint but routes from your subnet over the backbone and lets the service firewall allow that subnet; it doesn’t work from on-premises or peered networks and doesn’t restrict to one resource. A private endpoint puts a private IP for one specific resource into your VNet, works from peered and on-premises networks, allows disabling public access entirely, but needs private DNS and costs money.</details>
+    <details><summary>The app can’t reach storage after adding a private endpoint. What do you check?</summary>DNS first: nslookup the account name from the client; it must resolve to the private IP via the privatelink CNAME. Check the privatelink zone exists, has the A record, and is linked to the VNet whose DNS the client uses (or that custom DNS forwards to 168.63.129.16 / the resolver). Then NSGs/UDRs on the path, and that the client uses the original hostname. If it resolves publicly and public access is disabled, you get 403.</details>
+    <details><summary>How do on-premises machines resolve private endpoints?</summary>On-prem DNS servers conditionally forward the relevant zones (e.g. blob.core.windows.net) to the inbound endpoint of an Azure DNS Private Resolver (or DNS forwarder VMs) in the hub, whose VNet is linked to the privatelink zones. Querying the privatelink zones directly from on-prem doesn’t work, as they are only visible from linked VNets.</details>
+    <details><summary>Why is VNet peering not transitive and how do spokes talk to each other?</summary>Peering only exchanges routes between the two peered VNets. For spoke-to-spoke traffic, add UDRs in each spoke pointing the other spoke’s range to a firewall/NVA in the hub, which forwards it; or use Virtual WAN, or peer the spokes directly if inspection isn’t needed.</details>
+    <details><summary>Security groups vs NACLs in AWS?</summary>Security groups attach to ENIs, are stateful and allow-only, and can reference other security groups. Network ACLs attach to subnets, are stateless (return traffic must be allowed explicitly), evaluate numbered rules in order and support deny. Use security groups as the main control and NACLs for coarse subnet-level blocks.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 1. CIDR ---------- */
+  function cidr(p, nodes, maxPods, cni) {
+    const total = Math.pow(2, 32 - p), usable = Math.max(0, total - 5);
+    const need = nodes + (cni === 'flat' ? nodes * maxPods : 0) + (nodes ? Math.ceil(nodes * 0.1) + 1 : 0);   // + surge node(s) for upgrades
+    return { total, usable, need, fits: need <= usable };
+  }
+  function renderCd() {
+    const p = +$('cd-p').value, n = +$('cd-n').value, m = +$('cd-m').value, cni = $('cd-cni').value;
+    $('cd-pv').textContent = '/' + p; $('cd-nv').textContent = n; $('cd-mv').textContent = m;
+    const r = cidr(p, n, m, cni);
+    $('cd-kpis').innerHTML = [['Addresses', r.total.toLocaleString(), '', '10.1.0.0/' + p], ['Usable', r.usable.toLocaleString(), '', '5 reserved'], ['Needed by AKS', r.need.toLocaleString(), r.fits ? 'good' : 'bad', cni === 'flat' ? 'nodes + pods + surge' : 'nodes + surge (pods in overlay)'], ['Fits?', r.fits ? 'yes' : 'NO', r.fits ? 'good' : 'bad', r.fits ? Math.round(r.need / Math.max(1, r.usable) * 100) + '% used' : 'scale-out and upgrades fail']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    return r;
+  }
+  ['cd-p', 'cd-n', 'cd-m'].forEach(id => { $(id).oninput = renderCd; }); $('cd-cni').onchange = renderCd;
+  renderCd();
+
+  /* ---------- 3. NSG ---------- */
+  const TAGS = { internet: ['Internet', 'Any'], afd: ['AzureFrontDoor.Backend', 'Internet', 'Any'], vnet: ['VirtualNetwork', 'Any'], onprem: ['VirtualNetwork', 'Any'], lb: ['AzureLoadBalancer', 'Any'] };
+  let rules = [
+    { pr: 100, name: 'Allow-FrontDoor-443', src: 'AzureFrontDoor.Backend', port: '443', act: 'Allow', on: true },
+    { pr: 110, name: 'Allow-AppSubnet-8080', src: 'VirtualNetwork', port: '8080', act: 'Allow', on: true },
+    { pr: 120, name: 'Deny-VNet-All', src: 'VirtualNetwork', port: '*', act: 'Deny', on: false },
+    { pr: 300, name: 'Allow-RDP-from-anywhere', src: 'Internet', port: '3389', act: 'Allow', on: false },
+    { pr: 3000, name: 'Deny-All-Inbound (custom)', src: 'Any', port: '*', act: 'Deny', on: false },
+    { pr: 4000, name: 'Deny-Internet-All', src: 'Internet', port: '*', act: 'Deny', on: true },
+    { pr: 65000, name: 'AllowVnetInBound (default)', src: 'VirtualNetwork', port: '*', act: 'Allow', on: true, def: true },
+    { pr: 65001, name: 'AllowAzureLoadBalancerInBound (default)', src: 'AzureLoadBalancer', port: '*', act: 'Allow', on: true, def: true },
+    { pr: 65500, name: 'DenyAllInBound (default)', src: 'Any', port: '*', act: 'Deny', on: true, def: true }
+  ];
+  function nsg(rs, src, port) {
+    const sorted = rs.filter(r => r.on).slice().sort((a, b) => a.pr - b.pr);
+    for (const r of sorted) if (TAGS[src].includes(r.src) && (r.port === '*' || r.port === String(port))) return r;
+    return null;
+  }
+  function renderNs() {
+    const src = $('ns-s').value, port = $('ns-p').value, hit = nsg(rules, src, port);
+    $('ns-t').innerHTML = '<tr><th></th><th>Priority</th><th>Name</th><th>Source</th><th>Port</th><th>Action</th></tr>' + rules.map((r, i) => '<tr class="' + (r === hit ? 'hit' : '') + (r.on ? '' : ' off') + '"><td>' + (r.def ? '' : '<input type="checkbox" data-t="' + i + '"' + (r.on ? ' checked' : '') + '>') + '</td><td>' + (r.def ? r.pr : '<input type="number" min="100" max="4096" data-p="' + i + '" value="' + r.pr + '">') + '</td><td>' + r.name + '</td><td>' + r.src + '</td><td>' + r.port + '</td><td>' + r.act + '</td></tr>').join('');
+    const v = $('ns-v');
+    v.className = 'verdict ' + (hit.act === 'Allow' ? (port === '3389' || port === '22') && src === 'internet' ? 'bad' : 'good' : 'meh');
+    v.innerHTML = '<b>' + hit.act.toUpperCase() + '</b> by rule <code>' + hit.name + '</code> (priority ' + hit.pr + '). ' +
+      (hit.act === 'Allow' && src === 'internet' && (port === '3389' || port === '22') ? 'A management port is open to the internet: bots will find it within minutes. Use Azure Bastion or just-in-time VM access instead.' :
+       src === 'lb' && hit.act === 'Deny' ? 'Load balancer health probes are blocked, so the backend is marked unhealthy and receives no traffic.' :
+       (src === 'vnet' || src === 'onprem') && hit.name.startsWith('Deny-VNet') ? 'A broad deny on VirtualNetwork also blocks peered VNets and on-premises (they are part of the tag). Order matters: put specific allows at lower priority numbers.' :
+       src === 'onprem' && hit.act === 'Allow' ? 'On-premises ranges learned via the gateway are part of the VirtualNetwork tag, so the default rule lets them in: often more than intended.' :
+       hit.def && hit.act === 'Deny' ? 'Nothing matched before the default DenyAllInBound.' : 'First matching rule by priority wins; later rules are not evaluated.');
+    return hit;
+  }
+  $('ns-t').addEventListener('change', e => {
+    if (e.target.dataset.t != null) rules[+e.target.dataset.t].on = e.target.checked;
+    if (e.target.dataset.p != null) rules[+e.target.dataset.p].pr = Math.max(100, Math.min(4096, +e.target.value || 100));
+    renderNs();
+  });
+  ['ns-s', 'ns-p'].forEach(id => { $(id).onchange = renderNs; });
+  renderNs();
+
+  /* ---------- 6. DNS ---------- */
+  function resolve(o) {
+    const lines = ['query  stordersprod.blob.core.windows.net', '  → CNAME stordersprod.privatelink.blob.core.windows.net'];
+    let server, sees, viaNet = true;
+    const linked = v => o.zone === 'all' || o.zone === v;
+    if (o.client === 'internet') { server = 'public DNS (ISP)'; sees = false; viaNet = false; }
+    else if (o.client === 'onprem') {
+      if (o.fwd) { server = 'on-prem DNS → forwarder → DNS Private Resolver (hub)'; sees = linked('hub'); }
+      else { server = 'on-prem DNS → internet root servers'; sees = false; }
+    } else {
+      const vnet = o.client === 'spoke' ? 'spoke' : 'other';
+      if (o.spokeDns === 'hub') { server = 'DNS Private Resolver in hub (VNet DNS setting)'; sees = linked('hub'); }
+      else { server = 'Azure-provided DNS of the ' + (vnet === 'spoke' ? 'orders' : 'payments') + ' spoke'; sees = vnet === 'spoke' ? linked('spoke') : o.zone === 'all'; }
+    }
+    lines.push('  resolved by: ' + server);
+    lines.push(sees ? '  → privatelink zone found (linked VNet)  → A 10.1.5.4  (private endpoint)' : '  → privatelink zone not visible  → public answer → A 20.60.x.x (public endpoint)');
+    let ok, why;
+    if (sees) { ok = true; why = 'Traffic goes to the private endpoint over ' + (o.client === 'onprem' ? 'ExpressRoute → hub → peering' : o.client === 'otherspoke' ? 'the hub (via firewall routes) to the orders spoke' : 'the local VNet') + '. Public access can stay disabled.'; }
+    else if (o.pub) { ok = 'meh'; why = 'It works, but over the <b>public endpoint</b>: the private endpoint is bypassed and the storage firewall must allow this client. Usually a DNS misconfiguration hiding behind a working app.'; }
+    else { ok = false; why = 'Resolves to the public IP while public network access is disabled: <code>403 AuthorizationFailure</code> (“This request is not authorized to perform this operation”). Classic private-endpoint DNS problem.'; }
+    if (o.client === 'internet' && !o.pub) why = 'Internet clients can’t use the private endpoint and public access is disabled: blocked, as intended.';
+    return { lines, ok, why, sees };
+  }
+  function renderDn() {
+    const o = { client: $('dn-c').value, zone: $('dn-z').value, spokeDns: $('dn-s').value, fwd: $('dn-f').checked, pub: $('dn-pub').checked };
+    const r = resolve(o);
+    $('dn-out').textContent = r.lines.join('\n');
+    $('dn-v').className = 'verdict ' + (r.ok === true ? 'good' : r.ok === 'meh' ? 'meh' : o.client === 'internet' ? 'good' : 'bad');
+    $('dn-v').innerHTML = '<b>' + (r.ok === true ? '✔ Private connection' : r.ok === 'meh' ? '⚠ Public path' : o.client === 'internet' ? '✔ Blocked' : '✘ Fails') + '</b>: ' + r.why;
+    return r;
+  }
+  ['dn-c', 'dn-z', 'dn-s', 'dn-f', 'dn-pub'].forEach(id => { $(id).onchange = renderDn; });
+  renderDn();
+
+  window.__netSim = { cidr, nsg, resolve, rules };
+})();
+</script>
+</body>
+</html>

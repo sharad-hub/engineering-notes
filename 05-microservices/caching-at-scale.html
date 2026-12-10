@@ -1,0 +1,549 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Caching at Scale</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #dc382d; --c-soft: #fee2e2; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #4c1d1d; } }
+  .ctl { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; margin: 10px 0; font-size: .9rem; }
+  .ctl label { display: inline-flex; gap: 6px; align-items: center; }
+  .chart { background: var(--bg); border: 1px solid var(--border); border-radius: 12px; padding: 6px; }
+  .chart svg { display: block; width: 100%; height: auto; }
+  .chart .grid line { stroke: var(--border); }
+  .chart text { fill: var(--muted); font-size: 10px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: .82rem; margin: 6px 4px 0; }
+  .legend i { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+  .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .lat { display: grid; grid-template-columns: 170px 1fr 80px; gap: 6px 10px; align-items: center; font-size: .86rem; }
+  .lat .b { height: 14px; border-radius: 99px; background: var(--c); min-width: 3px; }
+  .race { font: 12.5px/1.6 Consolas, monospace; }
+  .race td { padding: 4px 8px; vertical-align: top; }
+  .race tr.hl td { background: var(--bad-soft); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } .lat { grid-template-columns: 120px 1fr 60px; } }
+</style>
+</head>
+<body style="--accent:#dc382d">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Microservices topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>⚡ Caching at scale: patterns, stampedes, invalidation &amp; Redis</h1>
+    <p>Part 4 of the Scaling &amp; Production series. Where to cache, the read and write patterns, hit-ratio maths, cache stampedes and how to prevent them, invalidation without lying to users, HybridCache and output caching in .NET, and running Redis in production</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#where">1. Where to cache</a>
+    <a href="#patterns">2. Caching patterns</a>
+    <a href="#math">3. Hit-ratio maths ▶</a>
+    <a href="#stampede">4. Stampede simulator ▶</a>
+    <a href="#protect">5. Stampede protection</a>
+    <a href="#invalidate">6. Invalidation &amp; consistency</a>
+    <a href="#dotnet">7. Caching in .NET</a>
+    <a href="#redis">8. Redis in production</a>
+    <a href="#what">9. What (not) to cache</a>
+    <a href="#incidents">10. Real-world incidents</a>
+    <a href="#qa">11. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="where">
+    <h2>1. Where to cache: the layers</h2>
+    <p class="lead">Every layer closer to the user saves more work, but is harder to invalidate. Typical latency for one read:</p>
+    <div class="lat" id="lat"></div>
+    <div class="tablewrap" style="margin-top:14px"><table>
+      <tr><th>Layer</th><th>Good for</th><th>Invalidation</th></tr>
+      <tr><td>Browser / HTTP cache</td><td>Static assets (hashed file names), public GETs with <code>Cache-Control</code></td><td>Hard: you can't reach the client. Use versioned URLs and ETags</td></tr>
+      <tr><td>CDN (Front Door, CloudFront)</td><td>Images, JS, public catalog pages, API GETs that are the same for everyone</td><td>Purge API (slow, global), short TTLs, versioned URLs</td></tr>
+      <tr><td>Gateway / output cache</td><td>Whole HTTP responses per route and vary-by key</td><td>Tags (<code>EvictByTagAsync</code>), TTL</td></tr>
+      <tr><td>L1: in-process (IMemoryCache)</td><td>Hot, small, rarely changing data: config, reference data, feature flags</td><td>Per pod! Short TTL or a pub/sub backplane</td></tr>
+      <tr><td>L2: distributed (Redis)</td><td>Shared across pods: sessions, product data, computed aggregates, rate-limit counters</td><td>Delete on write, events, TTL</td></tr>
+      <tr><td>DB buffer pool, read replicas, materialized views</td><td>Everything else, automatically</td><td>Handled by the database</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="patterns">
+    <h2>2. Caching patterns</h2>
+    <div class="tabs" id="pt-tabs">
+      <button class="on" data-t="aside">Cache-aside</button>
+      <button data-t="through">Read/write-through</button>
+      <button data-t="behind">Write-behind</button>
+      <button data-t="ahead">Refresh-ahead</button>
+    </div>
+    <figure class="fig">
+      <svg id="pt-svg" viewBox="0 0 720 170" width="100%" role="img" aria-label="Diagram of the selected caching pattern"></svg>
+    </figure>
+    <div class="callout" id="pt-note"></div>
+    <div class="tablewrap"><table>
+      <tr><th>Pattern</th><th>Reads</th><th>Writes</th><th>Use when</th><th>Risk</th></tr>
+      <tr><td><b>Cache-aside</b> (lazy)</td><td>App checks the cache; on a miss it loads from the DB and populates the cache</td><td>App writes the DB, then <b>deletes</b> the key</td><td>Default choice: simple, and the cache only holds what's read</td><td>Stampede on hot misses; stale data until TTL or delete</td></tr>
+      <tr><td><b>Read-through</b></td><td>The cache library loads on a miss (a factory)</td><td>—</td><td>You want the load logic in one place (HybridCache, FusionCache)</td><td>Same as cache-aside, cleaner code</td></tr>
+      <tr><td><b>Write-through</b></td><td>Always fresh</td><td>Write the DB and update the cache synchronously</td><td>Read-after-write must hit the cache (user profile, cart)</td><td>Write latency; caches data nobody reads; a partial failure leaves them out of sync</td></tr>
+      <tr><td><b>Write-behind</b></td><td>From the cache</td><td>Write the cache; persist to the DB asynchronously in batches</td><td>Very high write rates (counters, likes, telemetry)</td><td><b>Data loss</b> if the cache dies before flushing; ordering</td></tr>
+      <tr><td><b>Refresh-ahead</b></td><td>Served from the cache; refreshed before expiry</td><td>—</td><td>Hot keys with expensive loads</td><td>Refreshes keys nobody will read again</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="math">
+    <h2>3. Hit-ratio maths ▶</h2>
+    <div class="two">
+      <div>
+        <div class="row"><label>Traffic (reads/s): <input type="range" id="m-rps" min="1000" max="50000" step="1000" value="20000"> <b id="m-rpsv"></b></label></div>
+        <div class="row"><label>Hit ratio: <input type="range" id="m-hit" min="50" max="99.9" step="0.1" value="95"> <b id="m-hitv"></b></label></div>
+        <div class="kpis" style="grid-template-columns:repeat(3,1fr)">
+          <div class="kpi"><small>Reads reaching the DB</small><b id="m-db"></b></div>
+          <div class="kpi"><small>Avg read latency</small><b id="m-lat"></b></div>
+          <div class="kpi"><small>If the cache disappears…</small><b id="m-x"></b></div>
+        </div>
+        <small style="color:var(--muted)">Assumes Redis 1 ms, DB query 20 ms.</small>
+      </div>
+      <div class="callout warn" style="margin:0"><b>Two lessons</b>
+        <ul style="margin:.4em 0 0">
+          <li>Going from 95% to 99% hits cuts DB load by <b>5×</b>. The last few percent matter most; measure the hit ratio per key prefix.</li>
+          <li>The DB is now sized for the <b>miss</b> traffic. If the cache is flushed, fails over or goes cold after a deploy, the DB suddenly gets 20–1000× its usual load. A cache you depend on for capacity is <b>critical infrastructure</b>, not an optimization. Plan for the cold-cache case.</li>
+        </ul></div>
+    </div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="stampede">
+    <h2>4. Cache stampede simulator ▶</h2>
+    <p class="lead">10 API pods, Redis in front of a 16-core SQL database. Pick a scenario and the protections, then watch DB CPU and failed requests over 60 seconds. A request fails if it waits more than 5 s.</p>
+    <div class="ctl">
+      <label>Scenario: <select id="s-sc">
+        <option value="hot">🔥 Hot key expires (homepage aggregate: 2,000 req/s, 300 ms query)</option>
+        <option value="mass">⏰ Mass expiry (3,000 keys warmed at deploy, same TTL)</option>
+        <option value="cold">🧊 Redis failover: cache empty (3,000 keys, Zipf traffic)</option>
+      </select></label>
+      <label><input type="checkbox" id="s-sf"> Single-flight per pod (request coalescing)</label>
+      <label><input type="checkbox" id="s-swr"> Stale-while-revalidate (soft TTL)</label>
+      <label><input type="checkbox" id="s-jit"> TTL jitter ±20%</label>
+      <button class="btn" id="s-run">▶ Run 60 s</button>
+    </div>
+    <div class="chart">
+      <svg id="s-chart" viewBox="0 0 740 250" role="img" aria-label="DB CPU, failed requests, hit ratio and DB queries per second over time"></svg>
+      <div class="legend">
+        <span><i style="background:#dc2626;height:8px;opacity:.35"></i>DB CPU %</span>
+        <span><i style="background:#7f1d1d"></i>Failed requests %</span>
+        <span><i style="background:#16a34a"></i>Served from cache % (incl. stale)</span>
+        <span><i style="background:#f59e0b"></i>DB queries/s (right axis)</span>
+      </div>
+    </div>
+    <div class="kpis" id="s-kpis"></div>
+    <div class="callout info" id="s-story"></div>
+    <p style="color:var(--muted);font-size:.82rem">Model: 50 ms ticks. The DB shares 16 cores across all running queries (processor sharing), so queries slow down as concurrency grows. Queries keep running after their caller gives up (wasted work). Stale-while-revalidate keeps entries 60 s past their soft TTL and lets a single refresher per key run (a distributed lock flag in Redis).</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="protect">
+    <h2>5. Stampede protection toolbox</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Problem</th><th>Technique</th><th>How</th></tr>
+      <tr><td>One hot key expires</td><td><b>Request coalescing / single-flight</b></td><td>Per pod: one loader per key; others await the same Task (HybridCache does this). Cluster-wide: a Redis lock (<code>SET key:lock NX PX 5000</code>) so only one pod loads</td></tr>
+      <tr><td>Users wait while it reloads</td><td><b>Stale-while-revalidate</b> / soft and hard TTL</td><td>Serve the stale value instantly, refresh in the background; give up on the stale value only after the hard TTL. FusionCache's "fail-safe" also serves stale data when the DB is down.</td></tr>
+      <tr><td>Expensive keys expire on a schedule</td><td><b>Refresh-ahead</b> / probabilistic early expiration</td><td>Refresh when the TTL remaining is under X, or with a probability that grows near expiry (the XFetch algorithm)</td></tr>
+      <tr><td>Many keys expire together</td><td><b>TTL jitter</b></td><td>TTL = base × random(0.8, 1.2), so keys warmed at the same moment expire across a window</td></tr>
+      <tr><td>Cold cache after a flush or failover</td><td><b>Warm-up + protect the DB</b></td><td>Pre-load the top N keys before taking traffic; single-flight; a concurrency limit on cache-miss loads (bulkhead); read replicas; shed low-priority traffic</td></tr>
+      <tr><td>Hot key overloads one Redis shard</td><td><b>L1 cache / key replication</b></td><td>A 1–5 s in-process cache in front of Redis for the top keys; or store copies <code>key#1..#N</code> and read a random one</td></tr>
+      <tr><td>Lookups for keys that don't exist (bots, enumeration)</td><td><b>Negative caching</b></td><td>Cache "not found" for a short TTL; a Bloom filter for large key spaces</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="invalidate">
+    <h2>6. Invalidation &amp; consistency</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Delete, don't update</b> on write. Updating the cache from the write path races with concurrent writers; the next read reloads the truth.</li>
+          <li><b>Write to the DB first, then delete the key.</b> The other order lets a reader repopulate the old value between the two steps.</li>
+          <li>Even DB-then-delete has a rare race (see the table): mitigate with short TTLs, a <b>delayed second delete</b>, or <b>versioned values</b>.</li>
+          <li><b>Event-driven invalidation:</b> the owning service publishes <code>ProductChanged</code> (via the <a href="saga-outbox.html#outbox">outbox</a>); every service holding a cached copy evicts it. That's needed when the data lives in another service.</li>
+          <li><b>CDC</b> (change feed / Debezium) catches writes that bypass the app.</li>
+          <li><b>Versioned keys</b>: <code>product:42:v17</code>. Bump the version and old entries simply age out. Good for CDNs and big blobs.</li>
+          <li><b>Tags</b>: evict a group (<code>tag:category:7</code>) with HybridCache or output cache.</li>
+          <li><b>L1 per pod</b>: invalidate across pods with a Redis pub/sub backplane, or keep the L1 TTL very short.</li>
+          <li><b>Always set a TTL</b> as a safety net, even with explicit invalidation.</li>
+        </ul>
+      </div>
+      <div>
+        <b>The read/write race (cache-aside)</b>
+        <div class="tablewrap"><table class="race">
+          <tr><th>Reader A</th><th>Writer B</th><th>Cache</th></tr>
+          <tr><td>miss on product:42</td><td></td><td>—</td></tr>
+          <tr><td>SELECT → price 10 (old)</td><td></td><td>—</td></tr>
+          <tr><td></td><td>UPDATE price = 12</td><td>—</td></tr>
+          <tr><td></td><td>DEL product:42</td><td>—</td></tr>
+          <tr class="hl"><td>SET product:42 = 10</td><td></td><td><b>10 (stale!)</b></td></tr>
+          <tr><td colspan="3">Stale until TTL. Rare (A's read must straddle B's write), but real under load. Fixes: a short TTL, a delayed second DEL (~1 s), or a version check: <code>SET</code> only if the version is newer (Lua script).</td></tr>
+        </table></div>
+        <div class="callout info"><b>Read-your-writes:</b> after a user edits their profile, a cached read may still show the old value on another pod. Options: write-through for the user's own data, bypass the cache for that user for N seconds after a write, or return the updated object from the write API and render that.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="dotnet">
+    <h2>7. Caching in .NET</h2>
+    <div class="tabs" id="cd-tabs">
+      <button class="on" data-t="cd-hybrid">HybridCache (.NET 9+)</button>
+      <button data-t="cd-aside">Manual cache-aside (Redis)</button>
+      <button data-t="cd-output">Output caching</button>
+    </div>
+<pre class="hl" id="cd-hybrid">// L1 (memory) + L2 (Redis) with built-in stampede protection, serialization and tags
+builder.Services.AddStackExchangeRedisCache(o =&gt; o.Configuration = builder.Configuration.GetConnectionString("Redis"));
+builder.Services.AddHybridCache(o =&gt;
+{
+    o.DefaultEntryOptions = new HybridCacheEntryOptions
+    {
+        Expiration = TimeSpan.FromMinutes(10),          // L2 (Redis) TTL
+        LocalCacheExpiration = TimeSpan.FromSeconds(30) // L1 per pod: keep short (no cross-pod invalidation by default)
+    };
+});
+
+public sealed class ProductService(HybridCache cache, AppDbContext db)
+{
+    public ValueTask&lt;ProductDto?&gt; GetAsync(int id, CancellationToken ct) =&gt;
+        cache.GetOrCreateAsync(
+            $"product:{id}",
+            async token =&gt; await db.Products.Where(p =&gt; p.Id == id).Select(p =&gt; p.ToDto()).FirstOrDefaultAsync(token),
+            tags: [$"category:{id % 100}", "products"],
+            cancellationToken: ct);                     // concurrent callers for the same key share ONE factory call
+
+    public async Task UpdatePriceAsync(int id, decimal price, CancellationToken ct)
+    {
+        await db.Products.Where(p =&gt; p.Id == id).ExecuteUpdateAsync(s =&gt; s.SetProperty(p =&gt; p.Price, price), ct);
+        await cache.RemoveAsync($"product:{id}", ct);   // DB first, then evict
+    }
+
+    public ValueTask InvalidateCategoryAsync(int categoryId, CancellationToken ct) =&gt;
+        cache.RemoveByTagAsync($"category:{categoryId}", ct);
+}</pre>
+<pre class="hl" id="cd-aside" hidden>// Manual cache-aside with StackExchange.Redis: jittered TTL + negative caching
+public sealed class PriceCache(IConnectionMultiplexer redis, IPriceRepository repo)   // multiplexer: SINGLETON
+{
+    private readonly IDatabase _db = redis.GetDatabase();
+    private static readonly TimeSpan BaseTtl = TimeSpan.FromMinutes(5);
+
+    public async Task&lt;decimal?&gt; GetAsync(string sku, CancellationToken ct)
+    {
+        var key = $"price:{sku}";
+        var cached = await _db.StringGetAsync(key);
+        if (cached.HasValue) return cached == "NULL" ? null : (decimal)cached;
+
+        var price = await repo.FindAsync(sku, ct);                       // ⚠ no coalescing here: see HybridCache
+        var ttl = price is null
+            ? TimeSpan.FromSeconds(30)                                     // negative cache: short TTL
+            : BaseTtl * (0.8 + Random.Shared.NextDouble() * 0.4);          // jitter ±20%
+        await _db.StringSetAsync(key, price?.ToString(CultureInfo.InvariantCulture) ?? "NULL", ttl);
+        return price;
+    }
+}
+
+// Cluster-wide single loader with a Redis lock (when one load is very expensive)
+var gotLock = await _db.StringSetAsync($"{key}:lock", Environment.MachineName, TimeSpan.FromSeconds(10), When.NotExists);
+if (!gotLock) { await Task.Delay(50, ct); /* then re-read the cache, or serve stale */ }</pre>
+<pre class="hl" id="cd-output" hidden>// Output caching (.NET 7+; Redis store in .NET 8+): cache whole responses, server-controlled
+builder.Services.AddStackExchangeRedisOutputCache(o =&gt; o.Configuration = builder.Configuration.GetConnectionString("Redis"));
+builder.Services.AddOutputCache(o =&gt;
+{
+    o.AddBasePolicy(b =&gt; b.NoCache());                                   // opt-in per endpoint
+    o.AddPolicy("catalog", b =&gt; b.Expire(TimeSpan.FromMinutes(2)).SetVaryByQuery("page", "sort").Tag("catalog"));
+});
+
+app.UseOutputCache();                                                     // after UseCors / auth, before endpoints
+
+app.MapGet("/api/catalog", GetCatalog).CacheOutput("catalog");
+
+app.MapPost("/api/products/{id}", async (int id, ProductUpdate u, IOutputCacheStore store, CancellationToken ct) =&gt;
+{
+    await Update(id, u);
+    await store.EvictByTagAsync("catalog", ct);                         // tag-based invalidation
+    return Results.NoContent();
+});
+// Output cache also locks per key by default: concurrent misses wait for ONE execution (stampede protection).
+// ⚠ Never cache per-user responses without varying by user, or you serve one user's data to another.</pre>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="redis">
+    <h2>8. Redis in production (Azure Cache for Redis / Azure Managed Redis)</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Topic</th><th>What to know</th></tr>
+      <tr><td>Client</td><td>One <code>ConnectionMultiplexer</code> per app (singleton). Use <code>AbortOnConnectFail=false</code>, a sensible <code>SyncTimeout</code>/<code>AsyncTimeout</code>, and Entra ID auth.</td></tr>
+      <tr><td>"Timeout performing GET…"</td><td>Read the error text: <code>qs</code> (queued), <code>Busy=</code> (worker threads busy) or <code>WORKER: Busy=250 Min=8</code> point to <b>client thread pool starvation</b>, not Redis. Fix sync-over-async, or raise ThreadPool min threads. Large values also cause it.</td></tr>
+      <tr><td>Big keys</td><td>Values over ~100 KB block the single-threaded server and saturate bandwidth. Split them, compress, or store the blob in Blob Storage and cache only the reference.</td></tr>
+      <tr><td>Hot keys and sharding</td><td>Cluster mode splits 16,384 hash slots across shards. One key always lives on one shard, so a hot key caps at one shard's throughput. Use L1 caching or key replication. Hash tags <code>{user:42}:cart</code> co-locate related keys.</td></tr>
+      <tr><td>Memory and eviction</td><td>Set <code>maxmemory-policy</code>: <code>allkeys-lru</code> for a pure cache, <code>volatile-lru</code> if some keys have no TTL. Watch <b>evicted keys</b> and fragmentation; keep about 25% headroom for replication buffers and failover.</td></tr>
+      <tr><td>Failover and patching</td><td>Planned maintenance and failovers cause short connection blips. Retry on the client, reconnect without a storm (jitter), and expect a partly cold cache afterwards. Zone-redundant tiers survive an AZ loss.</td></tr>
+      <tr><td>Not a database</td><td>Persistence (RDB/AOF) helps restarts, but treat everything as losable, unless you explicitly use Redis as a primary store and design for that.</td></tr>
+      <tr><td>Metrics to alert on</td><td>Server load / CPU, used memory %, evicted keys, cache hit ratio, connected clients (a connection leak or storm), get/set latency, network bandwidth.</td></tr>
+      <tr><td>Dangerous commands</td><td><code>KEYS *</code>, <code>FLUSHALL</code>, big <code>SMEMBERS</code>/<code>HGETALL</code> block the server. Use <code>SCAN</code>, and disable risky commands.</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="what">
+    <h2>9. What to cache, and what not to</h2>
+    <div class="two">
+      <div class="callout ok" style="margin:0"><b>Great candidates</b>
+        <ul style="margin:.4em 0 0">
+          <li>Read-heavy and expensive to compute: product pages, catalog listings, aggregates</li>
+          <li>Reference data: countries, tax rules, feature flags, config</li>
+          <li>Results from slow or rate-limited external APIs (FX rates, geocoding)</li>
+          <li>Sessions, tokens (until their expiry), rate-limit counters</li>
+          <li>Rendered fragments and API responses identical for many users</li>
+        </ul></div>
+      <div class="callout bad" style="margin:0"><b>Be careful or don't</b>
+        <ul style="margin:.4em 0 0">
+          <li>Money and stock for <b>decisions</b>: check the source of truth at checkout; a cached value is fine for display</li>
+          <li>Per-user data in shared caches without the user id in the key (data leak!)</li>
+          <li>Data written more often than it's read (low hit ratio, pure overhead)</li>
+          <li>Huge objects, or long lists that should be paginated instead</li>
+          <li>Anything sensitive without encryption or an expiry policy (PII, secrets)</li>
+        </ul></div>
+    </div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="incidents">
+    <h2>10. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>DB CPU at 100% for 2 minutes every hour, exactly on the hour</td><td>The homepage aggregate key had a 60 min TTL; on expiry, hundreds of pods recomputed it at once</td><td>Single-flight (HybridCache), stale-while-revalidate, refresh-ahead</td></tr>
+      <tr><td>DB meltdown 10 minutes after every deployment</td><td>A warm-up job loaded 50k keys with the same 10 min TTL; they all expired together</td><td>TTL jitter</td></tr>
+      <tr><td>Redis failover → full outage of an unrelated API</td><td>The DB was sized for a 97% hit ratio; the cold cache sent 30× the load to it</td><td>Coalescing, a DB bulkhead for misses, serving stale (fail-safe), warm-up, load shedding</td></tr>
+      <tr><td>A user saw another customer's order history</td><td>Output cache on <code>/api/my/orders</code> without varying by user</td><td>Never cache authenticated responses unless the key includes the user; default to NoCache</td></tr>
+      <tr><td>Price changed, but the old price showed for an hour on some pods</td><td>L1 memory cache with a 1 h TTL and no cross-pod invalidation</td><td>Short L1 TTL, a pub/sub backplane, or event-driven eviction</td></tr>
+      <tr><td>"Timeout performing GET, WORKER: Busy=312, Min=8"</td><td>Thread pool starvation from <code>.Result</code> calls in the app, not Redis</td><td>Async all the way; raise min threads as a stop-gap</td></tr>
+      <tr><td>One Redis shard at 100% CPU, the others idle</td><td>A hot key (a global "deals" list) on one hash slot</td><td>L1 cache of 2 s for that key; key replication</td></tr>
+      <tr><td>Memory full; random keys evicted, including sessions</td><td>Large serialized graphs (300 KB each); <code>allkeys-lru</code> evicting sessions</td><td>Smaller DTOs and compression; separate caches (or databases) for sessions and data</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="qa">
+    <h2>11. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>Explain cache-aside and its main problems.</summary>On a read, check the cache; on a miss, load from the DB and store it with a TTL. On a write, update the DB, then delete the key. Problems: stampedes on hot-key expiry or a cold cache; stale reads until TTL or eviction; a rare race where a slow reader re-populates an old value after a write's delete; and the DB being sized for the miss rate. Mitigate with single-flight, stale-while-revalidate, TTL jitter, short TTLs and versioning.</details>
+    <details><summary>What is a cache stampede and how do you prevent it?</summary>When a popular entry expires (or the cache is flushed), many concurrent requests miss at once and all run the expensive load, overloading the DB. That slows the loads, so even more requests miss. Prevention: request coalescing (one loader per key per pod, or cluster-wide with a Redis lock), stale-while-revalidate or soft TTLs, refresh-ahead or probabilistic early expiry, TTL jitter for keys created together, and protecting the DB with a concurrency limit on miss loads.</details>
+    <details><summary>How do you invalidate caches across microservices?</summary>The service that owns the data publishes change events (reliably, through an outbox). Consumers that keep cached copies evict or update on receipt. Back it up with TTLs, CDC for writes that bypass the app, versioned keys for CDN and immutable content, and tag-based eviction for groups. For in-process caches across pods, use a pub/sub backplane or short TTLs. Accept that it's eventually consistent and keep cached data away from critical decisions.</details>
+    <details><summary>Why delete instead of updating the cache on write?</summary>Two concurrent writers updating the DB and the cache in different orders can leave the cache with the older value permanently (until TTL). Deleting makes the next reader load the current truth. Updating also requires computing the cached shape in the write path. Write DB first, then delete; consider a delayed second delete or version checks for the remaining race.</details>
+    <details><summary>L1 in-memory vs L2 distributed cache?</summary>L1 (IMemoryCache) takes nanoseconds to microseconds, has no network hop and absorbs hot keys, but each pod has its own copy: inconsistent across pods, a cold start on every new pod, and memory multiplied by the replica count. L2 (Redis) is shared and consistent, around 1 ms, and survives pod restarts. Use both (HybridCache): a short L1 TTL in front of L2, with invalidation through a backplane or events.</details>
+    <details><summary>Your Redis client throws timeouts. How do you investigate?</summary>Read the full exception: queue lengths, bytes in flight, and the thread pool stats (Busy vs Min worker and IOCP threads). High Busy counts mean client-side thread pool starvation, usually from sync-over-async; fix the code or raise min threads. Check Redis server load and CPU, big keys (slowlog, large values), bandwidth, client CPU, connection counts, and whether it coincided with maintenance or failover.</details>
+    <details><summary>How do you size a cache?</summary>Working set = number of hot keys × average serialized size × overhead (~1.5–2×), plus about 25% headroom for fragmentation and replication. Choose the eviction policy, check that throughput and bandwidth (not just memory) fit a shard, and validate the hit ratio in a load test. Then size the DB for the miss load <i>and</i> for a degraded cold-cache scenario.</details>
+    <details><summary>When would you use write-behind?</summary>For very high write rates where losing a small window of writes is acceptable, or where you can reconstruct it: view counters, likes, telemetry aggregates. Writes go to Redis (INCR) and a job flushes them to the DB in batches. Not for orders or payments: if the cache dies before flushing, the writes are gone.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · Microservices · Scaling series part 4: Caching at scale</footer>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= latency ladder ================= */
+  const LAT = [['L1 memory (IMemoryCache)', 0.0001, '~100 ns'], ['Redis, same region', 1, '~1 ms'], ['CDN edge hit', 20, '~20 ms'], ['SQL indexed query', 20, '~5–20 ms'], ['SQL complex aggregate', 300, '~300 ms+'], ['Cross-region call', 120, '~80–150 ms']];
+  $('lat').innerHTML = LAT.map(([n, ms, s]) => '<span>' + n + '</span><div class="b" style="width:' + Math.max(0.5, Math.log10(ms * 10000 + 1) / Math.log10(3000001) * 100).toFixed(1) + '%"></div><b>' + s + '</b>').join('');
+
+  /* ================= pattern diagrams ================= */
+  const box = (x, y, w, label, fill, stroke) => '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="44" rx="10" fill="' + fill + '" stroke="' + stroke + '"/><text x="' + (x + w / 2) + '" y="' + (y + 27) + '" text-anchor="middle" font-size="12" font-weight="700" style="fill:#1e293b">' + label + '</text>';
+  const arrow = (d, col, lbl, lx, ly) => '<path d="' + d + '" fill="none" stroke="' + col + '" stroke-width="2" marker-end="url(#pa)" class="dash"/>' + (lbl ? '<text x="' + lx + '" y="' + ly + '" font-size="10.5" style="fill:' + col + '">' + lbl + '</text>' : '');
+  const base = '<defs><marker id="pa" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>';
+  const PT = {
+    aside: { svg: box(20, 60, 120, 'App', '#e0f2fe', '#0284c7') + box(300, 10, 140, 'Redis', '#fee2e2', '#dc382d') + box(300, 110, 140, 'Database', '#e2e8f0', '#64748b') +
+        arrow('M140 70 L298 36', '#dc382d', '① GET key', 175, 40) + arrow('M140 88 L298 128', '#64748b', '② miss → SELECT', 170, 125) + arrow('M300 46 C230 60 200 70 142 78', '#16a34a', '③ SET key (TTL)', 200, 76) +
+        '<text x="470" y="40" font-size="11.5" style="fill:#475569">Write path: UPDATE the DB → DEL the key</text><text x="470" y="60" font-size="11.5" style="fill:#475569">The app owns the logic; the cache is optional</text>',
+      note: '<b>Cache-aside</b> is the default in microservices. The app decides what to cache and survives (slowly) without the cache. HybridCache and FusionCache make it read-through, and add coalescing.' },
+    through: { svg: box(20, 60, 120, 'App', '#e0f2fe', '#0284c7') + box(270, 60, 150, 'Cache layer', '#fee2e2', '#dc382d') + box(540, 60, 150, 'Database', '#e2e8f0', '#64748b') +
+        arrow('M140 72 L268 72', '#0284c7', 'write / read', 165, 64) + arrow('M420 72 L538 72', '#dc382d', 'sync write / load', 430, 64) + arrow('M538 96 L422 96', '#16a34a', 'ack', 470, 112) + arrow('M268 96 L142 96', '#16a34a', 'ack after BOTH', 160, 112) +
+        '<text x="20" y="150" font-size="11.5" style="fill:#475569">The write returns only after the cache AND the DB are updated, so read-after-write hits the cache. Writes are slower, and caches cold data.</text>',
+      note: '<b>Write-through</b> keeps the cache always in sync for written data. Pair it with read-through. Watch for partial failures: if the DB write succeeds and the cache write fails, delete the key.' },
+    behind: { svg: box(20, 60, 120, 'App', '#e0f2fe', '#0284c7') + box(270, 60, 150, 'Redis', '#fee2e2', '#dc382d') + box(540, 60, 150, 'Database', '#e2e8f0', '#64748b') +
+        arrow('M140 82 L268 82', '#0284c7', 'INCR / write (fast)', 150, 74) + arrow('M420 82 L538 82', '#f59e0b', 'batch flush every 5 s', 425, 74) +
+        '<text x="20" y="150" font-size="11.5" style="fill:#dc2626">⚠ Writes not yet flushed are LOST if Redis fails. Only for data you can afford to lose or rebuild (counters, telemetry).</text>',
+      note: '<b>Write-behind</b> absorbs huge write rates (likes, view counts) by batching. It needs idempotent flushing and acceptance of possible loss.' },
+    ahead: { svg: box(20, 60, 120, 'App', '#e0f2fe', '#0284c7') + box(300, 60, 140, 'Redis', '#fee2e2', '#dc382d') + box(560, 60, 130, 'Database', '#e2e8f0', '#64748b') +
+        arrow('M140 82 L298 82', '#16a34a', 'always a hit', 180, 74) + arrow('M440 70 L558 70', '#f59e0b', 'refresh at 80% of TTL', 445, 62) + arrow('M558 96 L442 96', '#f59e0b', 'new value', 470, 112) +
+        '<text x="20" y="150" font-size="11.5" style="fill:#475569">A background refresh happens before expiry, so users never wait for a miss on hot keys. The cost: refreshing keys nobody reads.</text>',
+      note: '<b>Refresh-ahead</b> (and its cousin stale-while-revalidate) removes latency spikes and stampedes for hot, expensive keys.' }
+  };
+  function pattern(k) { $('pt-svg').innerHTML = base + PT[k].svg; $('pt-note').innerHTML = PT[k].note; }
+  document.querySelectorAll('#pt-tabs button').forEach(b => b.onclick = () => {
+    document.querySelectorAll('#pt-tabs button').forEach(x => x.classList.toggle('on', x === b)); pattern(b.dataset.t);
+  });
+  pattern('aside');
+
+  /* ================= hit-ratio maths ================= */
+  function maths() {
+    const rps = +$('m-rps').value, h = +$('m-hit').value / 100;
+    const db = rps * (1 - h), lat = h * 1 + (1 - h) * 21;
+    $('m-rpsv').textContent = rps.toLocaleString() + '/s'; $('m-hitv').textContent = (h * 100).toFixed(1) + '%';
+    $('m-db').textContent = Math.round(db).toLocaleString() + '/s';
+    $('m-lat').textContent = lat.toFixed(1) + ' ms';
+    $('m-x').textContent = (rps / Math.max(db, 1)).toFixed(0) + '× DB load';
+  }
+  $('m-rps').oninput = maths; $('m-hit').oninput = maths; maths();
+
+  /* ================= stampede simulator ================= */
+  const DT = 0.05, END = 60, PODS = 10, CORES = 16, TIMEOUT = 5, GRACE = 60;
+  const SC = {
+    hot:  { keys: 1,    rps: 2000, work: 0.30, ttl: 20, zipf: false, firstExpiry: 10, flushAt: null },
+    mass: { keys: 3000, rps: 3000, work: 0.02, ttl: 30, zipf: false, firstExpiry: 15, flushAt: null },
+    cold: { keys: 3000, rps: 3000, work: 0.02, ttl: 300, zipf: true, firstExpiry: null, flushAt: 15 }
+  };
+  function simulate(name, opt) {
+    const sc = SC[name];
+    let seed = 4242; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    // key sampler
+    let cum = null;
+    if (sc.zipf) { cum = []; let s = 0; for (let i = 1; i <= sc.keys; i++) { s += 1 / i; cum.push(s); } cum = cum.map(v => v / s); }
+    const pickKey = () => {
+      if (sc.keys === 1) return 0;
+      if (!cum) return Math.floor(rnd() * sc.keys);
+      const r = rnd(); let lo = 0, hi = cum.length - 1;
+      while (lo < hi) { const m = (lo + hi) >> 1; if (cum[m] < r) lo = m + 1; else hi = m; }
+      return lo;
+    };
+    const ttl = () => sc.ttl * (opt.jit ? 0.8 + rnd() * 0.4 : 1);
+    const cache = new Map();                  // key → {soft, hard, refreshing}
+    for (let k = 0; k < sc.keys; k++) {       // warm cache at t=0
+      const exp = sc.firstExpiry !== null ? (opt.jit ? sc.firstExpiry * (0.8 + rnd() * 0.4) : sc.firstExpiry) : sc.ttl;
+      cache.set(k, { soft: exp, hard: exp + (opt.swr ? GRACE : 0), refreshing: false });
+    }
+    const loads = new Map();                  // single-flight: "pod|key" → load
+    // Processor sharing with equal work per query ⇒ queries finish in start order.
+    // V = cumulative work each running query has received ("virtual time"); a query is done when V ≥ its finishV.
+    const running = []; let head = 0, V = 0;
+    const sec = []; for (let s = 0; s < END; s++) sec.push({ req: 0, hit: 0, fail: 0, q: 0, cpu: 0 });
+
+    const startQuery = (key, t, waiters, sfKey, isRefresh) => {
+      const q = { key, finishV: V + sc.work, waiters, sfKey, isRefresh };
+      running.push(q); sec[Math.floor(t)].q++;
+      if (sfKey) loads.set(sfKey, q);
+      return q;
+    };
+    for (let i = 0; i < END / DT; i++) {
+      const t = i * DT, s = sec[Math.floor(t)];
+      if (sc.flushAt !== null && Math.abs(t - sc.flushAt) < DT / 2) cache.clear();
+      // arrivals
+      const n = Math.round(sc.rps * DT);
+      for (let j = 0; j < n; j++) {
+        const key = pickKey(), pod = j % PODS, at = t + rnd() * DT;
+        s.req++;
+        const e = cache.get(key);
+        if (e && at < e.soft) { s.hit++; continue; }
+        if (e && opt.swr && at < e.hard) {
+          s.hit++;                                                     // served stale, instantly
+          if (!e.refreshing) { e.refreshing = true; startQuery(key, t, [], null, true); }
+          continue;
+        }
+        // real miss
+        const sfKey = pod + '|' + key;
+        if (opt.sf && loads.has(sfKey)) { loads.get(sfKey).waiters.push(at); continue; }
+        startQuery(key, t, [at], opt.sf ? sfKey : null, false);
+      }
+      // DB: processor sharing across CORES
+      const inDb = running.length - head;
+      const dV = inDb ? DT * Math.min(1, CORES / inDb) : 0;
+      let work = 0, done = 0;
+      const now = t + DT;
+      while (head < running.length && running[head].finishV <= V + dV + 1e-12) {
+        const q = running[head++]; done++;
+        work += Math.max(0, q.finishV - V);
+        const fresh = ttl();
+        cache.set(q.key, { soft: now + fresh, hard: now + fresh + (opt.swr ? GRACE : 0), refreshing: false });
+        if (q.sfKey) loads.delete(q.sfKey);
+        for (const at of q.waiters) if (now - at > TIMEOUT) sec[Math.floor(at)].fail++;   // caller gave up before the answer
+      }
+      work += (inDb - done) * dV;
+      s.cpu += Math.min(1, work / (CORES * DT));
+      V += dV;
+    }
+    for (let i = head; i < running.length; i++) running[i].waiters.forEach(at => sec[Math.floor(at)].fail++);
+    const series = sec.map((x, i) => ({ t: i, cpu: x.cpu / (1 / DT), fail: x.req ? x.fail / x.req : 0, hit: x.req ? x.hit / x.req : 0, q: x.q }));
+    const totalReq = sec.reduce((a, x) => a + x.req, 0), totalFail = sec.reduce((a, x) => a + x.fail, 0), totalQ = sec.reduce((a, x) => a + x.q, 0);
+    return { series, peakCpu: Math.max(...series.map(p => p.cpu)), satSec: series.filter(p => p.cpu > 0.95).length,
+             failPct: totalFail / totalReq, queries: totalQ, peakQ: Math.max(...series.map(p => p.q)) };
+  }
+
+  const STORY = {
+    hot: { base: '<b>Hot key, no protection:</b> when the homepage key expires at 10 s, every request in the next few hundred ms misses. Hundreds of copies of the same 300 ms query hit the DB, which then needs <i>seconds</i> per query, so even more requests miss. The DB stays pinned long after the key is back, working through abandoned queries.',
+           sf: 'Single-flight caps the duplicates at one per pod (10 queries instead of thousands). The DB barely notices.',
+           swr: 'Stale-while-revalidate: users keep getting the slightly old homepage instantly while exactly one refresh runs. Zero waiting, zero spike.',
+           jit: 'Jitter doesn\'t help a single key: it just moves the moment of expiry.' },
+    mass: { base: '<b>Mass expiry, no protection:</b> 3,000 keys were warmed together, so they all expire at 15 s (and again 30 s later). The DB gets a whole TTL\'s worth of reloads in one second, far beyond its ~800 queries/s.',
+            sf: 'Single-flight helps a little: each key is only requested about once a second, so there are few duplicates to merge.',
+            swr: 'Stale-while-revalidate hides the latency (stale values are served), but every key still refreshes at the same moment, so the DB spike remains.',
+            jit: 'TTL jitter spreads expiries over a 12 s window: the same total work, now at a rate the DB can handle. That\'s the right tool for this scenario.' },
+    cold: { base: '<b>Redis failover (cold cache), no protection:</b> at 15 s the cache is empty. Popular keys (Zipf traffic) are requested many times while their first load is still running, and every request becomes a DB query. The DB was sized for the hit ratio, not for this.',
+            sf: 'Single-flight collapses the duplicate loads of popular keys: much less DB work, and recovery in seconds.',
+            swr: 'Stale-while-revalidate can\'t help: after a flush there\'s nothing stale to serve. (A durable L2 or an L1 copy would be the stale source.)',
+            jit: 'Jitter is irrelevant for a cold cache. Needed here: coalescing, warm-up, and a bulkhead on miss loads.' }
+  };
+  const X = t => 40 + t / END * 650, Y = v => 210 - v * 190;
+  function draw(sim, upTo) {
+    const pts = sim.series.filter(p => p.t <= upTo);
+    const qMax = Math.max(500, Math.ceil(Math.max(...sim.series.map(p => p.q)) / 500) * 500), YQ = v => 210 - Math.min(v, qMax) / qMax * 190;
+    let g = '<g class="grid">' + [0, .5, 1].map(v => '<line x1="40" x2="690" y1="' + Y(v) + '" y2="' + Y(v) + '"/>').join('') + '</g>';
+    g += [0, 50, 100].map(v => '<text x="6" y="' + (Y(v / 100) + 3) + '">' + v + '%</text>').join('');
+    g += [0, qMax / 2, qMax].map(v => '<text x="696" y="' + (YQ(v) + 3) + '">' + (v >= 1000 ? (v / 1000) + 'k' : v) + '</text>').join('') + '<text x="694" y="12">q/s</text>';
+    g += [0, 10, 20, 30, 40, 50, 60].map(v => '<text x="' + (X(v) - 6) + '" y="226">' + v + 's</text>').join('');
+    if (pts.length) {
+      g += '<polygon fill="#dc2626" opacity=".22" points="' + X(0) + ',' + Y(0) + ' ' + pts.map(p => X(p.t + .5).toFixed(1) + ',' + Y(p.cpu).toFixed(1)).join(' ') + ' ' + X(pts[pts.length - 1].t + .5) + ',' + Y(0) + '"/>';
+      const line = (f, col, yf) => '<polyline fill="none" stroke="' + col + '" stroke-width="2" points="' + pts.map(p => X(p.t + .5).toFixed(1) + ',' + (yf || Y)(f(p)).toFixed(1)).join(' ') + '"/>';
+      g += line(p => p.q, '#f59e0b', YQ) + line(p => p.hit, '#16a34a') + line(p => p.fail, '#7f1d1d');
+    }
+    $('s-chart').innerHTML = g;
+  }
+  function kpis(sim) {
+    const k = [
+      ['Peak DB CPU', Math.round(sim.peakCpu * 100) + '%', sim.peakCpu > .95 ? 'bad' : sim.peakCpu > .7 ? 'meh' : 'good'],
+      ['Seconds DB saturated', sim.satSec + ' s', sim.satSec > 5 ? 'bad' : sim.satSec > 0 ? 'meh' : 'good'],
+      ['Requests failed (&gt; 5 s)', (sim.failPct * 100).toFixed(2) + '%', sim.failPct > .01 ? 'bad' : sim.failPct > 0 ? 'meh' : 'good'],
+      ['DB queries (60 s)', sim.queries.toLocaleString(), ''],
+      ['Peak queries / s', sim.peakQ.toLocaleString(), '']
+    ];
+    $('s-kpis').innerHTML = k.map(([l, v, c]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+  }
+  function story() {
+    const s = STORY[$('s-sc').value], on = ['sf', 'swr', 'jit'].filter(k => $('s-' + k).checked);
+    $('s-story').innerHTML = on.length ? on.map(k => '• ' + s[k]).join('<br>') : s.base;
+  }
+  let anim = null;
+  function run(animate) {
+    clearInterval(anim); story();
+    const sim = simulate($('s-sc').value, { sf: $('s-sf').checked, swr: $('s-swr').checked, jit: $('s-jit').checked });
+    if (!animate) { draw(sim, END); kpis(sim); return; }
+    $('s-kpis').innerHTML = ''; let t = 0;
+    anim = setInterval(() => { draw(sim, t); if (++t >= END) { clearInterval(anim); kpis(sim); } }, 50);
+  }
+  ['s-sc', 's-sf', 's-swr', 's-jit'].forEach(id => $(id).onchange = () => run(false));
+  $('s-run').onclick = () => run(true);
+  run(false);
+
+  /* ================= code tabs ================= */
+  document.querySelectorAll('#cd-tabs button').forEach(b => b.onclick = () => {
+    document.querySelectorAll('#cd-tabs button').forEach(x => { x.classList.toggle('on', x === b); $(x.dataset.t).hidden = x !== b; });
+  });
+
+  window.__cacheSim = { simulate };
+})();
+</script>
+</body>
+</html>

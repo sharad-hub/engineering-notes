@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Service Communication</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #7c3aed; --c-soft: #ede9fe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #3b0764; } }
+  .flow { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin: 10px 0; }
+  .stepc { border: 2px solid var(--border); border-radius: 12px; padding: 8px 10px; background: var(--bg); font-size: .82rem; transition: all .25s; }
+  .stepc h4 { margin: 0 0 4px; font-size: .9rem; }
+  .stepc small { color: var(--muted); display: block; }
+  .stepc .sw { display: flex; margin-top: 6px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); }
+  .stepc .sw button { flex: 1; font: inherit; font-size: .78rem; font-weight: 700; padding: 4px 0; border: 0; background: var(--card); color: var(--text); cursor: pointer; }
+  .stepc .sw button.on.s { background: #2563eb; color: #fff; }
+  .stepc .sw button.on.a { background: #16a34a; color: #fff; }
+  .stepc.sync { border-color: #2563eb; }
+  .stepc.async { border-color: #16a34a; border-style: dashed; }
+  .stepc.warn { box-shadow: 0 0 0 3px var(--warn-soft); }
+  .stepc.bad { box-shadow: 0 0 0 3px var(--bad-soft); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .warns div { font-size: .85rem; padding: 6px 10px; border-radius: 8px; margin: 5px 0; }
+  .warns .w-bad { background: var(--bad-soft); color: var(--bad); }
+  .warns .w-warn { background: var(--warn-soft); color: var(--warn); }
+  .warns .w-ok { background: var(--ok-soft); color: var(--ok); }
+  .timeline { position: relative; height: 54px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); overflow: hidden; margin-top: 6px; }
+  .timeline div { position: absolute; top: 8px; height: 16px; border-radius: 4px; font-size: .68rem; color: #fff; padding: 0 4px; white-space: nowrap; overflow: hidden; line-height: 16px; transition: all .3s; }
+  .timeline div.a { top: 30px; opacity: .85; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#7c3aed">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Microservices topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔌 Service communication</h1>
+    <p>Part 6 of the Scaling &amp; Production series. Sync vs async and the coupling each creates, REST vs gRPC vs GraphQL vs messaging, API gateways and BFFs, discovery and load balancing on Kubernetes, service mesh, API contracts and versioning, and how to avoid building a distributed monolith</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#styles">1. Communication styles</a>
+    <a href="#designer">2. Checkout flow designer ▶</a>
+    <a href="#protocols">3. REST vs gRPC vs GraphQL</a>
+    <a href="#gateway">4. API gateway</a>
+    <a href="#bff">5. Backend for Frontend</a>
+    <a href="#lb">6. Discovery &amp; load balancing</a>
+    <a href="#mesh">7. Service mesh &amp; Dapr</a>
+    <a href="#contracts">8. Contracts &amp; versioning</a>
+    <a href="#antipatterns">9. Distributed monolith smells</a>
+    <a href="#incidents">10. Real-world incidents</a>
+    <a href="#qa">11. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="styles">
+    <h2>1. Communication styles</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Style</th><th>Examples</th><th>Caller waits?</th><th>Coupling</th><th>Use for</th></tr>
+      <tr><td><b>Sync request/response</b></td><td>REST, gRPC, GraphQL</td><td>Yes</td><td><b>Temporal</b>: both must be up <i>now</i>; latencies add up</td><td>Queries, and commands whose result the user needs immediately</td></tr>
+      <tr><td><b>Async command</b></td><td>Service Bus queue: <code>ChargePayment</code></td><td>No (202 + status later)</td><td>Knows the receiver and its contract, but not its availability</td><td>Work that can be done later; load leveling; long-running tasks</td></tr>
+      <tr><td><b>Async event (pub/sub)</b></td><td>Service Bus topic, Event Grid: <code>OrderPlaced</code></td><td>No</td><td>Lowest: the publisher doesn't know who listens</td><td>Notifying other domains of facts; fan-out; integration</td></tr>
+      <tr><td><b>Event streams</b></td><td>Event Hubs, Kafka</td><td>No</td><td>Low; consumers replay from offsets</td><td>High-volume telemetry, CDC, analytics, event-sourced read models</td></tr>
+    </table></div>
+    <div class="callout"><b>Rule of thumb:</b> query synchronously, command asynchronously when you can, and <b>announce facts as events</b>. The more a business flow depends on a chain of synchronous calls, the more its availability is the <i>product</i> of everyone's availability.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="designer">
+    <h2>2. Checkout flow designer ▶</h2>
+    <p class="lead">Decide for each step whether the checkout API calls it <b>synchronously</b> (the user waits) or hands it off <b>asynchronously</b> (an event or queue). Watch the user-facing latency, the availability of the checkout endpoint, and the trade-offs you take on.</p>
+    <div class="tabs" id="d-presets">
+      <button data-p="sync">All sync</button>
+      <button class="on" data-p="smart">Sensible split</button>
+      <button data-p="async">Everything async</button>
+    </div>
+    <div class="flow" id="d-flow"></div>
+    <div class="kpis" id="d-kpis"></div>
+    <div><b style="font-size:.85rem">User-facing timeline</b> <small style="color:var(--muted)">(top: sync calls in sequence; bottom: async work after the response)</small></div>
+    <div class="timeline" id="d-tl"></div>
+    <div class="warns" id="d-warn"></div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="protocols">
+    <h2>3. REST vs gRPC vs GraphQL</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>REST / JSON</th><th>gRPC / Protobuf</th><th>GraphQL</th></tr>
+      <tr><td>Best for</td><td>Public and partner APIs, browsers, simple CRUD</td><td><b>Internal service-to-service</b>, low latency, streaming</td><td>Client-driven aggregation (BFF for rich UIs)</td></tr>
+      <tr><td>Contract</td><td>OpenAPI (optional, often drifts)</td><td><code>.proto</code>, strongly typed, code generated</td><td>Schema (SDL), typed</td></tr>
+      <tr><td>Payload / speed</td><td>Text; bigger; slower to (de)serialize</td><td>Binary; ~3–10× smaller; fast</td><td>JSON; exactly the fields requested</td></tr>
+      <tr><td>Transport</td><td>HTTP/1.1 or 2</td><td>HTTP/2 (multiplexed, long-lived connections)</td><td>HTTP</td></tr>
+      <tr><td>Streaming</td><td>SSE / WebSockets separately</td><td>Server, client and bidirectional streams built in</td><td>Subscriptions</td></tr>
+      <tr><td>Browser support</td><td class="y">Native</td><td class="n">Needs gRPC-Web or JSON transcoding</td><td class="y">Native</td></tr>
+      <tr><td>Caching</td><td class="y">HTTP caching, CDNs, ETags</td><td class="n">None built in</td><td class="n">Hard (POST, per-query)</td></tr>
+      <tr><td>Watch out for</td><td>Chattiness, over- and under-fetching</td><td><b>L4 load balancing pins connections</b> (section 6); debugging binary payloads</td><td>N+1 resolvers (use DataLoader), query cost limits, authorization per field</td></tr>
+    </table></div>
+    <div class="two">
+<pre class="hl">// Typed HttpClient (REST) with resilience: see part 2
+builder.Services.AddHttpClient&lt;InventoryClient&gt;(c =&gt;
+{
+    c.BaseAddress = new Uri("http://inventory");          // K8s Service DNS name
+    c.DefaultRequestVersion = HttpVersion.Version20;
+})
+.AddStandardResilienceHandler();</pre>
+<pre class="hl">// gRPC client: deadlines + client-side load balancing over a headless Service
+builder.Services.AddGrpcClient&lt;Pricing.PricingClient&gt;(o =&gt;
+    o.Address = new Uri("dns:///pricing-headless.shop.svc.cluster.local:5001"))
+  .ConfigureChannel(c =&gt; c.ServiceConfig = new ServiceConfig
+  {
+      LoadBalancingConfigs = { new RoundRobinConfig() }   // spread calls across ALL pods
+  });
+
+var reply = await pricing.GetPriceAsync(new PriceRequest { Sku = sku },
+    deadline: DateTime.UtcNow.AddMilliseconds(300),       // deadline propagates to the server
+    cancellationToken: ct);</pre>
+    </div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="gateway">
+    <h2>4. API gateway</h2>
+    <figure class="fig">
+      <svg viewBox="0 0 740 190" width="100%" role="img" aria-label="Clients call an API gateway which handles cross-cutting concerns and routes to internal services">
+        <defs><marker id="g1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>
+        <g font-size="11" text-anchor="middle">
+          <rect x="0" y="20" width="110" height="36" rx="8" fill="#e0f2fe" stroke="#0284c7"/><text x="55" y="43" style="fill:#1e293b">Web SPA</text>
+          <rect x="0" y="76" width="110" height="36" rx="8" fill="#e0f2fe" stroke="#0284c7"/><text x="55" y="99" style="fill:#1e293b">Mobile app</text>
+          <rect x="0" y="132" width="110" height="36" rx="8" fill="#e0f2fe" stroke="#0284c7"/><text x="55" y="155" style="fill:#1e293b">Partners</text>
+          <rect x="190" y="10" width="200" height="170" rx="12" fill="#ede9fe" stroke="#7c3aed" stroke-width="2"/>
+          <text x="290" y="34" font-weight="700" style="fill:#5b21b6">API gateway</text>
+          <g font-size="10" style="fill:#4c1d95"><text x="290" y="56">TLS termination · WAF</text><text x="290" y="74">AuthN (JWT validation)</text><text x="290" y="92">Rate limits &amp; quotas per client</text><text x="290" y="110">Routing · versioning · canary %</text><text x="290" y="128">Response caching</text><text x="290" y="146">Request/response transforms</text><text x="290" y="164">Logging, correlation ids</text></g>
+          <rect x="480" y="10" width="110" height="34" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="535" y="32" style="fill:#1e293b">Orders</text>
+          <rect x="480" y="56" width="110" height="34" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="535" y="78" style="fill:#1e293b">Catalog</text>
+          <rect x="480" y="102" width="110" height="34" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="535" y="124" style="fill:#1e293b">Customers</text>
+          <rect x="480" y="148" width="110" height="34" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="535" y="170" style="fill:#1e293b">Payments</text>
+          <text x="670" y="90" font-size="10.5" style="fill:#dc2626">✗ no business</text><text x="670" y="105" font-size="10.5" style="fill:#dc2626">logic here</text>
+        </g>
+        <g stroke="#64748b" stroke-width="1.5" marker-end="url(#g1)" fill="none"><path d="M110 38 H188"/><path d="M110 94 H188"/><path d="M110 150 H188"/><path class="dash" d="M390 60 L478 27"/><path class="dash" d="M390 80 L478 73"/><path class="dash" d="M390 110 L478 119"/><path class="dash" d="M390 130 L478 165"/></g>
+      </svg>
+    </figure>
+    <div class="two">
+      <div class="tablewrap"><table>
+        <tr><th>Option</th><th>Notes</th></tr>
+        <tr><td><b>Azure API Management</b></td><td>Full API product: policies (XML), developer portal, subscriptions and keys, quotas, versions, self-hosted gateway on AKS</td></tr>
+        <tr><td><b>Front Door / App Gateway</b></td><td>L7 load balancing, WAF, TLS, path routing. Not an API management product; often sits in front of APIM</td></tr>
+        <tr><td><b>YARP</b> (.NET)</td><td>A reverse-proxy library: code-first, fast, extensible in C#. Great for BFFs and custom gateways</td></tr>
+        <tr><td>NGINX / Envoy / Kong</td><td>Ingress controllers and gateways; the Gateway API is the modern K8s standard</td></tr>
+      </table></div>
+<pre class="hl">// YARP: a minimal gateway/BFF in ASP.NET Core
+builder.Services.AddReverseProxy()
+    .LoadFromConfig(builder.Configuration.GetSection("ReverseProxy"))
+    .AddServiceDiscoveryDestinationResolver();      // resolve "http://orders" via service discovery
+
+var app = builder.Build();
+app.UseAuthentication();
+app.UseAuthorization();
+app.UseRateLimiter();
+app.MapReverseProxy();
+
+// appsettings.json (excerpt)
+// "Routes":   { "orders": { "ClusterId": "orders", "AuthorizationPolicy": "default",
+//                           "Match": { "Path": "/api/orders/{**rest}" } } },
+// "Clusters": { "orders": { "Destinations": { "d1": { "Address": "http://orders" } } } }</pre>
+    </div>
+    <div class="callout warn"><b>Gateway anti-patterns:</b> business logic or orchestration in policies (an untestable "god gateway"); one shared gateway team as a bottleneck for every change; a gateway without its own timeouts and limits (it becomes the cascade point, see part 2); using the gateway as the <i>only</i> security layer (services must still authorize: zero trust).</div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="bff">
+    <h2>5. Backend for Frontend (BFF)</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>One backend per experience</b> (web, mobile, partner), owned by the team that owns that frontend.</li>
+          <li>It <b>aggregates</b> several service calls into one response shaped for the screen. Mobile gets one round-trip on a slow network instead of 7.</li>
+          <li>It handles client-specific concerns: payload trimming, auth flows (a BFF holding tokens server-side, with cookies to the SPA, is the recommended pattern for SPAs), and feature flags.</li>
+          <li>It keeps the core services generic and stable.</li>
+          <li><b>Risks:</b> duplicated logic across BFFs (share libraries, not domain logic); BFFs growing into a business layer; another hop of latency.</li>
+          <li><b>GraphQL</b> is the alternative when many clients need flexible shapes: one schema, with clients picking fields. Often implemented <i>as</i> the BFF (HotChocolate in .NET).</li>
+        </ul>
+      </div>
+<pre class="hl">// BFF endpoint: aggregate in parallel, degrade optional parts
+app.MapGet("/bff/product/{id}", async (int id, CatalogClient catalog, PricingClient pricing,
+                                     ReviewsClient reviews, CancellationToken ct) =&gt;
+{
+    var productTask = catalog.GetAsync(id, ct);
+    var priceTask   = pricing.GetAsync(id, ct);
+    var reviewsTask = reviews.GetSummaryAsync(id, ct);      // optional
+
+    await Task.WhenAll(productTask, priceTask);              // required parts
+    ReviewSummary? summary = null;
+    try { summary = await reviewsTask.WaitAsync(TimeSpan.FromMilliseconds(150), ct); }
+    catch (Exception) { /* degrade: page renders without reviews */ }
+
+    return Results.Ok(new ProductPage(productTask.Result, priceTask.Result, summary));
+}).RequireAuthorization();</pre>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="lb">
+    <h2>6. Service discovery &amp; load balancing on Kubernetes</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>ClusterIP Service</b> + DNS (<code>orders.shop.svc.cluster.local</code>): kube-proxy load balances <b>per connection</b> (L4).</li>
+          <li>HTTP/1.1 with keep-alive spreads reasonably well across many connections. <b>HTTP/2 and gRPC multiplex everything over one long-lived connection</b>, so all of a client's calls go to <b>one pod</b>. New pods added by the HPA get no traffic.</li>
+          <li>Fixes for gRPC: <b>client-side load balancing</b> over a headless Service (section 3 code), an <b>L7 proxy or mesh</b> (Envoy, Linkerd, Istio) that balances per request, or limiting connection lifetime.</li>
+          <li><b>HttpClientFactory</b> rotates handlers (default 2 min) so DNS changes are picked up; never <code>new HttpClient()</code> per call (socket exhaustion), and never a static client without <code>PooledConnectionLifetime</code>.</li>
+          <li><b>.NET Aspire service discovery</b> (<code>http://orders</code> resolved from configuration or DNS) keeps local dev and K8s consistent.</li>
+          <li>Outbound to the internet: watch <b>SNAT port exhaustion</b> on the AKS load balancer. Use a NAT Gateway and connection reuse. See <a href="../04-azure-cloud/aks-troubleshooting.html">AKS troubleshooting</a>.</li>
+        </ul>
+      </div>
+      <figure class="fig" style="margin:0">
+        <svg viewBox="0 0 340 220" width="100%" role="img" aria-label="With L4 balancing one gRPC connection pins all calls to pod 1 while pods 2 and 3 idle">
+          <text x="170" y="16" text-anchor="middle" font-size="12" font-weight="700" style="fill:#dc2626">L4 + HTTP/2: one connection, one pod</text>
+          <rect x="10" y="80" width="80" height="40" rx="8" fill="#e0f2fe" stroke="#0284c7"/><text x="50" y="104" text-anchor="middle" font-size="11" style="fill:#1e293b">client pod</text>
+          <rect x="230" y="30" width="100" height="36" rx="8" fill="#fee2e2" stroke="#dc2626"/><text x="280" y="53" text-anchor="middle" font-size="11" style="fill:#991b1b">pod 1: 98% CPU</text>
+          <rect x="230" y="82" width="100" height="36" rx="8" fill="#f1f5f9" stroke="#94a3b8"/><text x="280" y="105" text-anchor="middle" font-size="11" style="fill:#475569">pod 2: 3%</text>
+          <rect x="230" y="134" width="100" height="36" rx="8" fill="#f1f5f9" stroke="#94a3b8"/><text x="280" y="157" text-anchor="middle" font-size="11" style="fill:#475569">pod 3 (new): 0%</text>
+          <path d="M90 95 C160 95 170 48 228 48" stroke="#dc2626" stroke-width="5" fill="none"/>
+          <g fill="#fff"><circle r="3"><animateMotion dur="1s" repeatCount="indefinite" path="M90 95 C160 95 170 48 228 48"/></circle><circle r="3"><animateMotion dur="1s" begin=".33s" repeatCount="indefinite" path="M90 95 C160 95 170 48 228 48"/></circle><circle r="3"><animateMotion dur="1s" begin=".66s" repeatCount="indefinite" path="M90 95 C160 95 170 48 228 48"/></circle></g>
+          <text x="10" y="200" font-size="10.5" style="fill:#64748b">Fix: client-side LB over a headless Service,</text>
+          <text x="10" y="214" font-size="10.5" style="fill:#64748b">or an L7 proxy/mesh that balances per request.</text>
+        </svg>
+      </figure>
+    </div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="mesh">
+    <h2>7. Service mesh &amp; Dapr</h2>
+    <div class="two">
+      <div>
+        <h3>Service mesh (Istio add-on for AKS, Linkerd)</h3>
+        <ul>
+          <li>A proxy next to every pod (sidecar, or node-level in Istio <b>ambient</b> mode) intercepts all traffic.</li>
+          <li>Gives you <b>mTLS everywhere</b> (zero trust) and identity-based authorization policies, <b>L7 load balancing</b> (fixes gRPC pinning), timeouts, retries and outlier detection, <b>traffic splitting</b> for canaries, and uniform golden-signal metrics and traces without code changes.</li>
+          <li><b>Costs:</b> roughly 1–3 ms and some CPU and memory per hop, an operationally complex control plane, upgrade risk, and debugging through proxies.</li>
+          <li>⚠ <b>Don't double-retry</b>: mesh retries × Polly retries × gateway retries = amplification (part 2). Pick one layer.</li>
+          <li>Worth it with many services, polyglot stacks or strict mTLS requirements. With 5 .NET services, Polly, OpenTelemetry and network policies are often enough.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Dapr (a different category)</h3>
+        <ul>
+          <li>Application-level <b>building blocks</b> through a sidecar API: service invocation, pub/sub, state stores, bindings, actors, workflows, secrets.</li>
+          <li>Swap infrastructure (Service Bus ↔ Kafka, Redis ↔ Cosmos) with YAML components, not code changes.</li>
+          <li>Built into <b>Azure Container Apps</b>; available as an AKS extension.</li>
+          <li><b>Trade-off:</b> portability and simplicity versus a lowest-common-denominator API and another runtime to operate. You lose broker-specific features (sessions, transactions) unless you use the native SDK.</li>
+        </ul>
+<pre class="yml"># Istio: canary 10% + timeout + one retry, set in the mesh
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata: { name: pricing }
+spec:
+  hosts: [pricing]
+  http:
+  - timeout: 500ms
+    retries: { attempts: 1, perTryTimeout: 250ms, retryOn: "5xx,reset,connect-failure" }
+    route:
+    - destination: { host: pricing, subset: v1 }
+      weight: 90
+    - destination: { host: pricing, subset: v2 }
+      weight: 10</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="contracts">
+    <h2>8. Contracts, versioning &amp; compatibility</h2>
+    <div class="two">
+      <div>
+        <h3>Compatible vs breaking changes</h3>
+        <div class="tablewrap"><table>
+          <tr><th>✅ Usually safe (additive)</th><th>❌ Breaking</th></tr>
+          <tr><td>Add an optional field or endpoint</td><td>Remove or rename a field</td></tr>
+          <tr><td>Add an enum value (if clients are tolerant)</td><td>Change a type or format (int → string, date format)</td></tr>
+          <tr><td>Make a required input optional</td><td>Make an optional input required</td></tr>
+          <tr><td>Add a new event type</td><td>Change an event's meaning or semantics</td></tr>
+          <tr><td>New protobuf field with a new number</td><td>Reuse or renumber protobuf fields</td></tr>
+        </table></div>
+        <ul>
+          <li><b>Tolerant reader:</b> consumers ignore unknown fields and don't fail on new enum values.</li>
+          <li><b>Expand → migrate → contract</b> for APIs too: add v2 alongside v1, move consumers over, measure v1 traffic, then remove it.</li>
+          <li><b>Consumer-driven contract tests</b> (Pact): consumers publish their expectations; the provider's CI verifies them before deploying.</li>
+          <li>Events: version them (<code>OrderPlaced.v2</code>) or evolve them additively; use a schema registry for Avro or Protobuf on streams.</li>
+        </ul>
+      </div>
+<pre class="hl">// Asp.Versioning: URL segment or header versioning, with deprecation signalling
+builder.Services.AddApiVersioning(o =&gt;
+{
+    o.DefaultApiVersion = new ApiVersion(1);
+    o.AssumeDefaultVersionWhenUnspecified = true;
+    o.ReportApiVersions = true;                        // api-supported-versions response header
+    o.ApiVersionReader = ApiVersionReader.Combine(
+        new UrlSegmentApiVersionReader(),
+        new HeaderApiVersionReader("x-api-version"));
+});
+
+var orders = app.NewVersionedApi("Orders");
+var v1 = orders.MapGroup("/api/v{version:apiVersion}/orders").HasDeprecatedApiVersion(1);
+var v2 = orders.MapGroup("/api/v{version:apiVersion}/orders").HasApiVersion(2);
+
+v1.MapGet("/{id}", GetOrderV1);    // returns { "total": 12.5 }
+v2.MapGet("/{id}", GetOrderV2);    // returns { "total": { "amount": 12.5, "currency": "GBP" } }
+// Track v1 calls per client (gateway logs) → contact stragglers → remove v1</pre>
+    </div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="antipatterns">
+    <h2>9. Distributed monolith smells</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Smell</th><th>Why it hurts</th><th>Direction</th></tr>
+      <tr><td>Long synchronous call chains (A → B → C → D) for one user request</td><td>Availability multiplies, latency adds, cascades (part 2)</td><td>Async for anything not needed in the response; local read models of others' data</td></tr>
+      <tr><td>Calls inside loops: an N+1 query over the network</td><td>100 items = 100 HTTP calls</td><td>Batch endpoints (<code>GET /prices?skus=…</code>), read models</td></tr>
+      <tr><td>Services that must be deployed together, in order</td><td>You've got a monolith with network latency</td><td>Backward-compatible contracts, expand/contract, versioning</td></tr>
+      <tr><td>Shared NuGet package with domain entities used by every service</td><td>One change forces everyone to upgrade; hidden coupling</td><td>Share contracts (DTOs/proto) and infrastructure helpers only</td></tr>
+      <tr><td>"Entity services" (CustomerService = CRUD over the Customer table)</td><td>Every business operation needs several services</td><td>Boundaries around business capabilities (part 10)</td></tr>
+      <tr><td>A shared database between services</td><td>Schema coupling; no independent scaling</td><td>Database per service (part 5)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="incidents">
+    <h2>10. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>Pricing scaled to 12 pods, but one pod at 100% CPU and the others idle</td><td>gRPC over a ClusterIP Service: long-lived HTTP/2 connections pinned to the first pods</td><td>Client-side round-robin over a headless Service, or an L7 mesh</td></tr>
+      <tr><td>Checkout availability 98.9% though each service is at 99.9%+</td><td>11 synchronous hops per checkout, including email and analytics</td><td>Move non-essential steps to events; keep the sync path minimal</td></tr>
+      <tr><td>Mobile product page takes 4 s on 4G</td><td>The app makes 9 sequential REST calls</td><td>A mobile BFF aggregating in parallel, with one response</td></tr>
+      <tr><td>Deploying Catalog broke Orders</td><td>A field renamed from <code>price</code> to <code>unitPrice</code>, no contract tests</td><td>Additive changes plus Pact contract tests in the provider's CI</td></tr>
+      <tr><td>Load during an incident 3× higher than the incoming traffic</td><td>Retries configured in Istio, in Polly and in APIM at once</td><td>A single retry layer; mesh retries off for services that use Polly</td></tr>
+      <tr><td>Intermittent "connection refused" after Service changes</td><td>Static HttpClient cached old DNS and IPs indefinitely</td><td>HttpClientFactory or <code>PooledConnectionLifetime</code></td></tr>
+      <tr><td>APIM latency spikes; policies hard to change</td><td>Business rules and orchestration written in APIM XML policies</td><td>Move logic into a BFF or service; keep the gateway for cross-cutting concerns</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="qa">
+    <h2>11. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>When do you use synchronous vs asynchronous communication between services?</summary>Synchronous when the caller needs the answer to continue or respond (queries, validations, the critical part of a command) and the dependency is fast and reliable. Asynchronous when the work can happen later, has to fan out to several consumers, is slow, or should be isolated from the caller's availability: emails, loyalty, analytics, integrations, long-running processing. Keep synchronous chains short (ideally one hop from the edge); use events and local read models to avoid runtime dependencies.</details>
+    <details><summary>REST or gRPC for internal communication?</summary>gRPC for high-throughput, low-latency internal calls with strong contracts and streaming. It's binary, uses HTTP/2, and generates code with deadlines built in. Remember L7 or client-side load balancing. REST for public, partner and browser-facing APIs, where HTTP caching and debuggability matter more, or where teams and tools are REST-centric. Many systems use both: REST at the edge and gRPC inside.</details>
+    <details><summary>What does an API gateway do, and what shouldn't it do?</summary>Cross-cutting edge concerns: TLS, WAF, authentication and token validation, rate limits and quotas, routing and versioning, canary splits, caching, transformations, logging. It shouldn't contain business logic or orchestration, shouldn't be the only authorization layer, and shouldn't become a shared bottleneck owned by one team. Give it its own timeouts and limits so it doesn't become the cascade point.</details>
+    <details><summary>What is the BFF pattern?</summary>A backend per frontend experience (web, mobile, partner), owned by that frontend's team, that aggregates and shapes data from domain services for its client. It cuts round-trips, keeps client-specific logic out of the core services, and is the recommended place for SPA token handling. Watch for duplicated logic and BFFs growing into business layers.</details>
+    <details><summary>Why does gRPC load balance badly on Kubernetes, and how do you fix it?</summary>A ClusterIP Service is balanced per connection by kube-proxy (L4). gRPC multiplexes all calls over a long-lived HTTP/2 connection, so a client sends everything to one pod, and new pods get nothing. Fix it with client-side load balancing (dns:/// to a headless Service with round_robin), an L7 proxy or service mesh that balances per request, or by capping connection age so clients reconnect.</details>
+    <details><summary>Do you need a service mesh?</summary>Only if its benefits outweigh the operational cost. Benefits: uniform mTLS and identity policies, L7 load balancing, traffic shifting, and consistent telemetry and resilience across polyglot services. Costs: latency, resources, control-plane complexity and harder debugging. For a handful of .NET services, Polly, OpenTelemetry, network policies and workload identity often suffice. If you adopt one, avoid duplicating retries in the app.</details>
+    <details><summary>How do you evolve APIs without breaking consumers?</summary>Make additive, backward-compatible changes by default, with tolerant readers. Version explicitly for breaking changes (URL or header), run versions side by side, signal deprecation, measure per-client usage, then retire. Use consumer-driven contract tests in the provider's pipeline. Evolve events additively or version them, with a schema registry for streams. Never require coordinated deployments.</details>
+    <details><summary>What's a distributed monolith and how do you spot one?</summary>Services that are deployed separately but can't change or run independently: lockstep deployments, long synchronous call chains, shared databases, shared domain libraries, chatty calls in loops, and every feature touching many services. You get the costs of distribution without its benefits. Fix boundaries (by capability), use async events and local data, make contracts backward compatible, and split shared databases.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · Microservices · Scaling series part 6: Service communication</footer>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= checkout flow designer ================= */
+  const STEPS = [
+    { k: 'cart',    n: '🛒 Cart validation', ms: 20,  av: 99.95, need: 'must',   color: '#0284c7' },
+    { k: 'price',   n: '💲 Pricing & tax',   ms: 35,  av: 99.9,  need: 'must',   color: '#7c3aed' },
+    { k: 'stock',   n: '📦 Reserve stock',   ms: 40,  av: 99.9,  need: 'should', color: '#0891b2' },
+    { k: 'pay',     n: '💳 Payment (PSP)',   ms: 350, av: 99.5,  need: 'should', color: '#db2777' },
+    { k: 'email',   n: '✉️ Confirmation email', ms: 200, av: 99.0, need: 'async', color: '#64748b' },
+    { k: 'loyalty', n: '⭐ Loyalty points',  ms: 60,  av: 99.5,  need: 'async',  color: '#d97706' },
+    { k: 'reco',    n: '🎯 Update recommendations', ms: 90, av: 99.0, need: 'async', color: '#65a30d' },
+    { k: 'ana',     n: '📊 Analytics event', ms: 30,  av: 99.0,  need: 'async',  color: '#475569' }
+  ];
+  const PRESETS = {
+    sync:  { cart: 's', price: 's', stock: 's', pay: 's', email: 's', loyalty: 's', reco: 's', ana: 's' },
+    smart: { cart: 's', price: 's', stock: 's', pay: 's', email: 'a', loyalty: 'a', reco: 'a', ana: 'a' },
+    async: { cart: 'a', price: 'a', stock: 'a', pay: 'a', email: 'a', loyalty: 'a', reco: 'a', ana: 'a' }
+  };
+  let mode = { ...PRESETS.smart };
+  const EDGE = { ms: 15, av: 99.99 };   // checkout API itself + publishing to the broker (outbox)
+
+  function render() {
+    $('d-flow').innerHTML = STEPS.map(s => {
+      const m = mode[s.k];
+      const warn = (m === 's' && s.need === 'async') ? ' warn' : (m === 'a' && s.need === 'must') ? ' bad' : (m === 'a' && s.need === 'should') ? ' warn' : '';
+      return '<div class="stepc ' + (m === 's' ? 'sync' : 'async') + warn + '"><h4>' + s.n + '</h4><small>' + s.ms + ' ms · ' + s.av + '% available</small>' +
+        '<div class="sw"><button class="s' + (m === 's' ? ' on' : '') + '" data-k="' + s.k + '" data-m="s">Sync</button><button class="a' + (m === 'a' ? ' on' : '') + '" data-k="' + s.k + '" data-m="a">Async</button></div></div>';
+    }).join('');
+    $('d-flow').querySelectorAll('button').forEach(b => b.onclick = () => {
+      mode[b.dataset.k] = b.dataset.m; markPreset(); render();
+    });
+    const sync = STEPS.filter(s => mode[s.k] === 's'), asyn = STEPS.filter(s => mode[s.k] === 'a');
+    const lat = EDGE.ms + sync.reduce((a, s) => a + s.ms, 0);
+    const av = sync.reduce((a, s) => a * s.av / 100, EDGE.av / 100) * 100;
+    const downMin = (100 - av) / 100 * 30 * 24 * 60;
+    const cls = (v, g, b, inv) => inv ? (v <= g ? 'good' : v >= b ? 'bad' : 'meh') : (v >= g ? 'good' : v <= b ? 'bad' : 'meh');
+    $('d-kpis').innerHTML = [
+      ['User-facing latency', lat + ' ms', cls(lat, 250, 600, true)],
+      ['Checkout availability', av.toFixed(2) + '%', cls(av, 99.5, 98.5)],
+      ['≈ checkout downtime / month', Math.round(downMin) + ' min', cls(downMin, 220, 650, true)],
+      ['Eventually consistent steps', asyn.length + ' / ' + STEPS.length, asyn.length > 6 ? 'meh' : '']
+    ].map(([l, v, c]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+    // timeline
+    const total = Math.max(lat, 900); let x = EDGE.ms, html = '<div style="left:0;width:' + (EDGE.ms / total * 100) + '%;background:#334155">API</div>';
+    sync.forEach(s => { html += '<div style="left:' + (x / total * 100) + '%;width:' + (s.ms / total * 100) + '%;background:' + s.color + '" title="' + s.n + '">' + s.n.replace(/^\S+\s/, '') + '</div>'; x += s.ms; });
+    html += '<div style="left:' + (x / total * 100) + '%;width:2px;background:#16a34a;top:2px;height:50px"></div>';
+    let ax = x + 5; asyn.forEach(s => { html += '<div class="a" style="left:' + (Math.min(ax, total - 60) / total * 100) + '%;width:' + (Math.max(s.ms, 25) / total * 100) + '%;background:' + s.color + '">' + s.n.replace(/^\S+\s/, '') + '</div>'; ax += 12; });
+    $('d-tl').innerHTML = html;
+    // warnings
+    const w = [];
+    if (mode.cart === 'a' || mode.price === 'a') w.push(['w-bad', '❌ Cart validation and pricing async: the customer gets "order received" without knowing the total or whether the order is valid. These are <b>queries the response depends on</b>; keep them sync.']);
+    if (mode.stock === 'a') w.push(['w-warn', '⚠ Stock reservation async: you may accept orders you can\'t fulfil. That needs a compensation path (cancel + apologise + refund) and an "order pending" UX. Acceptable for some businesses (backorders), not for limited drops.']);
+    if (mode.pay === 'a') w.push(['w-warn', '⚠ Payment async: the order becomes "pending payment" and a <a href="saga-outbox.html">saga</a> charges it later, with compensation if it fails. Great for availability (the PSP being down doesn\'t block checkout), but needs UX for failed payments and fraud review.']);
+    const syncOpt = STEPS.filter(s => s.need === 'async' && mode[s.k] === 's');
+    if (syncOpt.length) w.push(['w-warn', '⚠ ' + syncOpt.map(s => s.n.replace(/^\S+\s/, '')).join(', ') + ' in the sync path: the user waits for things they don\'t need, and a <b>99.0% analytics service now takes down checkout</b>. Publish an <code>OrderPlaced</code> event instead.']);
+    if (asyn.length) w.push(['w-ok', '✅ Async steps are triggered by one <code>OrderPlaced</code> event written through the <a href="saga-outbox.html#outbox">outbox</a>, so they survive crashes and can each scale, fail and retry on their own.']);
+    if (!asyn.length) w.push(['w-bad', '❌ Everything synchronous: checkout availability is the product of 8 services, and latency is their sum. One slow analytics call is now a checkout outage.']);
+    $('d-warn').innerHTML = w.map(([c, t]) => '<div class="' + c + '">' + t + '</div>').join('');
+  }
+  const markPreset = () => document.querySelectorAll('#d-presets button').forEach(b => b.classList.toggle('on', JSON.stringify(PRESETS[b.dataset.p]) === JSON.stringify(mode)));
+  document.querySelectorAll('#d-presets button').forEach(b => b.onclick = () => { mode = { ...PRESETS[b.dataset.p] }; markPreset(); render(); });
+  render();
+
+  window.__commSim = { STEPS, PRESETS, setMode: m => { mode = { ...m }; render(); } };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Delta Lake Internals: Transaction Log, ACID, MERGE, Deletion Vectors, Time Travel, OPTIMIZE, Liquid Clustering, VACUUM</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #ea580c; --c-soft: #ffedd5; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #431407; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .ops { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+  .ops button { font: inherit; font-size: .82rem; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--c); background: var(--card); color: var(--text); cursor: pointer; }
+  .ops button:hover { background: var(--c-soft); }
+  .ops button.reset { border-color: var(--border); color: var(--muted); }
+  .grid2 { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .log { font: .76rem/1.45 Consolas, monospace; background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 8px 10px; max-height: 360px; overflow: auto; white-space: pre; }
+  .log .v { color: #fdba74; font-weight: 700; } .log .add { color: #86efac; } .log .rm { color: #fca5a5; } .log .cp { color: #93c5fd; }
+  .files { display: flex; flex-wrap: wrap; gap: 5px; align-content: flex-start; }
+  .f { border: 1px solid var(--border); border-radius: 7px; padding: 3px 6px; font: .72rem Consolas, monospace; background: var(--bg); }
+  .f.live { border-color: var(--ok); background: var(--ok-soft); }
+  .f.tomb { border-style: dashed; color: var(--muted); }
+  .f.gone { text-decoration: line-through; color: var(--bad); border-color: var(--bad); opacity: .7; }
+  .f.dv::after { content: ' +DV'; color: var(--warn); font-weight: 700; }
+  .legend { font-size: .76rem; color: var(--muted); margin: 4px 0; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#ea580c">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Databricks topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔺 Delta Lake internals</h1>
+    <p>Part 9 of the Data Engineering series. How a folder of Parquet files becomes an ACID table: the _delta_log, commits and checkpoints, optimistic concurrency, MERGE and how it rewrites files, deletion vectors, time travel and restore, schema enforcement and evolution, OPTIMIZE, Z-ORDER and liquid clustering, VACUUM and retention, and Change Data Feed. With a transaction log simulator and a MERGE cost simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#log">1. The transaction log</a>
+    <a href="#acid">2. ACID &amp; concurrency</a>
+    <a href="#dml">3. UPDATE, DELETE, MERGE</a>
+    <a href="#tt">4. Time travel &amp; VACUUM</a>
+    <a href="#schema">5. Schema enforcement &amp; evolution</a>
+    <a href="#layout">6. OPTIMIZE, Z-ORDER &amp; liquid clustering</a>
+    <a href="#sim">7. Transaction log simulator ▶</a>
+    <a href="#merge">8. MERGE cost simulator ▶</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="log">
+    <h2>1. The transaction log</h2>
+<pre>orders/
+├── _delta_log/
+│   ├── 00000000000000000000.json        <span class="kw"># commit 0: protocol, metaData (schema, partitioning), add actions</span>
+│   ├── 00000000000000000001.json        <span class="kw"># commit 1: add / remove actions, commitInfo</span>
+│   ├── ...
+│   ├── 00000000000000000010.checkpoint.parquet   <span class="kw"># full table state every 10 commits (default)</span>
+│   └── _last_checkpoint
+├── part-00000-3f1c….snappy.parquet
+└── part-00001-9a2e….snappy.parquet</pre>
+    <ul>
+      <li>A Delta table is <b>Parquet data files plus an ordered log of JSON commits</b>. Each commit lists <code>add</code> actions (new files, with row counts and per-column min/max/null statistics) and <code>remove</code> actions (files no longer part of the table).</li>
+      <li>The <b>current snapshot</b> = replay the latest checkpoint plus the JSON commits after it. Files on disk that aren’t in the snapshot are invisible to readers.</li>
+      <li>Nothing is updated in place: an UPDATE writes new files and removes old ones in a single commit. Removed files stay on storage (“tombstones”) until VACUUM deletes them, which is what makes time travel possible.</li>
+      <li>File statistics in the log enable <b>data skipping</b>: a filter on <code>order_date</code> skips files whose min/max range doesn’t overlap, without opening them. Statistics are collected on the first 32 columns by default (<code>delta.dataSkippingNumIndexedCols</code>), so put filter columns early or configure <code>delta.dataSkippingStatsColumns</code>.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="acid">
+    <h2>2. ACID &amp; concurrency</h2>
+    <ul>
+      <li><b>Atomicity</b>: a commit is one file, <code>N.json</code>, created with put-if-absent semantics. It exists completely or not at all; a crashed writer leaves orphan data files but no commit.</li>
+      <li><b>Isolation</b>: <b>optimistic concurrency</b>. A writer reads version N, writes its files, then tries to create N+1. If another writer got there first, it checks whether the winner’s changes conflict with what it read (same files or partitions); if not, it retries as N+2, otherwise it fails with <code>ConcurrentAppendException</code> / <code>ConcurrentDeleteReadException</code>.</li>
+      <li>Default isolation level is <b>WriteSerializable</b> (appends never conflict with each other); <b>Serializable</b> is stricter.</li>
+      <li>Concurrent blind appends always succeed. Concurrent MERGEs or UPDATEs on the same partitions conflict: make conditions explicit (<code>t.date = '2026-12-01'</code>) so Delta can prove they touch different data, or rely on row-level concurrency with deletion vectors and row tracking (Databricks).</li>
+      <li>On S3, multi-cluster writers historically needed a coordination service (DynamoDB LogStore) because S3 had no put-if-absent; Databricks and newer S3 conditional writes handle this.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="dml">
+    <h2>3. UPDATE, DELETE, MERGE</h2>
+<pre>MERGE INTO silver.customers AS t
+USING updates AS s
+  ON t.customer_id = s.customer_id
+ AND t.region = s.region                        -- extra predicate lets Delta prune files and avoid conflicts
+WHEN MATCHED AND s.op = 'D' THEN DELETE
+WHEN MATCHED AND s.updated_at &gt; t.updated_at THEN UPDATE SET *
+WHEN NOT MATCHED AND s.op &lt;&gt; 'D' THEN INSERT *
+WHEN NOT MATCHED BY SOURCE AND t.region = 'EU' THEN DELETE;   -- rows missing from a full snapshot</pre>
+    <ul>
+      <li>MERGE runs in two phases: (1) an inner join of source and target to find <b>which target files contain matches</b>; (2) rewrite those files with updated, deleted and inserted rows (<b>copy-on-write</b>). Cost scales with the number and size of touched files, not the number of changed rows.</li>
+      <li>If one source row matches several target rows that’s fine, but several source rows matching the same target row raise “multiple source rows matched”: deduplicate the source first.</li>
+      <li><b>Deletion vectors</b> (merge-on-read): instead of rewriting a 1 GB file to delete 3 rows, Delta writes a small bitmap marking those rows as deleted; updates write the new row versions to new files. Writes get much cheaper, readers apply the bitmaps, and OPTIMIZE or REORG later materializes them.</li>
+      <li>Make MERGE fast: prune the target with predicates in the ON clause, cluster the target by the merge key (Z-ORDER or liquid clustering) so matches land in few files, enable deletion vectors, keep the source small and deduplicated, and avoid tiny target files.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="tt">
+    <h2>4. Time travel &amp; VACUUM</h2>
+<pre>SELECT * FROM silver.orders VERSION AS OF 42;
+SELECT * FROM silver.orders TIMESTAMP AS OF '2026-12-01 08:00';
+DESCRIBE HISTORY silver.orders;                     -- versions, operations, user, metrics
+RESTORE TABLE silver.orders TO VERSION AS OF 42;    -- a new commit that re-adds the old files
+VACUUM silver.orders RETAIN 168 HOURS;              -- delete unreferenced files older than 7 days</pre>
+    <ul>
+      <li>Time travel reads an older snapshot by replaying the log up to that version; it only works while those versions’ <b>log entries</b> (<code>delta.logRetentionDuration</code>, default 30 days) and <b>data files</b> still exist.</li>
+      <li><b>VACUUM</b> physically deletes files that are not referenced by the current version and were removed longer ago than the retention (<code>delta.deletedFileRetentionDuration</code>, default 7 days). After it, time travel to older versions fails.</li>
+      <li>Never vacuum with a retention shorter than the longest-running reader or writer: a job reading an older snapshot could lose files mid-query. Delta blocks retention under 7 days unless you disable the safety check.</li>
+      <li>Time travel isn’t a backup: use DEEP CLONE or storage-level backups for disaster recovery.</li>
+      <li><b>Change Data Feed</b> (<code>delta.enableChangeDataFeed = true</code>) records row-level inserts, updates (pre- and post-image) and deletes per version, so downstream jobs read only changes with <code>table_changes('silver.orders', 43)</code>.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="schema">
+    <h2>5. Schema enforcement &amp; evolution</h2>
+    <ul>
+      <li><b>Enforcement</b>: writes with unknown columns or incompatible types are rejected, so a bad upstream change can’t silently corrupt the table.</li>
+      <li><b>Evolution</b>: <code>.option("mergeSchema", "true")</code> or <code>spark.databricks.delta.schema.autoMerge.enabled</code> for MERGE adds new columns; <code>overwriteSchema</code> replaces the schema on overwrite.</li>
+      <li><b>Column mapping</b> (<code>delta.columnMapping.mode = 'name'</code>) allows renaming and dropping columns without rewriting data.</li>
+      <li><b>Type widening</b> (newer Delta) allows safe type changes such as INT to BIGINT. Other type changes need a rewrite.</li>
+      <li>Constraints: <code>NOT NULL</code> and <code>CHECK (amount &gt;= 0)</code> are enforced on write; generated columns (<code>order_date GENERATED ALWAYS AS (CAST(order_ts AS DATE))</code>) help partition pruning.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="layout">
+    <h2>6. OPTIMIZE, Z-ORDER &amp; liquid clustering</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Technique</th><th>What it does</th><th>Notes</th></tr>
+      <tr><td><b>OPTIMIZE</b></td><td>Bin-packs small files into ~1 GB files (a commit with <code>dataChange=false</code>)</td><td>Fixes the small files problem; streaming readers ignore it</td></tr>
+      <tr><td><b>Z-ORDER BY (col)</b></td><td>Rewrites files so rows with similar values of one or more columns are co-located: tighter min/max ranges, better skipping</td><td>Full rewrite of the affected partitions each time; effectiveness drops with more columns</td></tr>
+      <tr><td><b>Liquid clustering</b> (<code>CLUSTER BY</code>)</td><td>Incremental clustering on chosen keys; keys can be changed without rewriting; replaces partitioning and Z-ORDER for new tables</td><td><code>CLUSTER BY AUTO</code> lets Databricks choose keys from query patterns</td></tr>
+      <tr><td><b>Partitioning</b></td><td>Folders by a low-cardinality column</td><td>Only for very large tables (1 GB+ per partition); otherwise use clustering</td></tr>
+      <tr><td><b>Optimized writes / auto compaction</b></td><td>Fewer, bigger files at write time; compacts small files after writes</td><td>On by default for many Databricks operations</td></tr>
+      <tr><td><b>Predictive optimization</b></td><td>Databricks runs OPTIMIZE, VACUUM and statistics collection automatically for Unity Catalog managed tables</td><td>Removes most manual maintenance jobs</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="sim">
+    <h2>7. Transaction log simulator ▶</h2>
+    <p class="lead">Run operations against an <code>orders</code> table and watch the log grow. Each operation is one commit, one simulated day apart. Then pick a version to time travel to.</p>
+    <div class="ops" id="dl-ops"></div>
+    <div class="form">
+      <label class="ck"><input type="checkbox" id="dl-dv"> Deletion vectors enabled</label>
+      <label><span>Time travel to version <b id="dl-ttv"></b></span><input type="range" id="dl-tt" min="0" max="0" step="1" value="0"></label>
+    </div>
+    <div class="kpis" id="dl-kpis"></div>
+    <div class="grid2">
+      <div><b>_delta_log</b><div class="log" id="dl-log"></div></div>
+      <div><b>Files on storage</b>
+        <div class="legend">green: in the current version · dashed: removed (tombstone, kept for time travel) · red: deleted by VACUUM · +DV: has a deletion vector</div>
+        <div class="files" id="dl-files"></div>
+        <div class="callout info" id="dl-tt-note" style="margin-top:10px"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="merge">
+    <h2>8. MERGE cost simulator ▶</h2>
+    <p class="lead">A daily batch of changes is merged into a large customer-orders table. See how many target files Delta must read and rewrite depending on data layout, pruning and deletion vectors.</p>
+    <div class="form">
+      <label><span>Target table <b id="mg-tv"></b></span><input type="range" id="mg-t" min="1" max="4" step="0.05" value="3"></label>
+      <label><span>Target file size</span><select id="mg-fs"><option value="8">8 MB (small files)</option><option value="128">128 MB</option><option value="1024" selected>1 GB (after OPTIMIZE)</option></select></label>
+      <label><span>Rows matched (updated) <b id="mg-uv"></b></span><input type="range" id="mg-u" min="2" max="7" step="0.1" value="5"></label>
+      <label><span>Where the matched keys live</span><select id="mg-l"><option value="random" selected>spread randomly across the table</option><option value="clustered">clustered (Z-ORDER / liquid on the key)</option><option value="recent">mostly recent data (last 7 days)</option></select></label>
+      <label class="ck"><input type="checkbox" id="mg-p"> ON clause includes t.order_date &gt;= current_date() - 7</label>
+      <label class="ck"><input type="checkbox" id="mg-dv"> Deletion vectors</label>
+    </div>
+    <div class="kpis" id="mg-kpis"></div>
+    <div class="callout info" id="mg-note"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>How does Delta Lake provide ACID on object storage?</summary>Through the transaction log. Every change is a new numbered JSON commit listing added and removed data files; creating that file atomically (put-if-absent) is the commit point. Readers build a snapshot from the latest checkpoint plus later commits, so they never see partial writes. Concurrent writers use optimistic concurrency: on a version clash, Delta checks for logical conflicts and either retries or fails.</details>
+    <details><summary>Why is MERGE slow on a big table, and how do you speed it up?</summary>MERGE rewrites every file that contains at least one matched row, so a few thousand updates spread randomly across a 1 TB table can rewrite most of it. Speed it up by adding partition or date predicates to the ON clause, clustering the target by the merge key (liquid clustering / Z-ORDER), enabling deletion vectors, compacting small files, deduplicating and shrinking the source, and broadcasting a small source.</details>
+    <details><summary>What does VACUUM do, and what are the risks?</summary>It deletes data files that are no longer referenced by the current table version and were removed longer ago than the retention period (7 days by default). It saves storage but limits time travel to the retention window. With too short a retention, long-running readers or streaming queries can fail because files they still need vanish.</details>
+    <details><summary>Partitioning vs Z-ORDER vs liquid clustering?</summary>Partitioning creates folders by a low-cardinality column and is only worth it for very large tables with partitions of 1 GB or more. Z-ORDER co-locates values of a few high-cardinality columns inside files to improve data skipping, but requires full rewrites. Liquid clustering is incremental, lets you change keys without rewriting, and is the recommended default for new Databricks tables.</details>
+    <details><summary>What are deletion vectors?</summary>A merge-on-read optimization: deleting or updating rows marks them as deleted in a compact bitmap attached to the data file instead of rewriting the file. Updated rows are written to new files. This makes DELETE, UPDATE and MERGE much cheaper; readers filter out marked rows, and OPTIMIZE / REORG PURGE eventually rewrites files to drop them physically.</details>
+    <details><summary>Two jobs MERGE into the same table at the same time and one fails. Why, and what do you do?</summary>Optimistic concurrency: both read version N, the first commits N+1, the second finds that the winner modified files it read and raises a ConcurrentModification exception. Fix by making each job touch provably disjoint data (partition or date predicates in the ON clause), serializing the jobs in the orchestrator, retrying with backoff, or enabling row-level concurrency (deletion vectors plus row tracking).</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const MB = 1024 * 1024, GB = 1024 * MB, TB = 1024 * GB;
+  const size = b => b >= TB ? (b / TB).toFixed(1) + ' TB' : b >= GB ? (b / GB).toFixed(b >= 10 * GB ? 0 : 1) + ' GB' : b >= MB ? (b / MB).toFixed(b >= 10 * MB ? 0 : 1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB';
+
+  // ---------- transaction log ----------
+  // file: {id, rows, mb, addedV, removedV, removedDay, dv, vacuumed}
+  function fresh() { return { v: -1, day: 0, files: [], commits: [], next: 1 }; }
+  function live(st, v) {                    // files in snapshot v (by log replay)
+    return st.files.filter(f => f.addedV <= v && (f.removedV === undefined || f.removedV > v));
+  }
+  function commit(st, op, adds, removes, extra) {
+    st.v++; st.day++;
+    removes.forEach(f => { f.removedV = st.v; f.removedDay = st.day; });
+    adds.forEach(f => { f.addedV = st.v; st.files.push(f); });
+    st.commits.push(Object.assign({ v: st.v, day: st.day, op, adds: adds.map(f => f.id + (f.dv ? '+DV' : '')), removes: removes.map(f => f.id) }, extra || {}));
+  }
+  const nf = (st, rows, mb, dv) => ({ id: 'part-' + String(st.next++).padStart(3, '0'), rows, mb, dv: !!dv });
+  const OPS = {
+    create: { label: 'CREATE TABLE', run: st => { if (st.v >= 0) return 'Table already exists.'; commit(st, 'CREATE TABLE', [], [], { meta: true }); } },
+    insert: { label: 'INSERT (3 files)', run: st => { commit(st, 'WRITE (append)', [nf(st, 1e6, 40), nf(st, 1e6, 40), nf(st, 1e6, 40)], []); } },
+    update: { label: 'UPDATE 5 rows', run: (st, dv) => {
+      const l = live(st, st.v); if (!l.length) return 'No data to update.';
+      const t = l[0];
+      if (dv) { commit(st, 'UPDATE (deletion vector)', [nf(st, 5, 0.01)], [], { dvOn: t.id }); t.dv = true; }
+      else commit(st, 'UPDATE (copy-on-write)', [nf(st, t.rows, t.mb)], [t]);
+    } },
+    del: { label: 'DELETE 1 row', run: (st, dv) => {
+      const l = live(st, st.v); if (!l.length) return 'No data to delete.';
+      const t = l[l.length - 1];
+      if (dv) { commit(st, 'DELETE (deletion vector)', [], [], { dvOn: t.id }); t.dv = true; }
+      else commit(st, 'DELETE (copy-on-write)', [nf(st, t.rows - 1, t.mb)], [t]);
+    } },
+    merge: { label: 'MERGE (2 files touched)', run: (st, dv) => {
+      const l = live(st, st.v); if (l.length < 2) return 'MERGE needs at least two data files in this demo.';
+      const [a, b] = l.slice(0, 2);
+      if (dv) { commit(st, 'MERGE (deletion vectors)', [nf(st, 2e4, 1)], [], { dvOn: a.id + ', ' + b.id }); a.dv = b.dv = true; }
+      else commit(st, 'MERGE (copy-on-write)', [nf(st, a.rows, a.mb), nf(st, b.rows + 2e4, b.mb + 1)], [a, b]);
+    } },
+    optimize: { label: 'OPTIMIZE', run: st => {
+      const l = live(st, st.v); if (l.length < 2 && !l.some(f => f.dv)) return 'Nothing to compact.';
+      const rows = l.reduce((n, f) => n + f.rows, 0), mb = l.reduce((n, f) => n + f.mb, 0);
+      commit(st, 'OPTIMIZE (dataChange=false)', [nf(st, rows, mb)], l);
+    } },
+    vacuum: { label: 'VACUUM (7 days)', run: st => {
+      const gone = st.files.filter(f => f.removedV !== undefined && !f.vacuumed && st.day + 1 - f.removedDay > 7);
+      gone.forEach(f => { f.vacuumed = true; });
+      commit(st, 'VACUUM', [], [], { vacuumed: gone.map(f => f.id) });
+    } },
+    vacuum0: { label: 'VACUUM RETAIN 0 HOURS', run: st => {
+      const gone = st.files.filter(f => f.removedV !== undefined && !f.vacuumed);
+      gone.forEach(f => { f.vacuumed = true; });
+      commit(st, 'VACUUM (retention check disabled)', [], [], { vacuumed: gone.map(f => f.id) });
+    } },
+    wait: { label: '+ 7 days', run: st => { st.day += 7; return null; } }
+  };
+  function apply(st, op, dv) {
+    if (st.v < 0 && op !== 'create' && op !== 'wait') OPS.create.run(st);
+    return OPS[op].run(st, dv) || null;
+  }
+  function timeTravel(st, v) {
+    const files = live(st, v);
+    const missing = files.filter(f => f.vacuumed);
+    return { files, missing, ok: !missing.length, rows: files.reduce((n, f) => n + f.rows, 0) };
+  }
+
+  let st = fresh(), msg = '';
+  ['create', 'insert', 'insert'].forEach(o => apply(st, o, false));
+  $('dl-ops').innerHTML = Object.entries(OPS).map(([k, o]) => '<button data-op="' + k + '">' + o.label + '</button>').join('') + '<button class="reset" data-op="reset">Reset</button>';
+  $('dl-ops').querySelectorAll('button').forEach(b => b.onclick = () => {
+    if (b.dataset.op === 'reset') { st = fresh(); msg = ''; ['create', 'insert', 'insert'].forEach(o => apply(st, o, false)); }
+    else msg = apply(st, b.dataset.op, $('dl-dv').checked) || '';
+    $('dl-tt').max = Math.max(0, st.v); $('dl-tt').value = Math.max(0, st.v);
+    renderLog();
+  });
+  $('dl-tt').oninput = renderLog;
+  function renderLog() {
+    const v = +$('dl-tt').value;
+    $('dl-ttv').textContent = v + (v === st.v ? ' (latest)' : '');
+    let txt = '';
+    st.commits.forEach(c => {
+      txt += '<span class="v">' + String(c.v).padStart(20, '0') + '.json</span>  day ' + c.day + '  ' + c.op + '\n';
+      if (c.meta) txt += '  {"protocol"} {"metaData": schema, partitionColumns: []}\n';
+      c.adds.forEach(a => { txt += '  <span class="add">{"add": "' + a + '.parquet", stats: {numRecords, minValues, maxValues}}</span>\n'; });
+      c.removes.forEach(r => { txt += '  <span class="rm">{"remove": "' + r + '.parquet", deletionTimestamp: day ' + c.day + '}</span>\n'; });
+      if (c.dvOn) txt += '  <span class="add">{"add": "' + c.dvOn + '" with deletionVector: deletion_vector_' + c.v + '.bin}</span>\n';
+      if (c.vacuumed) txt += '  ' + (c.vacuumed.length ? '<span class="rm">deleted from storage: ' + c.vacuumed.join(', ') + '</span>' : 'no files old enough to delete') + '\n';
+      if (c.v > 0 && c.v % 10 === 0) txt += '<span class="cp">' + String(c.v).padStart(20, '0') + '.checkpoint.parquet  (full snapshot of version ' + c.v + ')</span>\n';
+    });
+    $('dl-log').innerHTML = txt || '(empty)';
+    $('dl-log').scrollTop = 1e6;
+    const cur = live(st, st.v);
+    $('dl-files').innerHTML = st.files.map(f => '<span class="f ' + (f.vacuumed ? 'gone' : cur.includes(f) ? 'live' : 'tomb') + (f.dv && !f.vacuumed ? ' dv' : '') + '" title="' + f.rows.toLocaleString() + ' rows">' + f.id + '</span>').join('');
+    const tt = timeTravel(st, v);
+    const tombs = st.files.filter(f => f.removedV !== undefined && !f.vacuumed);
+    $('dl-kpis').innerHTML = [
+      ['Current version', st.v, '', 'day ' + st.day],
+      ['Live files', cur.length, cur.length > 8 ? 'meh' : 'good', cur.filter(f => f.dv).length + ' with deletion vectors'],
+      ['Tombstoned files', tombs.length, tombs.length > 6 ? 'meh' : '', (tombs.length ? size(tombs.reduce((n, f) => n + f.mb, 0) * MB) + ' kept for time travel' : 'nothing removed yet')],
+      ['Time travel to v' + v, tt.ok ? 'works' : 'fails', tt.ok ? 'good' : 'bad', tt.ok ? tt.files.length + ' files, ' + (tt.rows / 1e6).toFixed(2) + ' M rows' : tt.missing.length + ' file(s) vacuumed']].map(([l, val, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + val + '</b><i>' + i + '</i></div>').join('');
+    $('dl-tt-note').innerHTML = (msg ? msg + ' ' : '') + (tt.ok ? 'SELECT … VERSION AS OF ' + v + ' reads ' + tt.files.map(f => f.id).join(', ') + '.' : 'SELECT … VERSION AS OF ' + v + ' fails: ' + tt.missing.map(f => f.id).join(', ') + ' no longer exist on storage (FileNotFoundException). VACUUM removed the history.');
+  }
+  $('dl-tt').max = st.v; $('dl-tt').value = st.v;
+  renderLog();
+
+  // ---------- MERGE cost ----------
+  function mergeCost(o) {
+    const fileB = o.fileMB * MB, files = Math.max(1, Math.round(o.tableB / fileB)), rowsPerFile = o.tableB / 200 / files;   // ~200 bytes/row
+    const M = o.matched;
+    let candidates = files, touched;
+    const recentFiles = Math.max(1, Math.round(files * 7 / 730));          // two years of data
+    if (o.prune) candidates = recentFiles;
+    if (o.layout === 'clustered') touched = Math.min(files, Math.ceil(M / rowsPerFile) + 2);
+    else if (o.layout === 'recent') {
+      const inRecent = M * 0.95, outside = M - inRecent;
+      touched = recentFiles * (1 - Math.exp(-inRecent / recentFiles)) + (o.prune ? 0 : (files - recentFiles) * (1 - Math.exp(-outside / Math.max(1, files - recentFiles))));
+    } else touched = files * (1 - Math.exp(-M / files));
+    let missed = 0;
+    if (o.prune) {
+      if (o.layout === 'random') { const frac = 7 / 730; missed = M * (1 - frac); touched = Math.min(candidates, candidates * (1 - Math.exp(-(M * frac) / candidates))); }
+      if (o.layout === 'clustered') { missed = M * (1 - 7 / 730); touched = Math.min(candidates, Math.ceil(M * 7 / 730 / rowsPerFile) + 1); }
+      if (o.layout === 'recent') missed = M * 0.05;
+    }
+    touched = Math.max(1, Math.round(touched));
+    const scanB = candidates * fileB * 0.15;                               // phase 1 reads only the key columns
+    const rewriteB = o.dv ? M * 200 * 1.2 : touched * fileB;
+    const seconds = (scanB + rewriteB * (o.dv ? 1 : 2)) / (2 * GB) + 20;    // ~2 GB/s cluster throughput, rewrite = read + write
+    return { files, candidates, touched, scanB, rewriteB, seconds, missed, rowsPerFile };
+  }
+  function renderMerge() {
+    const o = { tableB: Math.pow(10, +$('mg-t').value) * GB, fileMB: +$('mg-fs').value, matched: Math.round(Math.pow(10, +$('mg-u').value)), layout: $('mg-l').value, prune: $('mg-p').checked, dv: $('mg-dv').checked };
+    $('mg-tv').textContent = size(o.tableB); $('mg-uv').textContent = o.matched.toLocaleString();
+    const r = mergeCost(o);
+    const dur = s => s < 60 ? Math.round(s) + ' s' : s < 3600 ? (s / 60).toFixed(1) + ' min' : (s / 3600).toFixed(1) + ' h';
+    $('mg-kpis').innerHTML = [
+      ['Files scanned for matches', r.candidates.toLocaleString(), r.candidates > 50000 ? 'meh' : 'good', 'of ' + r.files.toLocaleString() + ' (' + size(r.scanB) + ' of key columns)'],
+      ['Files touched', r.touched.toLocaleString(), r.touched / r.files > 0.3 ? 'bad' : r.touched / r.files > 0.05 ? 'meh' : 'good', (r.touched / r.files * 100).toFixed(r.touched / r.files < 0.01 ? 2 : 0) + '% of the table'],
+      [o.dv ? 'Written (new rows + DVs)' : 'Rewritten', size(r.rewriteB), r.rewriteB > 0.3 * o.tableB ? 'bad' : r.rewriteB > 0.05 * o.tableB ? 'meh' : 'good', 'to change ' + size(o.matched * 200) + ' of rows'],
+      ['Rough duration', dur(r.seconds), r.seconds > 3600 ? 'bad' : r.seconds > 600 ? 'meh' : 'good', 'at ~2 GB/s']].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const n = [];
+    if (o.layout === 'random' && !o.dv && r.touched / r.files > 0.3) n.push('Matches are spread across the table, so almost every file contains at least one changed row and must be rewritten: write amplification of ' + Math.round(r.rewriteB / (o.matched * 200)).toLocaleString() + '×.');
+    if (o.layout === 'clustered') n.push('Clustering on the key puts matched rows in a few files, so only ' + r.touched.toLocaleString() + ' files are rewritten.');
+    if (o.dv) n.push('Deletion vectors mark the old rows instead of rewriting files; reads pay a small cost until OPTIMIZE materializes them.');
+    if (o.prune && r.missed > 1) n.push('Careful: the date predicate means ' + Math.round(r.missed).toLocaleString() + ' changes to older rows find no match and are inserted as duplicates (or skipped). Only prune when changes really are limited to recent data.');
+    if (o.prune && o.layout === 'recent') n.push('Changes are mostly recent, so the ON-clause date predicate prunes the scan to the last week without missing many rows.');
+    if (o.fileMB === 8) n.push('8 MB files mean ' + r.files.toLocaleString() + ' files to list and plan; touched fewer bytes per file but huge metadata overhead. Run OPTIMIZE.');
+    $('mg-note').innerHTML = n.join(' ') || 'A cheap merge for this layout.';
+    return r;
+  }
+  ['mg-t', 'mg-u'].forEach(id => { $(id).oninput = renderMerge; });
+  ['mg-fs', 'mg-l', 'mg-p', 'mg-dv'].forEach(id => { $(id).onchange = renderMerge; });
+  renderMerge();
+
+  window.__deltaSim = { fresh, apply, live, timeTravel, mergeCost, getState: () => st };
+})();
+</script>
+</body>
+</html>

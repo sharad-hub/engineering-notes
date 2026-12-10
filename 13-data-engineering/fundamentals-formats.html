@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Data Engineering Fundamentals: Batch vs Streaming, ETL vs ELT, File Formats, Parquet Internals</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0d9488; --c-soft: #ccfbf1; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #042f2e; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .fmt td.num { text-align: right; font-family: Consolas, monospace; }
+  .fmt tr.best td { background: var(--c-soft); font-weight: 600; }
+  .fmt .bar { height: 8px; background: var(--c); border-radius: 3px; margin-top: 3px; }
+  .vals { font: .8rem/1.6 Consolas, monospace; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; margin: 8px 0; overflow-x: auto; white-space: nowrap; }
+  .vals .d { color: var(--c); font-weight: 700; } .vals .run { background: var(--c-soft); border-radius: 4px; padding: 0 3px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .pq { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; font: .8rem Consolas, monospace; }
+  .pq div { border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; background: var(--bg); }
+  .pq .rg { margin-left: 16px; } .pq .cc { margin-left: 32px; color: var(--muted); } .pq .ft { border-color: var(--c); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#0d9488">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Data Engineering topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>📦 Fundamentals &amp; file formats</h1>
+    <p>Part 1 of the Data Engineering series. What data engineers build, batch vs streaming, ETL vs ELT, warehouses, lakes and lakehouses, row vs columnar formats (CSV, JSON, Avro, ORC, Parquet), how Parquet stores and encodes data, compression and splittability, partition layouts and the small files problem. With a format and query cost simulator and a Parquet encoding simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#role">1. What data engineers build</a>
+    <a href="#batch">2. Batch vs streaming</a>
+    <a href="#etl">3. ETL vs ELT, lake vs warehouse</a>
+    <a href="#formats">4. File formats</a>
+    <a href="#parquet">5. Inside a Parquet file</a>
+    <a href="#scan">6. Format &amp; query cost simulator ▶</a>
+    <a href="#encoding">7. Parquet encoding simulator ▶</a>
+    <a href="#layout">8. Compression &amp; layout</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="role">
+    <h2>1. What data engineers build</h2>
+    <p>Data engineers build and run the systems that move data from where it is produced (applications, databases, events, SaaS tools, files) to where it creates value (reports, dashboards, data products, machine learning features, APIs), in a form that is correct, timely, documented and affordable.</p>
+    <ul>
+      <li><b>Ingestion</b>: pull or receive data from sources: database extracts and CDC, APIs, files, event streams.</li>
+      <li><b>Storage</b>: data lakes (object storage), warehouses, lakehouse table formats (Delta, Iceberg).</li>
+      <li><b>Transformation</b>: clean, deduplicate, conform, join, aggregate: Spark, SQL, dbt.</li>
+      <li><b>Serving</b>: tables and semantic models for BI, feature tables, reverse ETL back to apps.</li>
+      <li><b>Operations</b>: orchestration, data quality, lineage, governance, cost, reliability (SLAs on freshness).</li>
+    </ul>
+    <p>Interviews test two things: <b>fundamentals</b> (formats, SQL, modelling, distributed processing) and <b>judgment</b> (idempotent pipelines, backfills, late data, cost, quality). This course covers both.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="batch">
+    <h2>2. Batch vs streaming</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Batch</th><th>Micro-batch / streaming</th></tr>
+      <tr><td>Latency</td><td>Minutes to a day</td><td>Seconds to minutes</td></tr>
+      <tr><td>Input</td><td>A bounded set (yesterday’s files, a table snapshot)</td><td>An unbounded stream (Kafka, Event Hubs, Kinesis, CDC)</td></tr>
+      <tr><td>Hard parts</td><td>Volume, backfills, idempotent reruns</td><td>State, late and out-of-order events, exactly-once sinks, 24/7 operations</td></tr>
+      <tr><td>Tools</td><td>Spark, SQL warehouses, dbt, ADF / Glue</td><td>Spark Structured Streaming, Flink, Kafka Streams, Stream Analytics</td></tr>
+      <tr><td>Cost</td><td>Compute only while running</td><td>Always-on compute (or frequent triggers)</td></tr>
+    </table></div>
+    <p>Choose streaming only when the business needs fresh data (fraud, monitoring, personalization). Many “real-time” requests are happy with 15-minute micro-batches, which are far cheaper and simpler. Modern engines blur the line: the same Spark code can run as a scheduled <code>availableNow</code> batch or continuously.</p>
+    <p><b>Lambda architecture</b> (separate batch and speed layers) has mostly given way to <b>Kappa</b>-style designs or lakehouse tables that support both batch and streaming reads and writes.</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="etl">
+    <h2>3. ETL vs ELT, lake vs warehouse</h2>
+    <ul>
+      <li><b>ETL</b>: transform before loading into the target. Classic with on-premises warehouses where storage and compute were expensive; still used for sensitive data that must be masked before landing.</li>
+      <li><b>ELT</b>: load raw data first, then transform inside the platform with SQL or Spark. The default today: raw data stays available for reprocessing, and transformations are versioned code (dbt, notebooks, pipelines).</li>
+      <li><b>Data warehouse</b> (Synapse dedicated pool, Snowflake, Redshift, BigQuery, Fabric Warehouse): managed storage, SQL, strong performance for BI, structured data.</li>
+      <li><b>Data lake</b> (ADLS Gen2, S3): cheap object storage for any data in open formats, but on its own no transactions, no schema enforcement and “data swamp” risk.</li>
+      <li><b>Lakehouse</b>: open table formats (Delta Lake, Apache Iceberg, Hudi) add ACID transactions, schema enforcement, time travel and fast metadata on top of the lake, so one copy of the data serves BI, data science and streaming.</li>
+      <li><b>Medallion</b> layering in a lakehouse: <b>Bronze</b> (raw, as received), <b>Silver</b> (cleaned, conformed, deduplicated), <b>Gold</b> (business-level aggregates and models).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="formats">
+    <h2>4. File formats</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Format</th><th>Layout</th><th>Schema</th><th>Strengths</th><th>Weaknesses</th></tr>
+      <tr><td>CSV</td><td>Row, text</td><td>None (header at best)</td><td>Universal, human-readable</td><td>No types, quoting and delimiter bugs, large, slow to parse; gzip makes it unsplittable</td></tr>
+      <tr><td>JSON (lines)</td><td>Row, text</td><td>Self-describing per record</td><td>Nested data, APIs, logs</td><td>Repeated keys make it big; slow to parse; schema drift</td></tr>
+      <tr><td>Avro</td><td>Row, binary</td><td>Embedded schema, evolution rules</td><td>Fast writes, streaming (Kafka with schema registry), CDC</td><td>Reading a few columns still reads whole rows</td></tr>
+      <tr><td>ORC</td><td>Columnar</td><td>Embedded</td><td>Hive ecosystem, good compression</td><td>Less universal than Parquet</td></tr>
+      <tr><td>Parquet</td><td>Columnar, binary</td><td>Embedded</td><td>Column pruning, predicate pushdown, excellent compression; the analytics default</td><td>Not appendable in place; slow for single-row lookups and writes; needs a table format for transactions</td></tr>
+    </table></div>
+    <p><b>Rule of thumb</b>: row formats for writing records one at a time (events, CDC), columnar for analytics (scan few columns of many rows). Delta Lake and Iceberg tables store their data as Parquet files.</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="parquet">
+    <h2>5. Inside a Parquet file</h2>
+    <div class="pq">
+      <div>Magic “PAR1”</div>
+      <div class="rg">Row group 1 (typically 128 MB – 1 GB of rows)</div>
+      <div class="cc">Column chunk: order_id → pages (dictionary page, data pages)</div>
+      <div class="cc">Column chunk: country → pages</div>
+      <div class="cc">Column chunk: amount → pages</div>
+      <div class="rg">Row group 2 …</div>
+      <div class="ft">Footer: schema, row group locations, per column chunk min/max/null count statistics</div>
+    </div>
+    <ul>
+      <li>A reader first reads the <b>footer</b>, then only the <b>column chunks</b> it needs (<b>column pruning</b>).</li>
+      <li>Using the <b>min/max statistics</b> it skips row groups that can’t match the filter (<b>predicate pushdown</b>). This only works well if data is <b>sorted or clustered</b> on the filter column; on random data every row group’s range covers the value.</li>
+      <li>Within a column, values are <b>encoded</b> (dictionary, run-length, bit-packing, delta) and then <b>compressed</b> (Snappy, Zstd, Gzip) per page. Similar values next to each other compress dramatically.</li>
+      <li>Nested data is stored with repetition and definition levels (Dremel encoding), so arrays and structs are columnar too.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="scan">
+    <h2>6. Format &amp; query cost simulator ▶</h2>
+    <p class="lead">A sales table queried by a serverless engine that charges per TB scanned (like Athena or BigQuery on-demand, about $5/TB). The query reads a few columns with a filter. Compare how much each format stores and scans. Size factors are typical, not exact.</p>
+    <div class="form">
+      <label><span>Rows <b id="sc-rv"></b></span><input type="range" id="sc-r" min="1" max="5000" step="1" value="1000"></label>
+      <label><span>Columns in the table <b id="sc-cv"></b></span><input type="range" id="sc-c" min="2" max="200" step="1" value="40"></label>
+      <label><span>Columns the query reads <b id="sc-kv"></b></span><input type="range" id="sc-k" min="1" max="200" step="1" value="4"></label>
+      <label><span>Rows matching the filter <b id="sc-fv"></b></span><input type="range" id="sc-f" min="0" max="100" step="0.5" value="2"></label>
+      <label class="ck"><input type="checkbox" id="sc-sort"> Data sorted / clustered on the filter column</label>
+      <label class="ck"><input type="checkbox" id="sc-part" checked> Partitioned by date folders</label>
+      <label><span>Days of a year the query covers <b id="sc-dv"></b></span><input type="range" id="sc-d" min="1" max="365" step="1" value="30"></label>
+      <label><span>Queries per day <b id="sc-qv"></b></span><input type="range" id="sc-q" min="1" max="2000" step="1" value="200"></label>
+    </div>
+    <div class="tablewrap"><table class="fmt" id="sc-table"></table></div>
+    <div class="callout info" id="sc-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="encoding">
+    <h2>7. Parquet encoding simulator ▶</h2>
+    <p class="lead">10,000 values of one column. See how Parquet’s encodings shrink it before any compression codec runs, and how sort order changes the result.</p>
+    <div class="form">
+      <label><span>Column</span><select id="en-k"><option value="country">country (20 values, random order)</option><option value="countrySorted">country (20 values, sorted)</option><option value="status" selected>status (3 values, long runs)</option><option value="id">order_id (sequential integers)</option><option value="uuid">event_id (random UUIDs)</option><option value="price">price (random decimals)</option></select></label>
+    </div>
+    <div class="vals" id="en-vals"></div>
+    <div class="kpis" id="en-kpis"></div>
+    <div class="callout info" id="en-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="layout">
+    <h2>8. Compression &amp; layout</h2>
+    <ul>
+      <li><b>Codecs</b>: Snappy (fast, moderate ratio, the long-time Spark default), <b>Zstd</b> (better ratio at similar speed, increasingly the default), Gzip (good ratio, slow), LZ4. Inside Parquet, compression is per page, so files remain splittable whatever the codec.</li>
+      <li><b>Splittability</b>: a plain <code>.csv.gz</code> file can’t be split, so one task reads the whole file; bzip2 is splittable but slow. Prefer Parquet, or many reasonably sized compressed files.</li>
+      <li><b>Partition layout</b>: Hive-style folders (<code>/sales/date=2026-01-15/part-0001.parquet</code>) let engines skip folders by filter (<b>partition pruning</b>). Partition by a low-cardinality column used in most filters (date), never by high-cardinality ids.</li>
+      <li><b>File size</b>: aim for roughly 128 MB – 1 GB files. Thousands of tiny files (the <b>small files problem</b>) mean slow listing, too many tasks and poor compression; fix with compaction (<code>OPTIMIZE</code>, Iceberg rewrite) and sensible write partitioning.</li>
+      <li><b>Schema evolution</b>: Avro and Parquet support adding nullable columns; renames and type changes need care. Table formats (Delta, Iceberg) track schema changes in metadata and Iceberg supports renames safely by column ids.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>Why is Parquet faster than CSV for analytics?</summary>It is columnar, so a query reads only the columns it needs; it stores min/max statistics per row group so readers skip row groups that can’t match; values are typed, encoded (dictionary, RLE, delta) and compressed per column, often 5–10× smaller than CSV; and there is no text parsing. CSV must be read and parsed fully for every query.</details>
+    <details><summary>When would you choose Avro over Parquet?</summary>For row-oriented, write-heavy flows: Kafka/Event Hubs messages with a schema registry, CDC streams, landing raw records one at a time. Avro carries its schema and has well-defined evolution rules. Downstream, convert to Parquet (or a Delta/Iceberg table) for analytics.</details>
+    <details><summary>ETL or ELT?</summary>ELT by default on modern platforms: land raw data cheaply, transform with versioned SQL/Spark inside the lakehouse or warehouse, and keep raw data for reprocessing and audits. ETL when data must be filtered or masked before it lands (PII, regulatory), or when the target can’t transform at scale.</details>
+    <details><summary>What is predicate pushdown, and when does it fail?</summary>The engine passes filters down to the reader, which uses Parquet footer statistics (and partition folders) to skip data. It fails when data isn’t sorted or clustered on the filter column (every row group’s min/max range includes the value), when the filter wraps the column in a function or cast, for some UDF filters, and when statistics are missing (some writers, very long strings).</details>
+    <details><summary>Why is a lakehouse table format needed on top of Parquet?</summary>Plain Parquet folders have no atomic commits (readers see half-written jobs), no updates or deletes without rewriting partitions, no schema enforcement, slow listing on object storage and no history. Delta Lake and Iceberg add a transaction log or metadata tree with ACID commits, MERGE/UPDATE/DELETE, time travel, schema evolution and file-level statistics.</details>
+    <details><summary>How do you pick a partition column?</summary>Low to moderate cardinality, present in most query filters, and resulting in partitions of at least a few hundred MB to GBs. Date is the classic. Over-partitioning (by customer id, or by hour on small data) produces small files and slow planning; consider clustering (Z-order, liquid clustering, Iceberg sort orders) instead for high-cardinality filters.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const BYTES_PER_CELL = 20;                         // average text bytes per value in CSV
+  const FORMATS = [
+    { id: 'csvgz', name: 'CSV (gzip)', factor: 0.3, columnar: false, parse: 3, splittable: 'no (one task per file)' },
+    { id: 'json', name: 'JSON lines (gzip)', factor: 0.45, columnar: false, parse: 4, splittable: 'no (gzip)' },
+    { id: 'avro', name: 'Avro (snappy)', factor: 0.35, columnar: false, parse: 1.3, splittable: 'yes' },
+    { id: 'parquet', name: 'Parquet (snappy)', factor: 0.18, columnar: true, parse: 1, splittable: 'yes' }
+  ];
+  function scan(o) {
+    const rawBytes = o.rowsM * 1e6 * o.cols * BYTES_PER_CELL;
+    const partFrac = o.partitioned ? Math.min(1, o.days / 365) : 1;
+    const k = Math.min(o.selCols, o.cols);
+    const rows = FORMATS.map(f => {
+      const stored = rawBytes * f.factor;
+      let scanned = stored * partFrac;
+      if (f.columnar) {
+        scanned *= k / o.cols;
+        if (o.sorted) scanned *= Math.max(o.selectivity, 0.01);               // row groups skipped by min/max stats
+      }
+      const tb = scanned / 1e12;
+      const perQuery = tb * 5;
+      const seconds = scanned / 2e9 * f.parse + 1;                            // 2 GB/s engine throughput + overhead
+      return { id: f.id, name: f.name, stored, scanned, perQuery, monthly: perQuery * o.qpd * 30, seconds, splittable: f.splittable };
+    });
+    const best = rows.reduce((a, b) => b.scanned < a.scanned ? b : a).id;
+    const csv = rows[0], pq = rows[3];
+    return { rows, best, ratio: csv.scanned / Math.max(1, pq.scanned), partFrac };
+  }
+
+  function rnd(seed) { return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  const COUNTRIES = ['NL', 'DE', 'FR', 'GB', 'ES', 'IT', 'PL', 'SE', 'NO', 'DK', 'BE', 'AT', 'CH', 'IE', 'PT', 'FI', 'CZ', 'GR', 'HU', 'RO'];
+  function column(kind) {
+    const r = rnd(7), N = 10000, v = [];
+    for (let i = 0; i < N; i++) {
+      if (kind === 'country' || kind === 'countrySorted') v.push(COUNTRIES[Math.floor(Math.pow(r(), 2) * 20)]);
+      else if (kind === 'status') v.push(i < 7200 ? 'DELIVERED' : i < 9500 ? 'SHIPPED' : 'PENDING');
+      else if (kind === 'id') v.push(100000 + i);
+      else if (kind === 'uuid') v.push([8, 4, 4, 4, 12].map(n => Array.from({ length: n }, () => '0123456789abcdef'[Math.floor(r() * 16)]).join('')).join('-'));
+      else v.push(Math.round(r() * 100000) / 100);
+    }
+    if (kind === 'countrySorted') v.sort();
+    return v;
+  }
+  function encode(kind) {
+    const v = column(kind), N = v.length;
+    const isStr = typeof v[0] === 'string';
+    const plainOf = x => isStr ? 4 + x.length : 8;
+    const plain = v.reduce((s, x) => s + plainOf(x), 0);
+    const distinct = [...new Set(v)];
+    const out = { plain, distinct: distinct.length, N, sample: v.slice(0, 14) };
+    if (kind === 'id') {                                                     // DELTA_BINARY_PACKED: deltas of 1 need ~0 bits
+      const deltas = new Set(v.slice(1).map((x, i) => x - v[i]));
+      const bits = Math.max(1, Math.ceil(Math.log2(Math.max(...deltas) + 1)));
+      Object.assign(out, { encoding: 'Delta (DELTA_BINARY_PACKED)', encoded: 8 + Math.ceil(N * (deltas.size === 1 ? 0 : bits) / 8) + Math.ceil(N / 128) * 2, bitWidth: deltas.size === 1 ? 0 : bits, runs: 0 });
+      return finish(out);
+    }
+    if (distinct.length > N * 0.4) {                                          // dictionary would be too large: writer falls back to plain
+      Object.assign(out, { encoding: 'Plain (dictionary fallback)', encoded: plain, bitWidth: isStr ? 'n/a' : 64, runs: 0 });
+      return finish(out);
+    }
+    const dict = new Map(distinct.map((x, i) => [x, i]));
+    const bitWidth = Math.max(1, Math.ceil(Math.log2(distinct.length)));
+    let bytes = distinct.reduce((s, x) => s + plainOf(x), 0), runs = 0, packed = 0, i = 0;
+    while (i < N) {
+      let j = i; while (j < N && v[j] === v[i]) j++;
+      if (j - i >= 8) { runs++; bytes += 1 + Math.ceil(bitWidth / 8); } else packed += j - i;
+      i = j;
+    }
+    bytes += Math.ceil(packed * bitWidth / 8);
+    Object.assign(out, { encoding: 'Dictionary + RLE / bit-packing', encoded: bytes, bitWidth, runs, dict });
+    return finish(out);
+  }
+  function finish(o) { o.ratio = o.plain / Math.max(1, o.encoded); return o; }
+
+  const size = b => b >= 1e12 ? (b / 1e12).toFixed(2) + ' TB' : b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : b >= 1e6 ? (b / 1e6).toFixed(1) + ' MB' : b >= 1e3 ? (b / 1e3).toFixed(1) + ' KB' : Math.round(b) + ' B';
+  const money = v => v < 0.01 ? '&lt; $0.01' : v < 100 ? '$' + v.toFixed(2) : '$' + Math.round(v).toLocaleString();
+  const dur = s => s < 60 ? s.toFixed(s < 10 ? 1 : 0) + ' s' : (s / 60).toFixed(1) + ' min';
+
+  function renderScan() {
+    const o = { rowsM: +$('sc-r').value, cols: +$('sc-c').value, selCols: +$('sc-k').value, selectivity: +$('sc-f').value / 100, sorted: $('sc-sort').checked, partitioned: $('sc-part').checked, days: +$('sc-d').value, qpd: +$('sc-q').value };
+    $('sc-rv').textContent = o.rowsM >= 1000 ? (o.rowsM / 1000).toFixed(1) + ' billion' : o.rowsM + ' million'; $('sc-cv').textContent = o.cols; $('sc-kv').textContent = Math.min(o.selCols, o.cols); $('sc-fv').textContent = o.selectivity * 100 + '%'; $('sc-dv').textContent = o.partitioned ? o.days : 'n/a'; $('sc-qv').textContent = o.qpd;
+    const r = scan(o);
+    const mx = Math.max(...r.rows.map(x => x.scanned), 1);
+    $('sc-table').innerHTML = '<tr><th>Format</th><th class="num">Stored</th><th>Scanned per query</th><th class="num">Time</th><th class="num">Cost / query</th><th class="num">Cost / month</th><th>Splittable</th></tr>' +
+      r.rows.map(x => '<tr class="' + (x.id === r.best ? 'best' : '') + '"><td>' + x.name + '</td><td class="num">' + size(x.stored) + '</td><td>' + size(x.scanned) + '<div class="bar" style="width:' + Math.max(1, x.scanned / mx * 100).toFixed(1) + '%"></div></td><td class="num">' + dur(x.seconds) + '</td><td class="num">' + money(x.perQuery) + '</td><td class="num">' + money(x.monthly) + '</td><td>' + x.splittable + '</td></tr>').join('');
+    const notes = ['Parquet scans ' + Math.round(r.ratio) + '× less data than gzipped CSV for this query.'];
+    if (!o.sorted && o.selectivity < 0.2) notes.push('The filter matches only ' + o.selectivity * 100 + '% of rows, but the data isn’t sorted on that column, so min/max statistics can’t skip row groups. Sorting or clustering (Z-order, liquid clustering) would cut the scan further.');
+    if (o.sorted) notes.push('Data is clustered on the filter column, so Parquet skips row groups whose min/max range can’t match.');
+    if (!o.partitioned) notes.push('Without date partitions, every query scans the whole year. Partition pruning is the cheapest optimization there is.');
+    if (o.selCols / o.cols > 0.5) notes.push('The query reads most columns, so columnar storage helps less: SELECT * is the enemy of column pruning.');
+    $('sc-note').innerHTML = notes.join(' ');
+    return r;
+  }
+
+  function renderEnc() {
+    const r = encode($('en-k').value);
+    const s = r.sample.map((x, i) => { const runStart = i === 0 || r.sample[i - 1] !== x; return (r.dict ? '<span class="' + (!runStart ? 'run' : '') + '">' + x + '<span class="d">→' + r.dict.get(x) + '</span></span>' : '<span>' + x + '</span>'); }).join(' ');
+    $('en-vals').innerHTML = 'First values: ' + s + ' …' + (r.dict ? '<br>Dictionary: ' + [...r.dict.entries()].slice(0, 12).map(([k, i]) => i + '=' + k).join(', ') + (r.dict.size > 12 ? ', …' : '') : '');
+    $('en-kpis').innerHTML = [
+      ['Plain size', size(r.plain), '', r.N.toLocaleString() + ' values'],
+      ['Encoded size', size(r.encoded), r.ratio > 5 ? 'good' : r.ratio > 1.5 ? 'meh' : 'bad', r.encoding],
+      ['Shrink factor', r.ratio.toFixed(1) + '×', r.ratio > 5 ? 'good' : r.ratio > 1.5 ? 'meh' : 'bad', 'before Snappy/Zstd'],
+      ['Distinct values', r.distinct.toLocaleString(), '', r.runs ? r.runs + ' RLE runs, ' + r.bitWidth + ' bits per index' : 'bit width ' + r.bitWidth]].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const N = {
+      country: 'Only 20 distinct values: each is stored once in the dictionary and the column becomes 5-bit indices. Values are in random order, so there are few runs.',
+      countrySorted: 'Same values, sorted: the indices form long runs, and run-length encoding stores each run as one value plus a count. This is why sorting or clustering data before writing shrinks files and speeds up scans.',
+      status: 'Low cardinality with long runs is Parquet’s best case: thousands of values collapse into a handful of runs.',
+      id: 'Sequential integers use delta encoding: store the first value and the (constant) differences, which need almost no bits.',
+      uuid: 'Random UUIDs are all distinct: a dictionary would be as big as the data, so the writer falls back to plain encoding. High-cardinality random strings compress poorly; store UUIDs as 16-byte binary if you can.',
+      price: 'Mostly distinct decimals: no dictionary benefit. A general codec like Zstd still helps a little; storing decimals as scaled integers helps more.'
+    };
+    $('en-note').innerHTML = N[$('en-k').value];
+    return r;
+  }
+
+  ['sc-r', 'sc-c', 'sc-k', 'sc-f', 'sc-d', 'sc-q'].forEach(id => { $(id).oninput = renderScan; });
+  ['sc-sort', 'sc-part'].forEach(id => { $(id).onchange = renderScan; });
+  $('en-k').onchange = renderEnc;
+  renderScan(); renderEnc();
+
+  window.__fmtSim = { scan, encode };
+})();
+</script>
+</body>
+</html>

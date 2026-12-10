@@ -1,0 +1,489 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scalability Fundamentals</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #059669; --c-soft: #d1fae5; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #064e3b; } }
+  .cap { display: grid; grid-template-columns: minmax(260px, 1fr) 1.2fr; gap: 18px; margin-top: 10px; }
+  .sl { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; align-items: center; margin-bottom: 8px; font-size: .88rem; }
+  .sl input[type=range] { grid-column: 1 / -1; width: 100%; accent-color: var(--c); }
+  .sl b { font-family: Consolas, monospace; }
+  .bar { margin: 8px 0; }
+  .bar .lbl { display: flex; justify-content: space-between; font-size: .85rem; }
+  .bar .trk { height: 14px; background: var(--bg); border: 1px solid var(--border); border-radius: 99px; overflow: hidden; }
+  .bar .fill { height: 100%; width: 0; border-radius: 99px; transition: width .35s, background .35s; }
+  .bar.neck .lbl { font-weight: 700; }
+  .bar.neck .trk { outline: 2px solid var(--bad); outline-offset: 1px; }
+  .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .75rem; }
+  .kpi b { font: 700 1.1rem Consolas, monospace; }
+  .warns div { font-size: .85rem; padding: 6px 10px; border-radius: 8px; margin: 5px 0; }
+  .warns .w-bad { background: var(--bad-soft); color: var(--bad); }
+  .warns .w-warn { background: var(--warn-soft); color: var(--warn); }
+  .warns .w-ok { background: var(--ok-soft); color: var(--ok); }
+  .story { font-size: .9rem; }
+  .curve path.c { fill: none; stroke: var(--c); stroke-width: 2.5; }
+  .fan { display: flex; flex-wrap: wrap; gap: 3px; margin: 8px 0; }
+  .fan span { width: 14px; height: 14px; border-radius: 3px; background: var(--ok); opacity: .85; }
+  .fan span.slow { background: var(--bad); }
+  @media (max-width: 860px) { .cap { grid-template-columns: 1fr; } .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#059669">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Microservices topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>📈 Scalability fundamentals: architecting for scale</h1>
+    <p>Part 1 of the Scaling &amp; Production series. The maths behind scaling (Little's law, queueing, tail latency), the scale cube, stateless design, finding the bottleneck, autoscaling basics, capacity planning, and the incidents that happen when you get it wrong</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#terms">1. Words that matter</a>
+    <a href="#little">2. Little's law</a>
+    <a href="#queue">3. Utilization &amp; the latency knee</a>
+    <a href="#tail">4. Tail latency &amp; fan-out ▶</a>
+    <a href="#cube">5. The scale cube</a>
+    <a href="#stateless">6. Stateless services</a>
+    <a href="#sim">7. Find the bottleneck ▶</a>
+    <a href="#tiers">8. Scaling each tier</a>
+    <a href="#auto">9. Autoscaling basics</a>
+    <a href="#plan">10. Capacity planning &amp; load tests</a>
+    <a href="#checklist">11. Scalable architecture checklist</a>
+    <a href="#incidents">12. Real-world incidents</a>
+    <a href="#qa">13. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="terms">
+    <h2>1. Words that matter (and are often mixed up)</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Term</th><th>Meaning</th><th>Example</th></tr>
+      <tr><td><b>Performance</b></td><td>How fast <i>one</i> request is</td><td>GET /orders takes 40 ms</td></tr>
+      <tr><td><b>Scalability</b></td><td>Ability to handle <b>more load by adding resources</b>, ideally linearly</td><td>2× pods → about 2× throughput at the same latency</td></tr>
+      <tr><td><b>Elasticity</b></td><td>Adding and removing resources <b>automatically</b> as load changes</td><td>HPA scales 4 → 20 pods at 9 am, back to 4 at night</td></tr>
+      <tr><td><b>Throughput</b></td><td>Work completed per unit of time</td><td>3,000 requests/s</td></tr>
+      <tr><td><b>Latency (p50/p95/p99)</b></td><td>Time per request, as a distribution. <b>Averages hide pain</b></td><td>p50 40 ms, p99 900 ms means 1 in 100 users waits about a second</td></tr>
+      <tr><td><b>Availability</b></td><td>Fraction of time or requests served successfully</td><td>99.9% ≈ 43 min of downtime per month</td></tr>
+      <tr><td><b>Saturation</b></td><td>How "full" a resource is: queue length, utilization</td><td>DB at 95% CPU, 300 requests waiting for a connection</td></tr>
+    </table></div>
+    <div class="callout"><b>Interview framing:</b> "A system is scalable if, when load grows by k×, I can add about k× resources and keep latency and error rate within the SLO, without redesigning it. The job of architecture is to make sure the thing I add resources to is actually the bottleneck."</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="little">
+    <h2>2. Little's law: the one formula you need</h2>
+    <div class="two">
+      <div>
+        <p class="lead" style="font-size:1.3rem;text-align:center;margin:10px 0"><b>L = λ × W</b></p>
+        <ul>
+          <li><b>L</b>: average number of requests <b>in flight</b> (concurrency)</li>
+          <li><b>λ</b>: arrival rate (requests per second)</li>
+          <li><b>W</b>: average time each request spends in the system (latency)</li>
+        </ul>
+        <p>It holds for any stable system: a pod, a DB connection pool, a queue, a whole datacenter.</p>
+      </div>
+      <div class="callout info" style="margin:0"><b>Worked example</b>
+        <p style="margin:.4em 0">2,000 req/s, each takes 150 ms → <b>L = 2000 × 0.15 = 300</b> requests in flight.</p>
+        <ul style="margin:0">
+          <li>Each request holds a DB connection for 20 ms → 2000 × 0.02 = <b>40 connections</b> busy on average. A pool of 100 is fine.</li>
+          <li>A downstream dependency slows from 150 ms to 3 s → L = 2000 × 3 = <b>6,000</b> in flight. Threads, sockets, memory and pools all explode, though the request rate didn't change at all. <b>This is how slowness becomes an outage.</b></li>
+        </ul></div>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="queue">
+    <h2>3. Utilization &amp; the latency knee</h2>
+    <p class="lead">A resource that's busy a fraction ρ of the time makes new arrivals wait. For a simple queue, <b>response time ≈ service time / (1 − ρ)</b>. At 50% busy, latency doubles. At 90%, it's 10×. At 99%, it's 100×.</p>
+    <div class="two">
+      <figure class="fig curve" style="margin:0">
+        <svg viewBox="0 0 340 220" width="100%" role="img" aria-label="Latency multiplier versus utilization; flat until about 70 percent then rises steeply">
+          <line x1="40" y1="190" x2="330" y2="190" stroke="#94a3b8"/><line x1="40" y1="10" x2="40" y2="190" stroke="#94a3b8"/>
+          <g font-size="10" style="fill:#64748b"><text x="40" y="205">0%</text><text x="170" y="205">50%</text><text x="300" y="205">100%</text>
+            <text x="2" y="190">1×</text><text x="2" y="118">5×</text><text x="2" y="28">10×+</text><text x="120" y="218">utilization ρ</text></g>
+          <rect x="210" y="10" width="45" height="180" fill="#f59e0b" opacity=".12"/><text x="214" y="24" font-size="9.5" style="fill:#d97706">knee</text>
+          <rect x="255" y="10" width="75" height="180" fill="#dc2626" opacity=".10"/><text x="262" y="24" font-size="9.5" style="fill:#dc2626">danger</text>
+          <path class="c" id="q-curve"/>
+          <circle id="q-dot" r="6" fill="#dc2626"/>
+        </svg>
+      </figure>
+      <div>
+        <div class="sl"><span>Utilization ρ</span><b id="q-val">70%</b><input type="range" id="q-rho" min="5" max="98" value="70"></div>
+        <div class="kpis" style="grid-template-columns:1fr 1fr">
+          <div class="kpi"><small>Service time</small><b>20 ms</b></div>
+          <div class="kpi"><small>Response time ≈ S/(1−ρ)</small><b id="q-rt">67 ms</b></div>
+        </div>
+        <ul>
+          <li>This is why HPA targets are <b>60–70% CPU</b>, not 95%. The headroom absorbs bursts and the time it takes new pods to start.</li>
+          <li>Many parallel servers (cores, pods, connections) let you run hotter before the knee. That's the benefit of <b>pooling</b> over many small dedicated pools.</li>
+          <li>Past 100%, the queue grows <b>without limit</b>. Latency doesn't plateau; requests time out.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="tail">
+    <h2>4. Tail latency &amp; fan-out ▶</h2>
+    <p class="lead">If one page calls N services in parallel and waits for all of them, the page is slow whenever <b>any</b> call is slow. P(page hits at least one p99 call) = 1 − 0.99<sup>N</sup>.</p>
+    <div class="two">
+      <div>
+        <div class="sl"><span>Downstream calls per request (N)</span><b id="f-nv">10</b><input type="range" id="f-n" min="1" max="100" value="10"></div>
+        <div class="sl"><span>Each call is "slow" with probability</span><b id="f-pv">1%</b><input type="range" id="f-p" min="1" max="10" value="1"></div>
+        <div class="kpis" style="grid-template-columns:1fr 1fr">
+          <div class="kpi"><small>Requests hitting ≥ 1 slow call</small><b id="f-res">9.6%</b></div>
+          <div class="kpi"><small>So the page's own p99 is…</small><b id="f-pct">≈ downstream p90</b></div>
+        </div>
+        <div class="fan" id="f-grid" aria-label="100 sample requests; red ones hit a slow call"></div>
+        <small style="color:var(--muted)">100 simulated page loads: red ones waited for a slow downstream call.</small>
+      </div>
+      <div class="callout warn" style="margin:0"><b>How to fight tail latency</b>
+        <ul style="margin:.4em 0 0">
+          <li>Reduce fan-out: aggregate data ahead of time (read models, section 8), and avoid chatty service-to-service calls.</li>
+          <li><b>Timeouts with a budget</b>: the whole request has 800 ms, so each call gets what's left, not its own 30 s.</li>
+          <li><b>Hedged requests</b>: after p95 time, send a second request to another replica and take the first answer (reads only, and it costs extra load).</li>
+          <li>Graceful degradation: render the page without recommendations if that call is late.</li>
+          <li>Find the source of slow calls: GC pauses, cold caches, noisy neighbours, retries, lock contention.</li>
+        </ul></div>
+    </div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="cube">
+    <h2>5. The scale cube: three ways to scale</h2>
+    <figure class="fig">
+      <svg viewBox="0 0 720 230" width="100%" role="img" aria-label="Scale cube with X axis cloning, Y axis functional decomposition, Z axis data partitioning">
+        <defs><marker id="c1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#059669"/></marker></defs>
+        <g stroke="#059669" stroke-width="2.5" marker-end="url(#c1)"><path d="M60 190 H300"/><path d="M60 190 V30"/><path d="M60 190 L180 120"/></g>
+        <rect x="60" y="120" width="120" height="70" fill="#d1fae5" stroke="#059669" opacity=".6"/>
+        <g font-size="12" font-weight="700"><text x="230" y="210" style="fill:#059669">X: clone (more pods)</text><text x="70" y="24" style="fill:#059669">Y: split by function</text><text x="185" y="116" style="fill:#059669">Z: split by data</text></g>
+        <g font-size="11.5" style="fill:#475569">
+          <text x="350" y="40" font-weight="700" style="fill:#1e293b">X-axis: horizontal duplication</text>
+          <text x="350" y="57">N identical stateless replicas behind a load balancer. Cheap and simple,</text>
+          <text x="350" y="72">but every replica still shares the same DB, cache and code size.</text>
+          <text x="350" y="102" font-weight="700" style="fill:#1e293b">Y-axis: functional decomposition = microservices</text>
+          <text x="350" y="119">Split Orders / Catalog / Payments; scale each on its own,</text>
+          <text x="350" y="134">with separate data stores and teams. Costs: distributed complexity.</text>
+          <text x="350" y="164" font-weight="700" style="fill:#1e293b">Z-axis: data partitioning (sharding, cells)</text>
+          <text x="350" y="181">Same code, each instance owns a slice of the data: by tenant, region</text>
+          <text x="350" y="196">or customer hash. Scales data and blast radius; costs: routing, rebalancing.</text>
+        </g>
+      </svg>
+    </figure>
+    <div class="callout ok"><b>In practice</b> you use all three: microservices (Y), each running many replicas (X), and the largest ones partitioned by tenant or key (Z). Reach for them in that order of cost: X first, Z last.</div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="stateless">
+    <h2>6. Stateless services: the precondition for X-axis scaling</h2>
+    <p class="lead">A pod must be <b>disposable</b>: any request can go to any replica, and killing a pod loses nothing. Move every kind of state somewhere shared.</p>
+    <div class="tablewrap"><table>
+      <tr><th>State hiding in the pod</th><th>Why it breaks scaling</th><th>Move it to</th></tr>
+      <tr><td>In-memory session</td><td>Needs sticky sessions → uneven load; users logged out when the pod dies</td><td>JWT / cookie claims, or Redis-backed session</td></tr>
+      <tr><td>Uploaded files on local disk</td><td>Other replicas can't see them; lost on reschedule</td><td>Blob Storage / S3 (pre-signed URLs)</td></tr>
+      <tr><td>In-memory cache as source of truth</td><td>Each replica has different data; invalidation only hits one pod</td><td>Distributed cache (Redis), or a local cache with short TTL and pub/sub invalidation</td></tr>
+      <tr><td>Timers / scheduled jobs in every pod</td><td>A job runs N times when there are N replicas</td><td>A single scheduler (KEDA cron, Functions timer, Hangfire with a DB lock) or leader election</td></tr>
+      <tr><td>In-process queues / background work</td><td>Lost on crash or scale-in</td><td>Service Bus / a durable queue</td></tr>
+      <tr><td>Local counters (rate limit, IDs)</td><td>Each pod has its own count → limits multiply by N</td><td>Redis, the gateway, or DB sequences / GUIDs</td></tr>
+      <tr><td>Data Protection keys</td><td>Cookies or anti-forgery tokens from pod A fail on pod B</td><td>Shared key ring (Blob + Key Vault). See <a href="../04-azure-cloud/zero-downtime-deployments.html">zero-downtime deployments</a></td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="sim">
+    <h2>7. Find the bottleneck ▶</h2>
+    <p class="lead">An order API (1 vCPU per pod) calling Azure SQL. Change the load and resources and watch <b>where</b> the bottleneck goes. Use the presets to follow the classic story: <i>scaling the app tier moves the problem to the database.</i></p>
+    <div class="tabs" id="s-presets">
+      <button class="on" data-p="base">① Baseline</button>
+      <button data-p="sale">② Flash sale 5×</button>
+      <button data-p="scale">③ "Just add pods"</button>
+      <button data-p="fix">④ Cache + right-size pools</button>
+    </div>
+    <div class="cap">
+      <div>
+        <div class="sl"><span>Load (requests/s)</span><b id="v-rps"></b><input type="range" id="i-rps" min="100" max="10000" step="100"></div>
+        <div class="sl"><span>App pods (1 vCPU each)</span><b id="v-pods"></b><input type="range" id="i-pods" min="1" max="60"></div>
+        <div class="sl"><span>App CPU per request (ms)</span><b id="v-cpu"></b><input type="range" id="i-cpu" min="1" max="40"></div>
+        <div class="sl"><span>DB queries per request</span><b id="v-qpr"></b><input type="range" id="i-qpr" min="0" max="10"></div>
+        <div class="sl"><span>Query duration (ms, holds a connection)</span><b id="v-qms"></b><input type="range" id="i-qms" min="1" max="50"></div>
+        <div class="sl"><span>Connection pool size per pod</span><b id="v-pool"></b><input type="range" id="i-pool" min="5" max="200" step="5"></div>
+        <label style="font-size:.88rem">Azure SQL tier: <select id="i-db">
+          <option value="4">General Purpose, 4 vCores</option>
+          <option value="8">General Purpose, 8 vCores</option>
+          <option value="16">General Purpose, 16 vCores</option>
+          <option value="32">General Purpose, 32 vCores</option>
+        </select></label>
+      </div>
+      <div>
+        <div class="kpis">
+          <div class="kpi"><small>Est. latency</small><b id="k-lat"></b></div>
+          <div class="kpi"><small>In flight (Little: λ×W)</small><b id="k-inflight"></b></div>
+          <div class="kpi"><small>Throughput served</small><b id="k-thr"></b></div>
+        </div>
+        <div id="bars"></div>
+        <div class="warns" id="warns"></div>
+        <div class="story callout info" id="story" style="margin-top:8px"></div>
+      </div>
+    </div>
+    <p style="color:var(--muted);font-size:.82rem">Simplified model for intuition: multi-server queueing approximation per tier. DB capacity assumed at ~1,000 simple queries/s per vCore. Worker limits follow Azure SQL General Purpose (~105 concurrent workers per vCore). Real numbers come from load tests.</p>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="tiers">
+    <h2>8. Scaling each tier</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Tier</th><th>Scale by</th><th>Watch out for</th></tr>
+      <tr><td><b>Edge</b> (CDN, Front Door, gateway)</td><td>Cache static and cacheable GETs at the edge; offload TLS and WAF</td><td>Gateway becoming a single choke point; per-instance rate limits</td></tr>
+      <tr><td><b>Stateless services</b></td><td>More replicas (HPA/KEDA); smaller, faster requests; async IO</td><td>Each replica adds DB connections, cache connections and outbound SNAT ports</td></tr>
+      <tr><td><b>Cache</b></td><td>Cache-aside for hot reads; Redis cluster (sharded)</td><td>Stampede on expiry, hot keys, the cache going down → DB meltdown (part 4)</td></tr>
+      <tr><td><b>Relational DB</b></td><td>Scale up; <b>read replicas</b> for reads; fix queries and indexes; fewer round-trips; partition by tenant or key</td><td>Replication lag (read-your-writes), connection or worker limits, lock contention, hot rows (part 5)</td></tr>
+      <tr><td><b>NoSQL</b> (Cosmos DB, DynamoDB)</td><td>Partition key with high cardinality and even access; autoscale RU</td><td>Hot partitions (429s), cross-partition queries</td></tr>
+      <tr><td><b>Messaging</b></td><td>Partitions (Event Hubs), competing consumers, premium units</td><td>Ordering per key, consumer lag, poison messages (part 7)</td></tr>
+      <tr><td><b>External APIs</b></td><td>Batching, caching responses, async with callbacks</td><td>Their rate limits are <b>your</b> ceiling: queue and throttle on your side</td></tr>
+    </table></div>
+    <h3>Queue-based load leveling: absorb spikes instead of scaling for them</h3>
+    <figure class="fig">
+      <svg viewBox="0 0 720 150" width="100%" role="img" aria-label="Spiky incoming traffic goes into a queue; workers drain it at a steady rate">
+        <polyline points="10,110 40,100 60,40 75,105 110,95 130,20 150,100 190,105 210,60 230,104 260,100" fill="none" stroke="#dc2626" stroke-width="2"/>
+        <text x="10" y="135" font-size="11" style="fill:#dc2626">spiky arrivals (up to 5k/s)</text>
+        <rect x="300" y="50" width="160" height="50" rx="8" fill="#e0f2fe" stroke="#0284c7"/>
+        <g fill="#0284c7"><rect x="310" y="62" width="14" height="26" rx="3"/><rect x="330" y="62" width="14" height="26" rx="3"/><rect x="350" y="62" width="14" height="26" rx="3"/><rect x="370" y="62" width="14" height="26" rx="3"><animate attributeName="opacity" values="1;.2;1" dur="1.5s" repeatCount="indefinite"/></rect></g>
+        <text x="380" y="118" text-anchor="middle" font-size="11" style="fill:#0284c7">Service Bus queue (buffer)</text>
+        <line x1="270" y1="75" x2="298" y2="75" stroke="#64748b" stroke-width="2"/><line x1="462" y1="75" x2="500" y2="75" stroke="#64748b" stroke-width="2"/>
+        <polyline points="510,80 710,80" fill="none" stroke="#16a34a" stroke-width="2.5"/>
+        <text x="510" y="105" font-size="11" style="fill:#16a34a">steady drain (1k/s) by workers sized for the AVERAGE</text>
+        <text x="510" y="122" font-size="11" style="fill:#64748b">KEDA scales workers on queue length</text>
+      </svg>
+    </figure>
+    <p>Only possible when the caller doesn't need the result immediately: return <b>202 Accepted</b> with a status URL, or notify later. It turns a throughput problem into a latency trade-off, and protects the DB from spikes.</p>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="auto">
+    <h2>9. Autoscaling basics (deep dive in part 3)</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>HPA</b> scales pods on CPU or memory (relative to <b>requests</b>, so wrong requests mean wrong scaling) or on custom metrics.</li>
+          <li><b>KEDA</b> scales on the <b>cause</b> of load: queue length, Event Hubs lag, RPS from Prometheus, cron. It can scale to zero.</li>
+          <li><b>Cluster autoscaler / node auto-provisioning</b> adds nodes when pods are Pending. That takes minutes, not seconds.</li>
+          <li><b>Scale-up lag</b> = metric window + HPA sync + image pull + app start + readiness + (node provisioning). Typically 30 s to 5 min.</li>
+          <li>Hence <b>headroom</b> (target 60–70%), sensible <b>minReplicas</b> (at least 2–3, spread across zones), and <b>pre-scaling</b> for known events (cron or a manual bump before a sale).</li>
+        </ul>
+      </div>
+<pre class="yml">apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: orders-api }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: orders-api }
+  minReplicas: 3                    # zone spread + absorbs a pod loss
+  maxReplicas: 40                   # ⚠ check DB connections: 40 × pool size
+  metrics:
+  - type: Resource
+    resource: { name: cpu, target: { type: Utilization, averageUtilization: 65 } }
+  behavior:
+    scaleUp:   { stabilizationWindowSeconds: 0,   policies: [{ type: Percent, value: 100, periodSeconds: 30 }] }
+    scaleDown: { stabilizationWindowSeconds: 300, policies: [{ type: Pods, value: 2, periodSeconds: 60 }] }   # avoid flapping</pre>
+    </div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="plan">
+    <h2>10. Capacity planning &amp; load testing</h2>
+    <div class="steps">
+      <div class="step"><b>1. Define the target</b><br>Peak RPS (from business forecasts × safety factor 1.5–2), the SLO (p99 &lt; 300 ms, errors &lt; 0.1%) and the data volume.</div>
+      <div class="step"><b>2. Measure one unit</b><br>Load test ONE pod: increase RPS until p99 breaks the SLO. That's the <b>max sustainable RPS per pod</b> (e.g. 220), at a known CPU level.</div>
+      <div class="step"><b>3. Do the arithmetic</b><br>Pods = peak RPS / (RPS per pod × 0.7 headroom), plus N+1 for a zone loss. For each shared dependency: connections = pods × pool, DB QPS = RPS × queries per request. Compare with the limits.</div>
+      <div class="step"><b>4. Test the system</b><br>A full-system load test with a production-like data shape: ramp, spike (flash sale), soak (8–24 h for leaks), and a <b>break test</b> to find which component fails first.</div>
+      <div class="step"><b>5. Watch in production</b><br>Saturation dashboards (CPU, pools, queue length, DB DTU/vCore, 429s), alerts on headroom &lt; 30%, and capacity reviews every quarter.</div>
+    </div>
+    <div class="callout"><b>Tools:</b> Azure Load Testing (JMeter/Locust), k6, NBomber (.NET). <b>Common mistakes:</b> testing with 10 products in the DB instead of 2 million, a warm cache, a single client IP (hitting per-IP limits), skipping the think-time model, and never testing the scale-up path itself.</div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="checklist">
+    <h2>11. Scalable architecture checklist</h2>
+    <div class="two">
+      <ul>
+        <li>☐ Services are stateless; state lives in shared stores</li>
+        <li>☐ Async IO everywhere; no sync-over-async</li>
+        <li>☐ Every remote call has a <b>timeout</b>; retries with jitter and a budget (part 2)</li>
+        <li>☐ Fan-out minimized; aggregates or read models for hot pages</li>
+        <li>☐ Hot reads cached (edge → Redis → local) with a clear invalidation story</li>
+        <li>☐ Writes that don't need an immediate answer go through a queue</li>
+        <li>☐ Pagination and limits on every list API; no unbounded queries</li>
+      </ul>
+      <ul>
+        <li>☐ Connection pools sized against downstream limits × max replicas</li>
+        <li>☐ Data partitioned by a key that spreads load evenly (tenant, customer)</li>
+        <li>☐ Autoscaling on the right signal, with headroom, minReplicas and zone spread</li>
+        <li>☐ Rate limiting and load shedding protect the core (part 9)</li>
+        <li>☐ Bulkheads: one noisy dependency can't take every thread or connection</li>
+        <li>☐ Saturation metrics and SLO alerts (part 8)</li>
+        <li>☐ Load-tested at 2× the expected peak; you know what breaks first</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="incidents">
+    <h2>12. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>HPA scaled orders-api from 10 to 50 pods during a sale; error rate went <b>up</b></td><td>50 × pool of 100 connections exceeded Azure SQL's worker limit → "The request limit for the database is 820 and has been reached" (error 10928)</td><td>Cap maxReplicas from the DB limit; smaller pools; cache reads; scale the DB first; queue the writes</td></tr>
+      <tr><td>Latency 10× while CPU sits at 40%</td><td>Threads blocked waiting on a slow dependency (Little's law: in-flight requests exploded); thread pool starvation</td><td>Timeouts, async IO, bulkheads; scale on latency or concurrency, not just CPU</td></tr>
+      <tr><td>Flash sale: 5 minutes of errors, then everything recovered</td><td>Scale-up lag: new nodes took 4 minutes; pods Pending</td><td>Pre-scale before known events; overprovision with low-priority placeholder pods; higher minReplicas</td></tr>
+      <tr><td>One pod at 95% CPU, others at 20%</td><td>Sticky sessions or long-lived HTTP/2 / gRPC connections pinned to a single pod</td><td>Remove stickiness; L7 load balancing for gRPC (mesh/Envoy); connection max-age</td></tr>
+      <tr><td>The homepage p99 is 2 s, yet every service's p99 is 200 ms</td><td>Fan-out to 25 services; tail latency multiplied</td><td>Aggregate into a read model, parallelize, deadline budgets, degrade optional widgets</td></tr>
+      <tr><td>Redis restarted → DB at 100% → outage</td><td>All load hit the DB at once; the DB was sized assuming a 95% cache hit rate</td><td>Request coalescing, warm-up, rate-limit cache misses, circuit breaker (part 4)</td></tr>
+      <tr><td>A nightly report runs 6 times</td><td>A timer in every replica after scaling out</td><td>A single scheduler or distributed lock</td></tr>
+      <tr><td>Scaled pods, throughput flat</td><td>The bottleneck is a single partition, lock or row (e.g. a shared "counter" row updated on every order)</td><td>Remove the shared hot spot: sharded counters, partitioned keys, append-only</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="qa">
+    <h2>13. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>How would you design a service to handle 10× its current traffic?</summary>First measure: current peak, RPS per pod at the SLO, and which component saturates first in a break test. Make sure the service is stateless, then X-scale with autoscaling and headroom. Calculate the knock-on effects on every shared dependency (DB connections and QPS, cache, external rate limits). Cut load at the source: caching, CDN, fewer round-trips, batching. Move non-urgent work to queues. Use read replicas or read models for heavy reads, and partition when a single DB can't keep up. Protect the system with timeouts, bulkheads and rate limiting. Validate with a load test at 2× the target.</details>
+    <details><summary>Explain Little's law and how you use it.</summary>L = λ × W: concurrency equals arrival rate times time in the system. I use it to size pools and threads (connections needed = RPS × time each request holds a connection), to sanity-check load-test results, and to explain outages: when latency goes up with the same RPS, in-flight work multiplies, which exhausts threads, connections and memory. That's why timeouts are a scalability feature.</details>
+    <details><summary>Why not run services at 90% CPU to save money?</summary>Queueing: response time is roughly service time / (1 − utilization), so at 90% you're on the steep part of the curve, and any burst or pod loss pushes you past 100%, where queues grow without limit. You also need headroom for the time it takes autoscaling to react. Targeting 60–70% is a latency and reliability decision; save money with right-sizing, autoscaling and scale-to-zero for async workers instead.</details>
+    <details><summary>Scaling out made things worse. How can that happen?</summary>The bottleneck was downstream. More pods means more DB connections and more queries: the DB hits its worker or connection limit, lock contention rises, and retries add even more load. Other causes: shared hot rows or partitions, an external API's rate limit, SNAT port exhaustion. Fix the actual bottleneck, cap replicas based on downstream limits, and right-size pools.</details>
+    <details><summary>What is the scale cube?</summary>X-axis: clone identical replicas behind a load balancer. Y-axis: split by function into microservices. Z-axis: split by data, so each instance or shard owns a subset (tenant, region, hash). X is cheapest, Y helps team and deployment scaling, Z scales data volume and reduces blast radius at the cost of routing and rebalancing complexity.</details>
+    <details><summary>What makes a service stateless, and what about the state that remains?</summary>No request depends on in-memory or local-disk state from earlier requests on the same instance. Sessions go to tokens or Redis, files to blob storage, caches to Redis (or local caches with short TTLs), jobs to a single scheduler, background work to durable queues, and Data Protection keys to a shared store. Then any pod can be killed or added at any time.</details>
+    <details><summary>Why are p99s more important than averages in microservices?</summary>Averages hide the slow tail, and fan-out amplifies it: a request touching 100 services hits at least one service's p99 about 63% of the time. User experience and timeouts are driven by the tail. Track p95/p99 per endpoint, set SLOs on them, and reduce fan-out, use deadline budgets, hedging and graceful degradation.</details>
+    <details><summary>When would you use queue-based load leveling?</summary>When load is spiky and the caller can accept an asynchronous result: order processing, imports, emails, report generation. The queue absorbs bursts, so workers are sized for the average rather than the peak, and the database is protected. Return 202 plus a status endpoint or a notification. Monitor queue length and age, and autoscale workers on it with KEDA.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · Microservices · Scaling series part 1: Scalability fundamentals</footer>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= utilization curve ================= */
+  const X = r => 40 + r * 290, Y = m => 190 - Math.min(m - 1, 10) * 18;
+  let d = '';
+  for (let r = 0; r <= 0.985; r += 0.005) d += (d ? ' L' : 'M') + X(r).toFixed(1) + ' ' + Y(1 / (1 - r)).toFixed(1);
+  $('q-curve').setAttribute('d', d);
+  function curve() {
+    const r = $('q-rho').value / 100, m = 1 / (1 - r);
+    $('q-val').textContent = Math.round(r * 100) + '%';
+    $('q-rt').textContent = Math.round(20 * m) + ' ms';
+    $('q-dot').setAttribute('cx', X(r)); $('q-dot').setAttribute('cy', Y(m));
+  }
+  $('q-rho').oninput = curve; curve();
+
+  /* ================= fan-out ================= */
+  let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  function fan() {
+    const n = +$('f-n').value, p = $('f-p').value / 100, res = 1 - Math.pow(1 - p, n);
+    $('f-nv').textContent = n; $('f-pv').textContent = Math.round(p * 100) + '%';
+    $('f-res').textContent = (res * 100).toFixed(1) + '%';
+    // page p99 equals the downstream percentile q where 1 - q^n = 0.01
+    const q = Math.pow(0.99, 1 / n);
+    $('f-pct').textContent = n === 1 ? '= downstream p99' : '≈ downstream p' + (q * 100).toFixed(q > 0.999 ? 2 : 1);
+    seed = 7; let html = '';
+    for (let i = 0; i < 100; i++) { let slow = false; for (let j = 0; j < n; j++) if (rnd() < p) { slow = true; break; } html += '<span' + (slow ? ' class="slow"' : '') + '></span>'; }
+    $('f-grid').innerHTML = html;
+  }
+  $('f-n').oninput = fan; $('f-p').oninput = fan; fan();
+
+  /* ================= capacity simulator ================= */
+  const DB = { 4: { qps: 4000, workers: 410 }, 8: { qps: 8000, workers: 820 }, 16: { qps: 16000, workers: 1640 }, 32: { qps: 32000, workers: 3200 } };
+  const PRESETS = {
+    base:  { rps: 1000, pods: 6,  cpu: 4, qpr: 3, qms: 5, pool: 100, db: 8,
+             story: '<b>① Baseline:</b> 1,000 req/s on 6 pods. Everything is below 70%, so latency is close to the raw service time. Plenty of headroom.' },
+    sale:  { rps: 5000, pods: 6,  cpu: 4, qpr: 3, qms: 5, pool: 100, db: 8,
+             story: '<b>② Flash sale, 5× traffic:</b> the app tier is far beyond 100%. Requests queue without limit, latency explodes and clients time out. The obvious reaction: add pods.' },
+    scale: { rps: 5000, pods: 30, cpu: 4, qpr: 3, qms: 5, pool: 100, db: 8,
+             story: '<b>③ "Just add pods":</b> the app tier is now fine, but the <b>bottleneck moved to the database</b>: 15,000 queries/s against roughly 8,000 of capacity. And 30 pods × 100 connections = 3,000 possible connections against 820 workers. Scaling the app made the DB worse.' },
+    fix:   { rps: 5000, pods: 30, cpu: 4, qpr: 1, qms: 5, pool: 25, db: 8,
+             story: '<b>④ Fix the real bottleneck:</b> a Redis cache for product and price lookups cuts DB queries from 3 to 1 per request, and the pool is sized from the DB limit (30 × 25 = 750 ≤ 820 workers). Same DB tier, healthy again. Next steps would be read replicas, or queueing the writes.' }
+  };
+  const IN = ['rps', 'pods', 'cpu', 'qpr', 'qms', 'pool'];
+  const fmt = n => n >= 10000 ? (n / 1000).toFixed(0) + 'k' : n >= 1000 ? (n / 1000).toFixed(1) + 'k' : Math.round(n).toString();
+  // multi-server queue wait approximation (Sakasegawa): Wq ≈ S · ρ^(√(2(c+1)) − 1) / (c(1 − ρ))
+  const wq = (S, rho, c) => rho >= 1 ? Infinity : S * Math.pow(rho, Math.sqrt(2 * (c + 1)) - 1) / (c * (1 - rho));
+
+  function load(p) {
+    const v = PRESETS[p];
+    IN.forEach(k => $('i-' + k).value = v[k]); $('i-db').value = v.db; $('story').innerHTML = v.story;
+    calc();
+  }
+  function calc() {
+    const v = {}; IN.forEach(k => { v[k] = +$('i-' + k).value; $('v-' + k).textContent = v[k].toLocaleString(); });
+    const db = DB[$('i-db').value];
+
+    const appCap = v.pods * 1000 / v.cpu;                       // req/s the CPUs can do
+    const rhoApp = v.rps / appCap;
+    const passed = Math.min(v.rps, appCap);                     // a saturated app tier only forwards what it can process
+    const qps = passed * v.qpr, rhoDb = db.qps ? qps / db.qps : 0;
+    const dbMsPerReq = v.qpr * v.qms;
+    const connsNeeded = passed * dbMsPerReq / 1000;             // Little's law
+    const totalPool = v.pods * v.pool;
+    const usableConns = Math.min(totalPool, db.workers);
+    const rhoPool = v.qpr ? connsNeeded / usableConns : 0;
+    const rhoWorkers = v.qpr ? connsNeeded / db.workers : 0;
+
+    const tiers = [
+      { k: 'App CPU', rho: rhoApp, detail: fmt(v.rps) + ' / ' + fmt(appCap) + ' req/s' },
+      { k: 'DB capacity', rho: rhoDb, detail: fmt(qps) + ' / ' + fmt(db.qps) + ' queries/s' },
+      { k: 'Connection pools', rho: rhoPool, detail: connsNeeded.toFixed(0) + ' busy / ' + usableConns + ' usable' },
+      { k: 'DB workers', rho: rhoWorkers, detail: connsNeeded.toFixed(0) + ' busy / ' + db.workers + ' max' }
+    ];
+    const worst = tiers.reduce((a, b) => b.rho > a.rho ? b : a);
+
+    // latency estimate
+    let lat = v.cpu + wq(v.cpu, Math.min(rhoApp, 1), v.pods);
+    if (v.qpr) {
+      lat += dbMsPerReq / Math.max(1e-6, 1 - Math.min(rhoDb, 1)) * (rhoDb >= 1 ? Infinity : 1);
+      lat += wq(dbMsPerReq, Math.min(rhoPool, 1), Math.max(1, Math.round(usableConns)));
+    }
+    const saturated = worst.rho >= 1 || !isFinite(lat);
+    $('k-lat').textContent = saturated ? '∞ (timeouts)' : (lat < 1000 ? Math.round(lat) + ' ms' : (lat / 1000).toFixed(1) + ' s');
+    $('k-lat').style.color = saturated ? 'var(--bad)' : lat > 3 * (v.cpu + dbMsPerReq) ? 'var(--warn)' : 'var(--ok)';
+    $('k-inflight').textContent = saturated ? 'growing ↑' : fmt(v.rps * lat / 1000);
+    const served = Math.min(v.rps, appCap, v.qpr ? db.qps / v.qpr : Infinity, v.qpr ? usableConns * 1000 / dbMsPerReq : Infinity);
+    $('k-thr').textContent = fmt(served) + ' / ' + fmt(v.rps);
+
+    $('bars').innerHTML = tiers.map(t => {
+      const pct = Math.min(t.rho, 1.5) / 1.5 * 100;
+      const col = t.rho >= 1 ? 'var(--bad)' : t.rho >= 0.75 ? 'var(--warn)' : 'var(--ok)';
+      return '<div class="bar' + (t === worst && t.rho >= 0.75 ? ' neck' : '') + '"><div class="lbl"><span>' + t.k + (t === worst && t.rho >= 0.75 ? ' ← bottleneck' : '') +
+        '</span><span>' + Math.round(t.rho * 100) + '% · ' + t.detail + '</span></div><div class="trk"><div class="fill" style="width:' + pct + '%;background:' + col + '"></div></div></div>';
+    }).join('');
+
+    const w = [];
+    if (saturated) w.push(['w-bad', '🔥 ' + worst.k + ' over 100%: queues grow without limit, latency → timeouts, then retries add even more load.']);
+    else if (worst.rho >= 0.75) w.push(['w-warn', '⚠ ' + worst.k + ' at ' + Math.round(worst.rho * 100) + '%: past the latency knee. A burst or a lost pod tips it over.']);
+    if (v.qpr && totalPool > db.workers) w.push(['w-bad', '🔌 ' + v.pods + ' pods × ' + v.pool + ' pool = ' + totalPool.toLocaleString() + ' possible connections > ' + db.workers + ' DB workers. Under load: "request limit for the database has been reached" (10928).']);
+    if (rhoApp < 0.3 && worst.k !== 'App CPU' && worst.rho >= 0.75) w.push(['w-warn', '💸 The app tier is mostly idle: adding pods here only adds DB pressure.']);
+    if (!w.length) w.push(['w-ok', '✅ All tiers under 75%: healthy headroom for bursts and pod loss.']);
+    $('warns').innerHTML = w.map(([c, t]) => '<div class="' + c + '">' + t + '</div>').join('');
+  }
+  IN.forEach(k => $('i-' + k).oninput = () => { calc(); $('story').innerHTML = 'Custom settings: watch which bar turns red first.'; markTab(null); });
+  $('i-db').onchange = () => { calc(); markTab(null); };
+  const markTab = p => document.querySelectorAll('#s-presets button').forEach(b => b.classList.toggle('on', b.dataset.p === p));
+  document.querySelectorAll('#s-presets button').forEach(b => b.onclick = () => { markTab(b.dataset.p); load(b.dataset.p); });
+  load('base');
+
+  window.__capSim = { PRESETS, load, calc };
+})();
+</script>
+</body>
+</html>

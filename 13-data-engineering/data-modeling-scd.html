@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Data Modeling for Analytics: Star Schema, Grain, Facts, Dimensions, SCD Types, Data Vault</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #b45309; --c-soft: #fef3c7; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #451a03; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .events { list-style: none; padding: 0; margin: 8px 0; font-size: .84rem; display: flex; flex-direction: column; gap: 3px; }
+  .events li { padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); }
+  .events li.on { border-color: var(--c); background: var(--c-soft); }
+  .events li.off { opacity: .45; }
+  .events b { font-family: Consolas, monospace; }
+  table.dim { font: .8rem Consolas, monospace; }
+  table.dim tr.cur td { font-weight: 700; }
+  table.dim tr.bad td { background: rgba(220, 38, 38, .12); }
+  table.dim tr.hit td { outline: 2px solid var(--c); }
+  table.dim td.chg { color: var(--c); }
+  .star { display: grid; grid-template-columns: 1fr 1.2fr 1fr; gap: 10px; align-items: center; margin: 10px 0; font: .8rem Consolas, monospace; }
+  .star .box { border: 1px solid var(--border); border-radius: 10px; padding: 6px 10px; background: var(--bg); }
+  .star .fact { border-color: var(--c); background: var(--c-soft); }
+  .star b { font-family: "Segoe UI", sans-serif; display: block; margin-bottom: 2px; }
+  .drill { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; background: var(--bg); }
+  .drill .q { font-weight: 600; margin-bottom: 8px; }
+  .drill .opts { display: flex; flex-wrap: wrap; gap: 6px; }
+  .drill .res { margin-top: 8px; font-size: .88rem; }
+  .drill .res.ok b { color: var(--ok); } .drill .res.no b { color: var(--bad); }
+  .score { font-size: .82rem; color: var(--muted); margin-top: 6px; }
+  @media (max-width: 860px) { .star { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#b45309">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Data Engineering topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>⭐ Data modelling &amp; slowly changing dimensions</h1>
+    <p>Part 3 of the Data Engineering series. Modelling for analytics vs transactions, Kimball dimensional modelling and the grain, fact table types and additivity, dimension techniques, star vs snowflake vs one big table, slowly changing dimension types 0–6, late-arriving data, implementing SCD Type 2 with MERGE, and Data Vault. With an SCD simulator and a “which SCD type?” drill</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. Modelling for analytics</a>
+    <a href="#kimball">2. Dimensional modelling</a>
+    <a href="#facts">3. Facts &amp; dimensions in depth</a>
+    <a href="#scd">4. Slowly changing dimensions</a>
+    <a href="#scdsim">5. SCD simulator ▶</a>
+    <a href="#merge">6. SCD Type 2 with MERGE</a>
+    <a href="#drill">7. Which SCD type? ▶</a>
+    <a href="#vault">8. Data Vault &amp; other styles</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. Modelling for analytics</h2>
+    <p>Application databases are <b>normalized</b> (3NF) for fast, consistent writes: each fact stored once, many small tables. Analytics wants the opposite: <b>fast, simple reads</b> over history, with business-friendly names and few joins. So analytical models are deliberately <b>denormalized</b> and keep history.</p>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>OLTP model</th><th>Analytical model</th></tr>
+      <tr><td>Optimized for</td><td>Many small transactions</td><td>Large scans and aggregations</td></tr>
+      <tr><td>Shape</td><td>3NF, many tables</td><td>Star schema, wide tables</td></tr>
+      <tr><td>History</td><td>Current state (overwritten)</td><td>Full history (facts over time, changing dimensions)</td></tr>
+      <tr><td>Keys</td><td>Natural / application keys</td><td>Surrogate keys + natural (business) keys</td></tr>
+      <tr><td>Users</td><td>Applications</td><td>Analysts, BI tools, data scientists</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="kimball">
+    <h2>2. Dimensional modelling</h2>
+    <p>Ralph Kimball’s four steps, still the backbone of most Gold layers and semantic models:</p>
+    <ol>
+      <li><b>Choose the business process</b>: order placement, shipments, web sessions.</li>
+      <li><b>Declare the grain</b>: exactly what one fact row means, e.g. “one row per order line”. The most important decision; mixing grains in one table causes double counting.</li>
+      <li><b>Identify the dimensions</b>: the who, what, where, when, how: customer, product, store, date, channel.</li>
+      <li><b>Identify the facts</b>: the numeric measures at that grain: quantity, net amount, discount.</li>
+    </ol>
+    <div class="star">
+      <div class="box"><b>dim_customer</b>customer_sk (PK)<br>customer_id<br>name, city, segment<br>valid_from, valid_to</div>
+      <div class="box fact"><b>fact_order_line</b>date_sk, customer_sk,<br>product_sk, store_sk (FKs)<br>order_id (degenerate)<br>quantity, net_amount, discount</div>
+      <div class="box"><b>dim_product</b>product_sk (PK)<br>sku, name<br>category, brand</div>
+      <div class="box"><b>dim_date</b>date_sk (PK)<br>date, month, quarter<br>fiscal_year, is_holiday</div>
+      <div></div>
+      <div class="box"><b>dim_store</b>store_sk (PK)<br>store_id, city<br>region, format</div>
+    </div>
+    <p><b>Star vs snowflake</b>: a snowflake normalizes dimensions (product → category → department tables). It saves little storage and adds joins, so most teams keep stars and flatten hierarchies into the dimension. <b>One big table</b> (fully denormalized) is popular for specific dashboards on columnar engines, but is harder to keep consistent; build it from the star, not instead of it.</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="facts">
+    <h2>3. Facts &amp; dimensions in depth</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Fact table type</th><th>Grain</th><th>Example</th></tr>
+      <tr><td><b>Transaction</b></td><td>One row per event</td><td>Order lines, payments, clicks</td></tr>
+      <tr><td><b>Periodic snapshot</b></td><td>One row per entity per period</td><td>Daily account balance, month-end inventory</td></tr>
+      <tr><td><b>Accumulating snapshot</b></td><td>One row per process instance, updated as milestones happen</td><td>Order lifecycle: ordered, paid, shipped, delivered dates and durations</td></tr>
+      <tr><td><b>Factless</b></td><td>One row per occurrence, no measures</td><td>Student attendance, promotion coverage</td></tr>
+    </table></div>
+    <ul>
+      <li><b>Additivity</b>: amounts are additive across all dimensions; balances and inventory levels are <b>semi-additive</b> (sum across accounts, not across time: use the last value or an average over time); ratios and percentages are <b>non-additive</b> (store numerator and denominator, compute the ratio at query time).</li>
+      <li><b>Surrogate keys</b>: integer or hash keys owned by the warehouse, independent of source systems; required to keep several versions of a customer (SCD2) and to merge sources.</li>
+      <li><b>Conformed dimensions</b>: one shared customer, product and date dimension used by all fact tables, so “revenue by segment” means the same everywhere.</li>
+      <li><b>Degenerate dimension</b>: an identifier kept on the fact with no dimension table (order number). <b>Junk dimension</b>: a small table combining low-cardinality flags. <b>Role-playing</b>: one date dimension used as order date, ship date, delivery date. <b>Bridge table</b>: many-to-many (an account with several holders).</li>
+      <li><b>Unknown members</b>: a dimension row like “-1 Unknown” so facts with missing or not-yet-known keys still join (no silent drops in inner joins).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="scd">
+    <h2>4. Slowly changing dimensions</h2>
+    <p>Customers move, products change category, sales reps change regions. How the dimension handles a change decides whether historical reports show the world <b>as it was</b> or <b>as it is now</b>.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Type</th><th>Behaviour</th><th>History</th><th>Use for</th></tr>
+      <tr><td><b>0</b></td><td>Never change the original value</td><td>Original only</td><td>Date of birth, original signup channel</td></tr>
+      <tr><td><b>1</b></td><td>Overwrite</td><td>None</td><td>Corrections, email, phone: attributes whose history nobody reports on</td></tr>
+      <tr><td><b>2</b></td><td>Add a new row with a new surrogate key; close the old row (valid_from, valid_to, is_current)</td><td>Full</td><td>Region, segment, address: anything facts should be analyzed by as of the time of the fact</td></tr>
+      <tr><td><b>3</b></td><td>Add a “previous value” column</td><td>One step back</td><td>Re-organizations where people compare old vs new assignment</td></tr>
+      <tr><td><b>4</b></td><td>Current table + separate history table (mini-dimension for fast-changing attributes)</td><td>Full, separate</td><td>Rapidly changing attributes like credit score bands</td></tr>
+      <tr><td><b>6</b></td><td>1 + 2 + 3: Type 2 rows plus a current-value column overwritten on all rows</td><td>Full + current</td><td>Report by both historical and current value</td></tr>
+    </table></div>
+    <p>Most real dimensions mix types per attribute: Type 2 for city and segment, Type 1 for email and name corrections.</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="scdsim">
+    <h2>5. SCD simulator ▶</h2>
+    <p class="lead">A customer dimension loaded on 1 January. Change events arrive one by one; the last one arrives late (its effective date is earlier than a change already loaded). Choose the SCD type per attribute and how the loader handles dates, then look up which version an order on a given date joins to.</p>
+    <div class="form">
+      <label><span>Events applied <b id="sd-nv"></b></span><input type="range" id="sd-n" min="0" max="5" step="1" value="5"></label>
+      <label><span>city</span><select id="sd-city"><option value="2" selected>Type 2</option><option value="1">Type 1</option></select></label>
+      <label><span>email</span><select id="sd-email"><option value="1" selected>Type 1</option><option value="2">Type 2</option></select></label>
+      <label><span>tier</span><select id="sd-tier"><option value="2" selected>Type 2</option><option value="1">Type 1</option><option value="3">Type 3</option></select></label>
+      <label><span>Loader</span><select id="sd-mode"><option value="arrival">Naive: close current row on every change</option><option value="effective">Correct: rebuild by effective date</option></select></label>
+      <label><span>Order date for C1 <b id="sd-dv"></b></span><input type="range" id="sd-d" min="0" max="100" step="1" value="25"></label>
+    </div>
+    <ul class="events" id="sd-events"></ul>
+    <div class="tablewrap"><table class="dim" id="sd-table"></table></div>
+    <div class="callout info" id="sd-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="merge">
+    <h2>6. SCD Type 2 with MERGE</h2>
+    <p>A single MERGE can’t both update the old row and insert the new version for the same key, so the classic Delta Lake / Spark SQL trick stages each changed record <b>twice</b>: once with a NULL merge key (forces an insert of the new version) and once with the real key (closes the old version).</p>
+<pre>MERGE INTO gold.dim_customer AS t
+USING (
+  SELECT s.customer_id AS merge_key, s.* FROM staged s                <span class="kw">-- closes the current row</span>
+  UNION ALL
+  SELECT NULL AS merge_key, s.* FROM staged s                         <span class="kw">-- inserts the new version</span>
+  JOIN gold.dim_customer t ON t.customer_id = s.customer_id AND t.is_current
+  WHERE t.city &lt;&gt; s.city OR t.tier &lt;&gt; s.tier                         <span class="kw">-- only for Type 2 changes</span>
+) AS u
+ON t.customer_id = u.merge_key AND t.is_current
+WHEN MATCHED AND (t.city &lt;&gt; u.city OR t.tier &lt;&gt; u.tier) THEN
+  UPDATE SET is_current = false, valid_to = u.effective_date
+WHEN MATCHED THEN
+  UPDATE SET email = u.email                                          <span class="kw">-- Type 1 attributes</span>
+WHEN NOT MATCHED THEN
+  INSERT (customer_sk, customer_id, name, city, email, tier, valid_from, valid_to, is_current)
+  VALUES (u.customer_sk, u.customer_id, u.name, u.city, u.email, u.tier, u.effective_date, DATE '9999-12-31', true);</pre>
+    <ul>
+      <li>Deduplicate the staged batch to one row per key (latest by effective date), and compare a <b>hash of the Type 2 columns</b> instead of listing them.</li>
+      <li>Use <code>valid_to</code> = <code>9999-12-31</code> (not NULL) for current rows so range joins stay simple: <code>fact.date &gt;= valid_from AND fact.date &lt; valid_to</code>.</li>
+      <li>This handles in-order changes only. <b>Late-arriving</b> changes need the history for that key to be rebuilt (or split), as the simulator shows. Databricks <b>APPLY CHANGES / AUTO CDC</b> in Lakeflow Declarative Pipelines does SCD Type 1 and 2 with out-of-order handling via a sequence column.</li>
+      <li>Facts get the surrogate key that was valid at the fact’s date at load time (a range lookup); late-arriving facts for unknown customers get an <b>inferred member</b> row that is completed when the dimension data arrives.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="drill">
+    <h2>7. Which SCD type? ▶</h2>
+    <div class="drill">
+      <div class="q" id="dq-q"></div>
+      <div class="opts" id="dq-opts"></div>
+      <div class="res" id="dq-res"></div>
+      <div class="score" id="dq-score"></div>
+      <div style="margin-top:8px"><button id="dq-next">Next →</button></div>
+    </div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="vault">
+    <h2>8. Data Vault &amp; other styles</h2>
+    <ul>
+      <li><b>Data Vault 2.0</b> models the integration layer as <b>hubs</b> (unique business keys), <b>links</b> (relationships between hubs) and <b>satellites</b> (descriptive attributes with load dates, history by design), with hash keys so loads can run in parallel and insert-only. Strengths: auditability, many changing sources, agile addition of sources. Cost: many tables and joins, so you still build star schemas (information marts) on top for consumers.</li>
+      <li><b>Inmon</b>: a normalized enterprise data warehouse first, data marts derived from it. Rare in new projects.</li>
+      <li><b>Wide / one big table</b>: pre-joined tables for a specific use case, simple for BI tools and fast on columnar engines; costly to keep consistent if built separately for every dashboard.</li>
+      <li><b>Lakehouse medallion mapping</b>: Bronze raw; Silver cleaned and conformed entities (often 3NF-ish or Data Vault); Gold star schemas and aggregates for consumption, plus a semantic model (Power BI, Databricks metric views, dbt semantic layer).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>What is the grain of a fact table and why does it matter?</summary>The precise meaning of one row (one order line, one daily balance per account). Every measure and dimension must be true at that grain. Mixing grains (order totals stored on line rows) causes double counting when users sum. Declare the grain first and pick the finest practical one; aggregate upward later.</details>
+    <details><summary>Explain SCD Type 2 and how facts join to it.</summary>Each change to tracked attributes creates a new dimension row with a new surrogate key, valid_from/valid_to dates and an is_current flag; the old row is closed. Fact rows store the surrogate key of the version valid at the fact’s date (looked up at load time), so reports show attributes as they were. To report by current values, join through the natural key to the current row, or add Type 6 current-value columns.</details>
+    <details><summary>How do you handle a late-arriving dimension change?</summary>Its effective date falls inside an existing version, so you must split that version: close it at the late date, insert the late version until the next change, and apply the late attribute value to subsequent versions if it is still in force. Then re-point facts in the affected date range to the right surrogate keys. Tools: rebuild the key’s history from the change log ordered by effective date (APPLY CHANGES with a sequence column does this).</details>
+    <details><summary>Star or snowflake schema?</summary>Star by default: fewer joins, simpler for BI tools and users, and columnar storage makes the redundancy cheap. Snowflake only when a hierarchy is large and shared by several dimensions, or a tool requires it.</details>
+    <details><summary>Why surrogate keys instead of source system ids?</summary>Several versions of the same customer (SCD2) need distinct keys; sources can reuse or change ids; several sources may need merging; integer keys join faster than long strings; and they insulate the warehouse from source changes. Keep the natural key as an attribute.</details>
+    <details><summary>What is a semi-additive measure?</summary>One you can sum across some dimensions but not others. Account balance can be summed across accounts at a date, but summing it across days is meaningless; use the period-end value or an average. Inventory levels and headcount are other examples.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const BASE = [
+    { customer_id: 'C1', name: 'Alice', city: 'Amsterdam', email: 'alice@old.example', tier: 'Silver' },
+    { customer_id: 'C2', name: 'Bob', city: 'Berlin', email: 'bob@example', tier: 'Silver' }
+  ];
+  const EVENTS = [
+    { n: 1, date: '2026-02-01', customer_id: 'C1', attr: 'city', value: 'Rotterdam', text: 'C1 moves to Rotterdam' },
+    { n: 2, date: '2026-02-15', customer_id: 'C1', attr: 'email', value: 'alice@new.example', text: 'C1 changes email' },
+    { n: 3, date: '2026-03-01', customer_id: 'C3', attr: 'new', value: { name: 'Carol', city: 'Paris', email: 'carol@example', tier: 'Bronze' }, text: 'New customer C3' },
+    { n: 4, date: '2026-03-10', customer_id: 'C2', attr: 'tier', value: 'Gold', text: 'C2 upgraded to Gold' },
+    { n: 5, date: '2026-01-20', customer_id: 'C1', attr: 'tier', value: 'Gold', text: 'C1 upgraded to Gold (arrives late: after event 4)' }
+  ];
+  const START = '2026-01-01', END = '9999-12-31';
+  const COLS = ['city', 'email', 'tier'];
+
+  function scd(o) {
+    const types = { city: o.city, email: o.email, tier: o.tier };
+    const evs = EVENTS.slice(0, o.n);
+    let rows = [], sk = 0, anomalies = [];
+    const mk = (cid, attrs, from) => ({ sk: ++sk, customer_id: cid, name: attrs.name, city: attrs.city, email: attrs.email, tier: attrs.tier, prev_tier: null, valid_from: from, valid_to: END, is_current: true, changed: null });
+    BASE.forEach(b => rows.push(mk(b.customer_id, b, START)));
+    if (o.mode === 'arrival') {
+      for (const e of evs) {
+        if (e.attr === 'new') { rows.push(mk(e.customer_id, e.value, e.date)); continue; }
+        const cur = rows.find(r => r.customer_id === e.customer_id && r.is_current);
+        const t = types[e.attr];
+        if (t === '1') { rows.filter(r => r.customer_id === e.customer_id).forEach(r => { r[e.attr] = e.value; }); cur.changed = e.attr; }
+        else if (t === '3') { cur.prev_tier = cur.tier; cur.tier = e.value; cur.changed = e.attr; }
+        else {
+          if (e.date < cur.valid_from) anomalies.push('Event ' + e.n + ' (effective ' + e.date + ') closed a row that starts on ' + cur.valid_from + ': valid_to is before valid_from, and the period ' + e.date + ' – ' + cur.valid_from + ' now matches two versions.');
+          cur.valid_to = e.date; cur.is_current = false;
+          const nr = mk(e.customer_id, cur, e.date); nr[e.attr] = e.value; nr.prev_tier = cur.prev_tier; nr.changed = e.attr;
+          rows.push(nr);
+        }
+      }
+    } else {
+      // rebuild each customer's history from all changes ordered by effective date
+      const ids = [...new Set(BASE.map(b => b.customer_id).concat(evs.filter(e => e.attr === 'new').map(e => e.customer_id)))];
+      rows = []; sk = 0;
+      for (const id of ids) {
+        const base = BASE.find(b => b.customer_id === id);
+        const created = evs.find(e => e.attr === 'new' && e.customer_id === id);
+        let attrs = Object.assign({}, base || created.value);
+        const from0 = base ? START : created.date;
+        const changes = evs.filter(e => e.customer_id === id && e.attr !== 'new').sort((a, b) => a.date < b.date ? -1 : 1);
+        const t1 = changes.filter(c => types[c.attr] === '1'), t3 = changes.filter(c => types[c.attr] === '3'), t2 = changes.filter(c => types[c.attr] === '2');
+        t1.forEach(c => { attrs[c.attr] = c.value; });                     // Type 1: latest value everywhere
+        let versions = [Object.assign(mk(id, attrs, from0), { changed: null })];
+        for (const c of t2) {
+          const cur = versions[versions.length - 1];
+          cur.valid_to = c.date; cur.is_current = false;
+          const nr = mk(id, cur, c.date); nr[c.attr] = c.value; nr.changed = c.attr;
+          versions.push(nr);
+        }
+        if (t3.length) { const last = versions[versions.length - 1]; const c = t3[t3.length - 1]; last.prev_tier = t3.length > 1 ? t3[t3.length - 2].value : (base || created.value).tier; last.tier = c.value; last.changed = 'tier'; }
+        t1.forEach(c => { const v = versions[versions.length - 1]; if (!v.changed) v.changed = c.attr; });
+        rows = rows.concat(versions);
+      }
+      // surrogate keys in load order for readability
+      rows.forEach((r, i) => { r.sk = i + 1; });
+    }
+    if (o.mode === 'arrival') {
+      // check overlaps
+      const c1 = rows.filter(r => r.customer_id === 'C1');
+      c1.forEach(r => { if (r.valid_to < r.valid_from) r.bad = true; });
+    }
+    const lookup = (cid, d) => rows.filter(r => r.customer_id === cid && d >= r.valid_from && d < r.valid_to && !(r.valid_to < r.valid_from));
+    return { rows, anomalies, lookup, hasT3: o.tier === '3' };
+  }
+
+  const ITEMS = [
+    { q: 'A customer’s email address is corrected after a typo.', a: '1', why: 'Corrections and contact details: overwrite. Nobody analyzes revenue by old email address.' },
+    { q: 'Sales must be reported by the region the rep belonged to at the time of the sale.', a: '2', why: 'History matters for analysis: new row per change, facts keep the version valid at the sale date.' },
+    { q: 'The original acquisition channel of a customer must never change.', a: '0', why: 'Type 0: retain the original value; ignore changes.' },
+    { q: 'After a re-org, managers want to compare each store’s old district with its new one side by side.', a: '3', why: 'Type 3 keeps the previous value in a column: perfect for one-step comparisons, not for long history.' },
+    { q: 'Report by segment both “as it was” at the time of each order and “as it is today”.', a: '6', why: 'Type 6 combines Type 2 rows with a current-value column overwritten on all rows.' },
+    { q: 'A credit score band changes monthly for millions of customers, bloating the customer dimension.', a: '4', why: 'Move the rapidly changing attributes to a mini-dimension / history table (Type 4) to keep the main dimension small.' }
+  ];
+
+  // ---------- rendering ----------
+  const DATES = (() => { const out = [], d0 = Date.UTC(2026, 0, 1); for (let i = 0; i <= 100; i++) out.push(new Date(d0 + i * 864e5).toISOString().slice(0, 10)); return out; })();
+  function renderScd() {
+    const o = { n: +$('sd-n').value, city: $('sd-city').value, email: $('sd-email').value, tier: $('sd-tier').value, mode: $('sd-mode').value };
+    const d = DATES[+$('sd-d').value];
+    $('sd-nv').textContent = o.n + ' of 5'; $('sd-dv').textContent = d;
+    const r = scd(o), hits = r.lookup('C1', d);
+    $('sd-events').innerHTML = EVENTS.map(e => '<li class="' + (e.n <= o.n ? 'on' : 'off') + '"><b>' + e.n + '. ' + e.date + '</b> ' + e.text + '</li>').join('');
+    $('sd-table').innerHTML = '<tr><th>sk</th><th>customer_id</th><th>name</th><th>city</th><th>email</th><th>tier</th>' + (r.hasT3 ? '<th>prev_tier</th>' : '') + '<th>valid_from</th><th>valid_to</th><th>is_current</th></tr>' +
+      r.rows.map(x => '<tr class="' + (x.is_current ? 'cur ' : '') + (x.bad ? 'bad ' : '') + (hits.includes(x) ? 'hit' : '') + '"><td>' + x.sk + '</td><td>' + x.customer_id + '</td><td>' + x.name + '</td>' + COLS.map(c => '<td class="' + (x.changed === c ? 'chg' : '') + '">' + x[c] + '</td>').join('') + (r.hasT3 ? '<td>' + (x.prev_tier || '') + '</td>' : '') + '<td>' + x.valid_from + '</td><td>' + x.valid_to + '</td><td>' + x.is_current + '</td></tr>').join('');
+    const notes = [];
+    notes.push('An order by C1 on ' + d + ' joins to ' + (hits.length === 1 ? 'surrogate key <b>' + hits[0].sk + '</b> (' + hits[0].city + ', ' + hits[0].tier + ')' : hits.length ? '<b>' + hits.length + ' rows</b>: the fact would be double counted' : '<b>no row</b>: the fact would be dropped or hit the unknown member') + '.');
+    if (r.anomalies.length) notes.push('<b>Corrupt history:</b> ' + r.anomalies.join(' ') + ' Switch the loader to “rebuild by effective date”.');
+    if (o.mode === 'effective' && o.n === 5 && o.tier === '2') notes.push('The late Gold upgrade (20 Jan) is inserted in the right place: the Amsterdam period is split at 20 January, and the Rotterdam version carries Gold too.');
+    if (o.email === '2') notes.push('Email as Type 2 creates versions nobody needs and multiplies dimension rows; contact details are usually Type 1.');
+    if (o.city === '1') notes.push('City as Type 1 rewrites history: January orders would now show Rotterdam.');
+    if (o.tier === '3') notes.push('Type 3 keeps only the previous tier in a column: no extra rows, one step of history.');
+    $('sd-note').innerHTML = notes.join(' ');
+    return r;
+  }
+
+  let qi = 0, right = 0, tried = 0, answered = false;
+  function showQ() {
+    answered = false;
+    $('dq-q').textContent = (qi + 1) + '/' + ITEMS.length + '. ' + ITEMS[qi].q;
+    $('dq-opts').innerHTML = ['0', '1', '2', '3', '4', '6'].map(t => '<button data-t="' + t + '">Type ' + t + '</button>').join('');
+    $('dq-res').innerHTML = ''; $('dq-res').className = 'res';
+    $('dq-opts').querySelectorAll('button').forEach(b => b.onclick = () => {
+      if (answered) return; answered = true; tried++;
+      const ok = b.dataset.t === ITEMS[qi].a; if (ok) right++;
+      $('dq-res').className = 'res ' + (ok ? 'ok' : 'no');
+      $('dq-res').innerHTML = (ok ? '<b>Correct.</b> ' : '<b>Answer: Type ' + ITEMS[qi].a + '.</b> ') + ITEMS[qi].why;
+      $('dq-score').textContent = 'Score: ' + right + ' of ' + tried;
+    });
+  }
+  $('dq-next').onclick = () => { qi = (qi + 1) % ITEMS.length; showQ(); };
+
+  ['sd-n', 'sd-d'].forEach(id => { $(id).oninput = renderScd; });
+  ['sd-city', 'sd-email', 'sd-tier', 'sd-mode'].forEach(id => { $(id).onchange = renderScd; });
+  renderScd(); showQ();
+
+  window.__scdSim = { scd, ITEMS };
+})();
+</script>
+</body>
+</html>

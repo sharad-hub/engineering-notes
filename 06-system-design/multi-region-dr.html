@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Multi-Region Active-Active and Disaster Recovery</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0f766e; --c-soft: #ccfbf1; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #042f2e; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .path { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; font-size: .84rem; }
+  .path span { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); text-align: center; }
+  .path span small { display: block; color: var(--muted); font-size: .72rem; }
+  .path i { color: var(--muted); font-style: normal; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#0f766e">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🛟 Multi-region active-active and disaster recovery</h1>
+    <p>Part 27 of the System Design series. Surviving the loss of a whole region: RPO and RTO, availability arithmetic, the DR ladder from backup-and-restore to active-active, data replication and global databases, traffic steering and failover, write conflicts between regions, the hidden single-region dependencies, and how to test it all. With a DR strategy calculator and a cross-region write-conflict simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. Why multi-region</a>
+    <a href="#terms">2. RPO, RTO &amp; availability maths</a>
+    <a href="#ladder">3. The DR ladder</a>
+    <a href="#drcalc">4. DR strategy calculator ▶</a>
+    <a href="#data">5. Replicating data</a>
+    <a href="#traffic">6. Routing traffic &amp; failing over</a>
+    <a href="#conflicts">7. Write conflicts ▶</a>
+    <a href="#hidden">8. Hidden single-region dependencies</a>
+    <a href="#test">9. Testing &amp; operating DR</a>
+    <a href="#clouds">10. Azure &amp; AWS reference</a>
+    <a href="#incidents">11. Real-world incidents</a>
+    <a href="#qa">12. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. Why multi-region</h2>
+    <div class="three">
+      <div><h3>Resilience</h3><p>Availability zones protect against a data-centre failure. Region-wide incidents (control plane bugs, networking, power, bad deployments rolled to a whole region) still happen every year or two in every cloud.</p></div>
+      <div><h3>Latency</h3><p>Users far from a region pay 100–300 ms per round trip. Serving reads (and maybe writes) close to users needs data in several regions.</p></div>
+      <div><h3>Residency &amp; regulation</h3><p>Data must stay in the EU / a country; regulators (banks, health) require tested DR with defined RPO / RTO.</p></div>
+    </div>
+    <div class="callout warn">Multi-region roughly doubles infrastructure cost and multiplies complexity. First make sure you are <b>zone-redundant</b> within a region; then choose the cheapest DR strategy that meets the business RPO / RTO, not "active-active everything".</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="terms">
+    <h2>2. RPO, RTO &amp; availability maths</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>RPO</b> (recovery point objective): how much recent data you can afford to lose, e.g. "5 minutes". Set by how data is replicated.</li>
+          <li><b>RTO</b> (recovery time objective): how long until service is restored, e.g. "1 hour". Set by detection, decision, automation and capacity.</li>
+          <li>Both are business decisions with a price; ask "what does an hour of downtime / a minute of lost orders cost?"</li>
+        </ul>
+      </div>
+      <div>
+<pre><span class="kw"># serial dependencies multiply</span>
+app 99.95% × db 99.99% × cache 99.9% = 99.84%
+
+<span class="kw"># independent redundant copies</span>
+two regions at 99.95%: 1 − (0.0005)² = 99.99997%
+<span class="kw"># …but only if failover works and nothing is shared</span></pre>
+      </div>
+    </div>
+    <div class="tablewrap"><table>
+      <tr><th>Availability</th><th>Downtime per year</th><th>Per month</th></tr>
+      <tr><td>99.9%</td><td>8.8 hours</td><td>43 min</td></tr>
+      <tr><td>99.95%</td><td>4.4 hours</td><td>22 min</td></tr>
+      <tr><td>99.99%</td><td>53 min</td><td>4.3 min</td></tr>
+      <tr><td>99.999%</td><td>5.3 min</td><td>26 s</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="ladder">
+    <h2>3. The DR ladder</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Strategy</th><th>Secondary region holds</th><th>Typical RPO</th><th>Typical RTO</th><th>Cost</th></tr>
+      <tr><td>Backup &amp; restore</td><td>Geo-replicated backups only</td><td>Hours (backup / log shipping interval)</td><td>Hours to a day</td><td>Lowest</td></tr>
+      <tr><td>Pilot light</td><td>Replicated data; infrastructure defined in IaC, compute off or minimal</td><td>Seconds to minutes</td><td>~1 hour</td><td>Low</td></tr>
+      <tr><td>Warm standby</td><td>Full stack running at reduced scale</td><td>Seconds to minutes</td><td>Minutes to tens of minutes</td><td>Medium</td></tr>
+      <tr><td>Hot standby (active-passive)</td><td>Full-scale stack, not serving</td><td>Seconds</td><td>Minutes</td><td>High</td></tr>
+      <tr><td>Active-active</td><td>Both regions serve traffic all the time</td><td>~0–seconds</td><td>Seconds to minutes (no "failover", just drain)</td><td>Highest, plus complexity</td></tr>
+    </table></div>
+    <p>Different parts of the same system can sit at different rungs: checkout active-active, reporting backup-and-restore.</p>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="drcalc">
+    <h2>4. DR strategy calculator ▶</h2>
+    <p class="lead">Estimate RPO, RTO, expected downtime per year and relative cost for each strategy, given how you replicate data, detect problems and fail over. Assumes one region-wide incident per period below.</p>
+    <div class="form">
+      <label><span>Strategy</span><select id="dr-s"><option value="backup">Backup &amp; restore</option><option value="pilot">Pilot light</option><option value="warm" selected>Warm standby</option><option value="hot">Hot standby</option><option value="aa">Active-active</option></select></label>
+      <label><span>Database size <b id="dr-dv"></b></span><input type="range" id="dr-d" min="1" max="5" step="0.1" value="3"></label>
+      <label><span>Async replication lag <b id="dr-lv"></b></span><input type="range" id="dr-l" min="0" max="300" step="5" value="5"></label>
+      <label><span>Backup interval (backup &amp; restore) <b id="dr-bv"></b></span><input type="range" id="dr-b" min="5" max="1440" step="5" value="60"></label>
+      <label><span>Failover decision</span><select id="dr-a"><option value="manual">Manual (humans decide)</option><option value="auto" selected>Automated on health signals</option></select></label>
+      <label><span>DNS TTL <b id="dr-tv"></b></span><input type="range" id="dr-t" min="10" max="3600" step="10" value="60"></label>
+      <label><span>Region incident every <b id="dr-fv"></b></span><input type="range" id="dr-f" min="0.5" max="5" step="0.5" value="2"></label>
+      <label><span>Incident lasts <b id="dr-ov"></b></span><input type="range" id="dr-o" min="0.5" max="24" step="0.5" value="5"></label>
+    </div>
+    <div class="kpis" id="dr-kpis"></div>
+    <div class="tablewrap"><table id="dr-table"></table></div>
+    <div class="callout info" id="dr-note"></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="data">
+    <h2>5. Replicating data</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Mode</th><th>How</th><th>RPO</th><th>Write latency</th></tr>
+      <tr><td>Asynchronous geo-replication</td><td>Primary commits locally, ships the log to the secondary</td><td>Replication lag (usually seconds)</td><td>Unaffected</td></tr>
+      <tr><td>Synchronous across regions</td><td>Commit waits for the remote region (or a quorum of regions)</td><td>0</td><td>+ inter-region RTT (20–150 ms) on every write</td></tr>
+      <tr><td>Multi-master (multi-write)</td><td>Each region accepts writes, replicates to the others, resolves conflicts</td><td>~lag; conflicts possible</td><td>Local</td></tr>
+      <tr><td>Partitioned by home region</td><td>Each user / tenant lives in one region (which owns their writes); replicas elsewhere for reads and DR</td><td>Per partition: lag</td><td>Local for most users</td></tr>
+    </table></div>
+    <p>Global databases package these: <b>Cosmos DB</b> (single-write or multi-write regions, five consistency levels), <b>Azure SQL</b> / <b>SQL MI</b> failover groups, <b>Aurora Global Database</b> (async, ~1 s lag), <b>DynamoDB global tables</b> (multi-write, last-writer-wins, and a multi-region strong consistency mode), <b>Spanner</b> / <b>CockroachDB</b> (synchronous consensus across regions). Don’t forget non-database state: blobs (GRS / cross-region replication), queues, caches (usually rebuilt), search indexes (reindex or replicate), secrets and configuration.</p>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="traffic">
+    <h2>6. Routing traffic &amp; failing over</h2>
+    <div class="path">
+      <span>Users</span><i>→</i>
+      <span>Global entry<small>Front Door / Route 53 / Global Accelerator</small></span><i>→ health probes →</i>
+      <span>Region A<small>LB → app → data</small></span><span>Region B<small>LB → app → data</small></span>
+    </div>
+    <ul>
+      <li><b>Anycast / global load balancers</b> (Azure Front Door, AWS Global Accelerator, CloudFront) fail over in seconds and don’t depend on client DNS caches.</li>
+      <li><b>DNS-based</b> (Traffic Manager, Route 53 failover / latency routing) is simple, but clients and resolvers cache answers beyond the TTL; some keep stale records for many minutes.</li>
+      <li><b>Health checks must reflect real health</b>: a deep endpoint that touches dependencies, evaluated from several locations, with hysteresis to avoid flapping. A broken health check that marks both regions unhealthy is its own outage.</li>
+      <li><b>Database failover order</b>: stop writes in the old primary (fence it), promote the secondary, repoint apps, then shift traffic. Without fencing you risk <b>split brain</b>: both sides accept writes.</li>
+      <li><b>Capacity</b>: the surviving region must absorb 100% of the load. Pre-provision or reserve capacity; during big regional outages everyone tries to scale up in the same neighbouring region.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="conflicts">
+    <h2>7. Write conflicts ▶</h2>
+    <p class="lead">In active-active with multi-write, two regions can update the same record before they see each other’s write. Simulate one minute of writes in two regions with replication lag and see how often that happens and what each strategy costs.</p>
+    <div class="form">
+      <label><span>Writes per second per region <b id="cf-wv"></b></span><input type="range" id="cf-w" min="10" max="5000" step="10" value="500"></label>
+      <label><span>Distinct records written <b id="cf-kv"></b></span><input type="range" id="cf-k" min="2" max="7" step="0.1" value="5"></label>
+      <label><span>Popularity skew (Zipf) <b id="cf-zv"></b></span><input type="range" id="cf-z" min="0" max="1.4" step="0.1" value="0.9"></label>
+      <label><span>Replication lag <b id="cf-lv"></b></span><input type="range" id="cf-l" min="50" max="5000" step="50" value="500"></label>
+      <label><span>Users who write from both regions <b id="cf-xv"></b></span><input type="range" id="cf-x" min="0" max="100" step="5" value="100"></label>
+      <label><span>Inter-region round trip <b id="cf-rv"></b></span><input type="range" id="cf-r" min="10" max="250" step="10" value="80"></label>
+    </div>
+    <div class="kpis" id="cf-kpis"></div>
+    <div class="tablewrap"><table id="cf-table"></table></div>
+    <div class="callout info" id="cf-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="hidden">
+    <h2>8. Hidden single-region dependencies</h2>
+    <p>The application fails over; then it can’t start because something it needs lives only in the failed region. Audit:</p>
+    <div class="three">
+      <div><ul><li>Identity provider, token signing keys</li><li>Secrets / Key Vault / KMS keys</li><li>DNS zones and certificates</li><li>Container registry, package feeds</li></ul></div>
+      <div><ul><li>CI/CD pipelines and deployment tooling</li><li>Feature flags and configuration services</li><li>Monitoring, logging, alerting, on-call tooling</li><li>Bastion / break-glass access</li></ul></div>
+      <div><ul><li>Third-party APIs pinned to one region</li><li>Cloud control planes (create / scale APIs)</li><li>Hard-coded endpoints and connection strings</li><li>Scheduled jobs that must run exactly once</li></ul></div>
+    </div>
+    <div class="callout info">Prefer <b>static stability</b>: the secondary should already have everything it needs running, so failover does not depend on calling control-plane APIs (create, scale, deploy) during the very incident that may have broken them.</div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="test">
+    <h2>9. Testing &amp; operating DR</h2>
+    <ul>
+      <li><b>An untested DR plan is a hope.</b> Run regular game days: fail over production (or a production-like environment) on purpose, measure actual RPO / RTO, fix what breaks.</li>
+      <li>Chaos experiments: block a region’s endpoints, kill the primary database, expire a certificate (Azure Chaos Studio, AWS Fault Injection Service).</li>
+      <li>Runbooks with clear decision owners and criteria ("fail over if the region is unhealthy for 15 minutes and the provider has not given an ETA").</li>
+      <li><b>Failback</b> is a second failover: resynchronise data in the other direction, then switch back in a quiet period.</li>
+      <li>Deploy to one region at a time with bake time, so a bad release can’t take out both (the most common cause of "multi-region" outages is a global config push).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="clouds">
+    <h2>10. Azure &amp; AWS reference</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Component</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Global routing</td><td>Front Door, Traffic Manager, cross-region Load Balancer</td><td>Route 53 (failover, latency, ARC), Global Accelerator, CloudFront</td></tr>
+      <tr><td>Relational DR</td><td>Azure SQL / SQL MI failover groups, PostgreSQL geo-replicas</td><td>Aurora Global Database, RDS cross-region read replicas</td></tr>
+      <tr><td>Multi-write NoSQL</td><td>Cosmos DB multi-region writes</td><td>DynamoDB global tables</td></tr>
+      <tr><td>Object storage</td><td>GRS / GZRS, object replication</td><td>S3 Cross-Region Replication, Multi-Region Access Points</td></tr>
+      <tr><td>VM / app DR</td><td>Azure Site Recovery, paired regions</td><td>AWS Elastic Disaster Recovery</td></tr>
+      <tr><td>Failover control</td><td>Front Door / Traffic Manager health probes, runbooks in Automation</td><td>Route 53 Application Recovery Controller (readiness checks, routing controls)</td></tr>
+      <tr><td>Chaos testing</td><td>Azure Chaos Studio</td><td>AWS Fault Injection Service</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="incidents">
+    <h2>11. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>"Multi-region" service down globally</td><td>A configuration change pushed to all regions at once</td><td>Staged rollouts by region with bake time and automatic rollback</td></tr>
+      <tr><td>Failover took 6 hours instead of 30 minutes</td><td>Secondary depended on the primary region’s identity and secrets; never tested end to end</td><td>Audit dependencies; regular game days</td></tr>
+      <tr><td>Couldn’t scale up in the secondary region</td><td>Many customers failed over to the same region; capacity exhausted</td><td>Pre-provisioned or reserved capacity; static stability</td></tr>
+      <tr><td>Duplicate orders and inconsistent balances after failover</td><td>Old primary kept accepting writes (split brain)</td><td>Fencing / single-writer leases; idempotent processing; reconciliation</td></tr>
+      <tr><td>Users still hitting the dead region for an hour</td><td>Long DNS TTLs and resolvers ignoring TTLs</td><td>Anycast global load balancer; short TTLs set well in advance</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="qa">
+    <h2>12. Interview Q&amp;A</h2>
+    <details><summary>How do you choose a DR strategy?</summary>Start from the business: cost of downtime and of lost data per hour determine RPO and RTO per capability. Then pick the cheapest rung that meets them: backup-and-restore for internal tools, pilot light or warm standby for most business systems, hot standby or active-active only for revenue-critical paths. Validate with game days and revisit as the business changes.</details>
+    <details><summary>Active-active vs active-passive?</summary>Active-passive is simpler: one writer, async replication, a controlled failover with fencing; RPO is the replication lag, RTO minutes. Active-active serves from both regions, gives lower latency and near-zero RTO, but requires conflict handling (home-region partitioning, CRDTs, LWW) or synchronous cross-region consensus, and both regions must be able to carry full load. Use it where the benefit is worth the complexity.</details>
+    <details><summary>How do you handle write conflicts in active-active?</summary>Best: avoid them by giving each record a home region (per user or tenant) that owns its writes; other regions forward writes or read replicas. Otherwise use data types that merge (CRDT counters and sets), last-writer-wins with version vectors and accept lost updates for low-value data, or synchronous consensus (Spanner-style) for data that must not diverge, paying cross-region latency.</details>
+    <details><summary>What is static stability?</summary>Designing so that recovery does not depend on actions that might fail during the incident: the standby already runs with enough capacity, credentials and configuration, so failover is a routing change, not a provisioning exercise relying on control-plane APIs that may themselves be impaired.</details>
+    <details><summary>How do you prevent split brain during failover?</summary>Make writes conditional on a leadership token with an epoch (fencing), stop or isolate the old primary before promoting the new one, use the database’s managed failover with a witness / quorum, and design processing to be idempotent so replays are safe. Reconcile afterwards.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  const fmtT = min => min < 1 ? Math.round(min * 60) + ' s' : min < 120 ? Math.round(min) + ' min' : (min / 60).toFixed(1) + ' h';
+
+  /* ---------- 4. DR calculator ---------- */
+  const STRATS = { backup: 'Backup & restore', pilot: 'Pilot light', warm: 'Warm standby', hot: 'Hot standby', aa: 'Active-active' };
+  const COST = { backup: 1.05, pilot: 1.2, warm: 1.45, hot: 1.95, aa: 2.15 };
+  function dr(o, s) {
+    const detect = s === 'aa' ? 1 : o.auto ? 3 : 10;                       // minutes until alerted / health probes trip
+    const decide = s === 'aa' ? 0 : o.auto ? 1 : 30;                       // humans convene and decide
+    const dns = s === 'aa' ? 0.5 : o.ttl / 60 * 1.5;                       // resolvers honour TTL roughly, some longer
+    const restoreMin = o.gb / (0.3 * 60);                                  // ~300 MB/s restore throughput
+    const work = { backup: 60 + restoreMin + 20, pilot: 35, warm: 10, hot: 3, aa: 0 }[s];   // provision / scale / promote / warm up
+    const rto = detect + decide + work + dns;
+    const rpoMin = s === 'backup' ? o.backupMin / 2 + 15 : o.lagSec / 60;  // average data lost
+    // during an incident shorter than the RTO, failing over doesn't help: you wait it out instead
+    const outageMin = o.outageH * 60;
+    const effective = Math.min(rto, outageMin);
+    const perYear = effective / o.everyYears;
+    return { rto, rpoMin, perYear, cost: COST[s], avail: 1 - perYear / (365 * 1440), wins: rto < outageMin };
+  }
+  function renderDr() {
+    const o = { gb: Math.round(Math.pow(10, +$('dr-d').value)), lagSec: +$('dr-l').value, backupMin: +$('dr-b').value, auto: $('dr-a').value === 'auto', ttl: +$('dr-t').value, everyYears: +$('dr-f').value, outageH: +$('dr-o').value };
+    const s = $('dr-s').value;
+    $('dr-dv').textContent = o.gb >= 1000 ? (o.gb / 1000).toFixed(1) + ' TB' : o.gb + ' GB'; $('dr-lv').textContent = o.lagSec + ' s'; $('dr-bv').textContent = fmtT(o.backupMin); $('dr-tv').textContent = o.ttl + ' s'; $('dr-fv').textContent = o.everyYears + ' yr'; $('dr-ov').textContent = o.outageH + ' h';
+    const r = dr(o, s);
+    $('dr-kpis').innerHTML = [
+      ['RTO (time to recover)', fmtT(r.rto), r.rto > 120 ? 'bad' : r.rto > 20 ? 'meh' : 'good', r.wins ? 'faster than waiting out the incident' : 'slower than the incident itself'],
+      ['RPO (data lost)', r.rpoMin === 0 ? '0' : fmtT(r.rpoMin), r.rpoMin > 30 ? 'bad' : r.rpoMin > 1 ? 'meh' : 'good', s === 'backup' ? 'half a backup interval + copy delay' : 'replication lag at failure'],
+      ['Regional downtime / year', fmtT(r.perYear), r.perYear > 60 ? 'bad' : r.perYear > 10 ? 'meh' : 'good', 'availability from regional incidents ' + (r.avail * 100).toFixed(3) + '%'],
+      ['Infrastructure cost', '×' + r.cost.toFixed(2), r.cost > 1.8 ? 'meh' : 'good', 'vs one zone-redundant region']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('dr-table').innerHTML = '<tr><th>Strategy (same inputs)</th><th>RTO</th><th>RPO</th><th>Downtime / year</th><th>Cost</th></tr>' + Object.keys(STRATS).map(k => { const x = dr(o, k); return '<tr' + (k === s ? ' style="font-weight:700"' : '') + '><td>' + STRATS[k] + '</td><td class="' + (x.rto > 120 ? 'bad' : x.rto > 20 ? 'meh' : 'good') + '">' + fmtT(x.rto) + '</td><td>' + (x.rpoMin === 0 ? '0' : fmtT(x.rpoMin)) + '</td><td>' + fmtT(x.perYear) + '</td><td>×' + x.cost.toFixed(2) + '</td></tr>'; }).join('');
+    $('dr-note').innerHTML = (r.wins ? '' : '<b>With this strategy, recovery takes longer than the typical incident lasts: in practice you would wait for the region to come back</b>, so the DR investment mostly buys protection against a rare, very long outage. ') +
+      (s === 'backup' ? 'Restoring ' + $('dr-dv').textContent + ' dominates the RTO; RPO is bounded by the backup / log-shipping interval. Fine for internal and batch systems.' :
+       s === 'aa' ? 'Active-active has no failover step: the global load balancer stops sending traffic to the unhealthy region within seconds. RPO is the in-flight replication lag unless writes are synchronous. You pay for full capacity in both regions plus conflict handling.' :
+       (o.auto ? 'Automated failover on health signals removes the slowest step, humans deciding. ' : 'Manual decision time (~30 min to assemble people and agree) is often the largest part of RTO; automate the decision for critical systems, with guard rails against flapping. ') + (o.ttl > 300 ? 'A DNS TTL of ' + o.ttl + ' s keeps users on the dead region; use an anycast global load balancer or lower TTLs in advance.' : ''));
+    return r;
+  }
+  ['dr-s', 'dr-d', 'dr-l', 'dr-b', 'dr-a', 'dr-t', 'dr-f', 'dr-o'].forEach(id => { $(id).oninput = renderDr; $(id).onchange = renderDr; });
+  renderDr();
+
+  /* ---------- 7. Conflicts ---------- */
+  function zipfSampler(n, s, r) {
+    if (s === 0) return () => Math.floor(r() * n);
+    const M = Math.min(n, 20000), w = []; let tot = 0;        // head of the distribution explicitly, tail uniform
+    for (let i = 1; i <= M; i++) { tot += 1 / Math.pow(i, s); w.push(tot); }
+    const tailW = n > M ? (Math.pow(n, 1 - s) - Math.pow(M, 1 - s)) / (1 - s || 1e-9) : 0;
+    const all = tot + Math.max(0, tailW);
+    return () => { const u = r() * all; if (u > tot) return M + Math.floor(r() * (n - M)); let lo = 0, hi = M - 1; while (lo < hi) { const mid = (lo + hi) >> 1; if (w[mid] < u) lo = mid + 1; else hi = mid; } return lo; };
+  }
+  function conflicts(o) {
+    const r = rng(23), T = 60, pick = zipfSampler(o.keys, o.skew, r);
+    const writes = [];
+    for (const reg of [0, 1]) {
+      const n = Math.round(o.wps * T);
+      for (let i = 0; i < n; i++) {
+        let k = pick();
+        // users who only write from their home region touch keys homed there (even keys → region 0, odd → region 1)
+        if (r() >= o.cross && (k % 2) !== reg) k = reg === 0 ? k - 1 : (k + 1 < o.keys ? k + 1 : k - 1);
+        writes.push({ t: r() * T, reg, k });
+      }
+    }
+    writes.sort((a, b) => a.t - b.t);
+    const last = new Map(); let conf = 0, lost = 0, forwarded = 0;
+    const lag = o.lagMs / 1000;
+    for (const w of writes) {
+      const p = last.get(w.k);
+      if (p && p.reg !== w.reg && w.t - p.t < lag) { conf++; lost++; }    // concurrent: neither saw the other → LWW drops one
+      last.set(w.k, w);
+      if ((w.k % 2) !== w.reg) forwarded++;
+    }
+    const total = writes.length;
+    return { total, conf, lost, rate: conf / total, forwardedShare: forwarded / total, addedMs: forwarded / total * o.rttMs, syncMs: o.rttMs };
+  }
+  const big = v => v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(1) + 'k' : String(Math.round(v));
+  function renderCf() {
+    const o = { wps: +$('cf-w').value, keys: Math.round(Math.pow(10, +$('cf-k').value)), skew: +$('cf-z').value, lagMs: +$('cf-l').value, cross: +$('cf-x').value / 100, rttMs: +$('cf-r').value };
+    $('cf-wv').textContent = o.wps; $('cf-kv').textContent = big(o.keys); $('cf-zv').textContent = o.skew.toFixed(1); $('cf-lv').textContent = o.lagMs + ' ms'; $('cf-xv').textContent = Math.round(o.cross * 100) + '%'; $('cf-rv').textContent = o.rttMs + ' ms';
+    const r = conflicts(o);
+    $('cf-kpis').innerHTML = [
+      ['Concurrent cross-region writes', big(r.conf), r.rate > 0.01 ? 'bad' : r.rate > 0 ? 'meh' : 'good', (r.rate * 100).toFixed(3) + '% of ' + big(r.total) + ' writes in 60 s'],
+      ['Lost updates with last-writer-wins', big(r.lost), r.lost ? 'bad' : 'good', 'silently overwritten'],
+      ['Home-region routing', '+' + Math.round(r.addedMs) + ' ms avg', r.addedMs > 40 ? 'meh' : 'good', Math.round(r.forwardedShare * 100) + '% of writes forwarded, 0 conflicts'],
+      ['Synchronous consensus', '+' + r.syncMs + ' ms every write', r.syncMs > 60 ? 'meh' : 'good', '0 conflicts, cross-region commit']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('cf-table').innerHTML = '<tr><th>Strategy</th><th>Conflicts</th><th>Data loss</th><th>Write latency</th><th>Fits</th></tr>' +
+      '<tr><td>Last-writer-wins (timestamps)</td><td>' + big(r.conf) + '</td><td class="' + (r.lost ? 'bad' : 'good') + '">' + big(r.lost) + ' updates</td><td>local</td><td>Profiles, preferences, caches</td></tr>' +
+      '<tr><td>CRDTs (counters, sets, maps)</td><td>' + big(r.conf) + ' merged</td><td class="good">none</td><td>local</td><td>Likes, carts, presence, collaborative data</td></tr>' +
+      '<tr><td>Home region per user / tenant</td><td>0</td><td class="good">none</td><td>local for ' + Math.round((1 - r.forwardedShare) * 100) + '%, +RTT for the rest</td><td>Most business data</td></tr>' +
+      '<tr><td>Synchronous consensus (Spanner-style)</td><td>0</td><td class="good">none</td><td>+' + r.syncMs + ' ms on every write</td><td>Balances, inventory, uniqueness</td></tr>';
+    $('cf-note').innerHTML = 'Conflicts need two things: the same record written in both regions, within the replication lag. ' + (r.conf === 0 ? 'With every user writing only in their home region, there are no conflicts at all: that is the point of home-region partitioning. ' : r.rate < 0.001 ? 'Conflicts are rare here, but rare silent data loss is still data loss; route the cross-region writers to the home region to remove it. ' : 'With ' + Math.round(o.cross * 100) + '% of users writing from both regions, hot records collide constantly. ') + (o.skew >= 1 ? 'High skew concentrates writes on a few hot records (counters, popular items): exactly where LWW loses the most. ' : '') + 'Reduce the lag, partition ownership, or use mergeable data types: don’t let “active-active” mean “silently lose updates”.';
+    return r;
+  }
+  ['cf-w', 'cf-k', 'cf-z', 'cf-l', 'cf-x', 'cf-r'].forEach(id => { $(id).oninput = renderCf; });
+  renderCf();
+
+  window.__drSim = { dr, conflicts, zipfSampler };
+})();
+</script>
+</body>
+</html>

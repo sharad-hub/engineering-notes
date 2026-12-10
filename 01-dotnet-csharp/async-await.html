@@ -1,0 +1,633 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>async/await Deep Dive</title>
+<link rel="stylesheet" href="../style.css">
+<style>
+  :root {
+    --c: #7c3aed; --c-soft: #ede9fe; --ok: #16a34a; --ok-soft: #dcfce7; --bad: #dc2626; --bad-soft: #fee2e2;
+    --warn: #d97706; --warn-soft: #fef3c7; --info: #0284c7; --info-soft: #e0f2fe; --idle: #cbd5e1;
+    --code-bg: #0f172a; --code-text: #e2e8f0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --c-soft: #2e1065; --ok-soft: #052e16; --bad-soft: #450a0a; --warn-soft: #451a03; --info-soft: #082f49; --idle: #475569; --code-bg: #020617; }
+  }
+  .layout { display: grid; grid-template-columns: 220px 1fr; gap: 28px; align-items: start; }
+  nav.toc { position: sticky; top: 16px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; font-size: .9rem; }
+  nav.toc b { display: block; margin-bottom: 6px; color: var(--c); }
+  nav.toc a { display: block; padding: 3px 0; text-decoration: none; color: var(--muted); }
+  nav.toc a:hover { color: var(--c); }
+  section { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 22px 24px; margin-bottom: 22px; }
+  section > h2 { margin: 0 0 4px; color: var(--c); font-size: 1.45rem; }
+  section > .lead { margin: 0 0 14px; color: var(--muted); }
+  h3 { margin: 20px 0 6px; font-size: 1.1rem; }
+  pre { background: var(--code-bg); color: var(--code-text); border-radius: 10px; padding: 14px 16px; overflow-x: auto; font: 13.5px/1.55 Consolas, "Cascadia Code", monospace; margin: 10px 0; }
+  code { font-family: Consolas, "Cascadia Code", monospace; font-size: .92em; }
+  p code, li code, td code { background: var(--c-soft); padding: 1px 5px; border-radius: 5px; }
+  .kw { color: #c4b5fd; } .ty { color: #5eead4; } .cm { color: #94a3b8; font-style: italic; } .st { color: #fcd34d; }
+  .callout { border-left: 5px solid var(--info); background: var(--info-soft); padding: 10px 14px; border-radius: 8px; margin: 12px 0; }
+  .callout.ok { border-color: var(--ok); background: var(--ok-soft); }
+  .callout.bad { border-color: var(--bad); background: var(--bad-soft); }
+  .callout.warn { border-color: var(--warn); background: var(--warn-soft); }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: .93rem; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { background: var(--c-soft); }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: .75rem; font-weight: 600; color: #fff; }
+  svg text { fill: var(--text); font-family: "Segoe UI", system-ui, sans-serif; }
+  .fig { background: var(--bg); border: 1px dashed var(--border); border-radius: 12px; padding: 12px; margin: 12px 0; }
+  .fig figcaption { font-size: .85rem; color: var(--muted); margin-top: 6px; text-align: center; }
+  .anim-btn { font: inherit; font-size: .85rem; border: 1px solid var(--c); background: transparent; color: var(--c); border-radius: 8px; padding: 4px 12px; cursor: pointer; }
+  .anim-btn:hover { background: var(--c); color: #fff; }
+
+  /* ---- 1. Sync vs async lanes ---- */
+  .lane-anim .seg { transform-origin: left center; transform: scaleX(0); animation: grow 9s infinite; }
+  .lane-anim .playhead { animation: sweep 9s linear infinite; }
+  @keyframes sweep { 0% { transform: translateX(0); } 88%, 100% { transform: translateX(560px); } }
+  @keyframes grow { 0% { transform: scaleX(0); } 100% { transform: scaleX(1); } }
+
+  /* ---- Stepper ---- */
+  .stepper { display: grid; grid-template-columns: 1.05fr 1fr; gap: 16px; }
+  .stepper pre { margin: 0; }
+  .stepper .ln { display: block; padding: 0 6px; border-radius: 4px; transition: background .25s; }
+  .stepper .ln.hl { background: rgba(167, 139, 250, .35); outline: 1px solid #a78bfa; }
+  .lanes { display: flex; flex-direction: column; gap: 10px; }
+  .lane { border: 2px solid var(--border); border-radius: 10px; padding: 8px 12px; transition: all .3s; }
+  .lane .name { font-size: .78rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .lane .what { font-size: .95rem; min-height: 1.5em; }
+  .lane.run { border-color: var(--ok); background: var(--ok-soft); }
+  .lane.wait { border-color: var(--info); background: var(--info-soft); }
+  .lane.free { border-color: var(--idle); opacity: .75; }
+  .lane.block { border-color: var(--bad); background: var(--bad-soft); }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; }
+  .badge { border-radius: 8px; padding: 4px 10px; font-size: .82rem; background: var(--bg); border: 1px solid var(--border); }
+  .badge b { color: var(--c); }
+  .step-desc { margin-top: 14px; padding: 12px 14px; border-radius: 10px; background: var(--c-soft); min-height: 4.5em; }
+  .step-desc h4 { margin: 0 0 4px; }
+  .controls { display: flex; align-items: center; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  .controls button { font: inherit; border: none; border-radius: 8px; padding: 7px 14px; cursor: pointer; background: var(--c); color: #fff; font-weight: 600; }
+  .controls button.sec { background: transparent; color: var(--c); border: 1px solid var(--c); }
+  .controls button:disabled { opacity: .4; cursor: default; }
+  .dots { display: flex; gap: 5px; margin-left: auto; }
+  .dots span { width: 9px; height: 9px; border-radius: 50%; background: var(--idle); cursor: pointer; }
+  .dots span.on { background: var(--c); }
+
+  /* ---- Timelines (sequential vs WhenAll) ---- */
+  .tl { display: grid; grid-template-columns: 110px 1fr; gap: 6px 10px; align-items: center; font-size: .88rem; }
+  .tl .track { position: relative; height: 24px; background: var(--bg); border-radius: 6px; border: 1px solid var(--border); overflow: hidden; }
+  .tl .bar { position: absolute; top: 3px; bottom: 3px; border-radius: 4px; color: #fff; font-size: .75rem; padding-left: 6px; line-height: 18px; white-space: nowrap; transform-origin: left; transform: scaleX(0); animation: barfill 7s infinite; }
+  @keyframes barfill { 0% { transform: scaleX(0); } 100% { transform: scaleX(1); } }
+
+  /* ---- Deadlock ---- */
+  .pulse-red { animation: pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+  .dash { stroke-dasharray: 6 6; animation: dashmove 1s linear infinite; }
+  @keyframes dashmove { to { stroke-dashoffset: -12; } }
+
+  details { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; margin: 8px 0; background: var(--bg); }
+  details summary { cursor: pointer; font-weight: 600; }
+  details[open] summary { color: var(--c); margin-bottom: 6px; }
+  .paused * { animation-play-state: paused !important; }
+
+  @media (max-width: 860px) {
+    .layout { grid-template-columns: 1fr; }
+    nav.toc { position: static; }
+    .stepper, .two { grid-template-columns: 1fr; }
+    section { padding: 18px 16px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0s !important; animation-iteration-count: 1 !important; }
+  }
+</style>
+</head>
+<body style="--accent:#7c3aed">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← .NET / C# topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>⚙️ async/await &amp; Task, in depth</h1>
+    <p>Part 6 of the .NET / C# series. From "what is a Task" to state machines, SynchronizationContext, deadlocks, and the questions senior interviews actually ask</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. Why async exists</a>
+    <a href="#task">2. What a Task is</a>
+    <a href="#states">3. Task lifecycle</a>
+    <a href="#flow">4. Step through an await ▶</a>
+    <a href="#compiler">5. What the compiler generates</a>
+    <a href="#nothread">6. There is no thread</a>
+    <a href="#cpu">7. CPU-bound vs I/O-bound</a>
+    <a href="#context">8. SynchronizationContext</a>
+    <a href="#deadlock">9. The classic deadlock</a>
+    <a href="#parallel">10. Sequential vs WhenAll</a>
+    <a href="#errors">11. Exceptions</a>
+    <a href="#cancel">12. Cancellation</a>
+    <a href="#valuetask">13. ValueTask &amp; friends</a>
+    <a href="#pitfalls">14. Pitfalls cheat sheet</a>
+    <a href="#qa">15. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. Why async exists</h2>
+    <p class="lead">Async does not make one request faster. It lets <b>one thread serve many requests</b> by not sitting idle while waiting for I/O.</p>
+    <p>A web server has a limited thread pool. When code calls a database synchronously, the thread <b>blocks</b> until the database answers, often for 50–500 ms. During that time the thread does nothing useful, and under load the pool runs out of threads.</p>
+    <figure class="fig lane-anim" id="fig-lanes">
+      <svg viewBox="0 0 700 210" width="100%" role="img" aria-label="Animated comparison of a blocked thread versus an async thread">
+        <text x="0" y="22" font-size="14" font-weight="700">Synchronous: thread is blocked while waiting for the DB</text>
+        <text x="0" y="58" font-size="12">Thread #5</text>
+        <rect x="120" y="42" width="560" height="26" rx="5" fill="none" stroke="currentColor" opacity=".2"/>
+        <g>
+          <rect x="120" y="44" width="100" height="22" rx="4" fill="#16a34a"/>
+          <text x="128" y="60" font-size="11" style="fill:#fff">Req A: work</text>
+          <rect x="222" y="44" width="300" height="22" rx="4" fill="#dc2626"/>
+          <text x="232" y="60" font-size="11" style="fill:#fff">BLOCKED waiting for DB… (wasted thread)</text>
+          <rect x="524" y="44" width="80" height="22" rx="4" fill="#16a34a"/>
+          <text x="530" y="60" font-size="11" style="fill:#fff">Req A: work</text>
+        </g>
+        <text x="0" y="92" font-size="12" fill="#dc2626" style="fill:#dc2626">Req B waits in queue — no free thread</text>
+
+        <text x="0" y="132" font-size="14" font-weight="700">Asynchronous: thread goes back to the pool during the wait</text>
+        <text x="0" y="168" font-size="12">Thread #5</text>
+        <rect x="120" y="152" width="560" height="26" rx="5" fill="none" stroke="currentColor" opacity=".2"/>
+        <rect x="120" y="154" width="100" height="22" rx="4" fill="#16a34a"/>
+        <text x="128" y="170" font-size="11" style="fill:#fff">Req A: work</text>
+        <rect x="222" y="154" width="140" height="22" rx="4" fill="#0284c7"/>
+        <text x="230" y="170" font-size="11" style="fill:#fff">Req B: work</text>
+        <rect x="364" y="154" width="158" height="22" rx="4" fill="#7c3aed"/>
+        <text x="372" y="170" font-size="11" style="fill:#fff">Req C: work</text>
+        <rect x="524" y="154" width="80" height="22" rx="4" fill="#16a34a"/>
+        <text x="530" y="170" font-size="11" style="fill:#fff">Req A: resume</text>
+        <text x="222" y="200" font-size="11" style="fill:#0284c7">DB call for A is in flight — handled by the OS, no thread waiting</text>
+
+        <rect class="playhead" x="120" y="34" width="2" height="150" fill="#f59e0b"/>
+      </svg>
+      <figcaption>Same thread, same time window. Sync wastes the wait; async uses it for requests B and C.
+        <button class="anim-btn" data-toggle="fig-lanes">⏯ Pause / play</button></figcaption>
+    </figure>
+    <div class="callout ok"><b>Interview one-liner:</b> async/await improves <b>scalability and responsiveness</b>, not raw speed. In a server it raises throughput under load; in a UI app it keeps the UI thread free to repaint.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="task">
+    <h2>2. What a Task actually is</h2>
+    <p class="lead">A <code>Task</code> is a <b>promise of a future result</b>. It is an object you can check, wait on, or attach a continuation to. It is <b>not</b> a thread.</p>
+    <div class="two">
+      <div>
+        <h3>Task vs Thread</h3>
+        <table>
+          <tr><th></th><th>Thread</th><th>Task</th></tr>
+          <tr><td>What</td><td>OS execution unit, ~1 MB stack</td><td>Object representing an operation</td></tr>
+          <tr><td>Cost</td><td>Expensive to create</td><td>Cheap (small heap object)</td></tr>
+          <tr><td>Result</td><td>No return value</td><td><code>Task&lt;T&gt;</code> carries a result or exception</td></tr>
+          <tr><td>Composition</td><td>Manual (Join, signals)</td><td><code>await</code>, <code>WhenAll</code>, <code>WhenAny</code>, ContinueWith</td></tr>
+          <tr><td>Needs a thread?</td><td>It <i>is</i> one</td><td>Only while running code; I/O tasks need none while waiting</td></tr>
+        </table>
+      </div>
+      <div>
+        <h3>Two kinds of Task</h3>
+        <p><b>Delegate tasks</b> run code on a thread, e.g. <code>Task.Run(() =&gt; Compute())</code>. They go Created → WaitingToRun → Running → done.</p>
+        <p><b>Promise tasks</b> represent something happening elsewhere, like a network reply or a timer. Async methods and <code>TaskCompletionSource</code> produce these. They sit in <code>WaitingForActivation</code> until someone completes them. <b>No code is "running"</b> for them.</p>
+        <div class="callout"><b>Hot tasks:</b> tasks returned by async methods are already started. You never call <code>.Start()</code> on them.</div>
+      </div>
+    </div>
+<pre class="hl">// Task       = operation with no result (like void)
+// Task&lt;T&gt;    = operation that produces a T
+Task t1 = Task.Delay(1000);                       // promise task: a timer, no thread used
+Task&lt;int&gt; t2 = Task.Run(() =&gt; Fibonacci(40));   // delegate task: runs on a thread-pool thread
+Task&lt;string&gt; t3 = http.GetStringAsync(url);    // promise task: network I/O
+
+int n = await t2;      // await = "pause this method until t2 completes, then give me the result"</pre>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="states">
+    <h2>3. Task lifecycle (TaskStatus)</h2>
+    <p class="lead">Every Task ends in exactly one of three final states. <code>IsCompleted</code> is true for all three.</p>
+    <figure class="fig">
+      <svg viewBox="0 0 700 250" width="100%" role="img" aria-label="Task status state machine with an animated token">
+        <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/></marker></defs>
+        <g font-size="12">
+          <rect x="10" y="30" width="120" height="40" rx="8" fill="#e2e8f0" stroke="#94a3b8"/><text x="70" y="55" text-anchor="middle" style="fill:#1e293b">Created</text>
+          <rect x="10" y="130" width="150" height="40" rx="8" fill="#e0f2fe" stroke="#0284c7"/><text x="85" y="148" text-anchor="middle" style="fill:#1e293b">WaitingForActivation</text><text x="85" y="162" text-anchor="middle" font-size="10" style="fill:#475569">(async method / TCS)</text>
+          <rect x="190" y="30" width="130" height="40" rx="8" fill="#e2e8f0" stroke="#94a3b8"/><text x="255" y="55" text-anchor="middle" style="fill:#1e293b">WaitingToRun</text>
+          <rect x="360" y="30" width="110" height="40" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="415" y="55" text-anchor="middle" style="fill:#1e293b">Running</text>
+          <rect x="540" y="10" width="150" height="40" rx="8" fill="#16a34a"/><text x="615" y="35" text-anchor="middle" style="fill:#fff">RanToCompletion ✓</text>
+          <rect x="540" y="100" width="150" height="40" rx="8" fill="#dc2626"/><text x="615" y="125" text-anchor="middle" style="fill:#fff">Faulted ✗</text>
+          <rect x="540" y="190" width="150" height="40" rx="8" fill="#d97706"/><text x="615" y="215" text-anchor="middle" style="fill:#fff">Canceled ⊘</text>
+        </g>
+        <g stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#ar)">
+          <path d="M130 50 H188"/><path d="M320 50 H358"/>
+          <path d="M470 45 C510 30 510 30 538 30"/><path d="M470 55 C510 90 510 115 538 120"/><path d="M455 70 C500 180 500 205 538 210"/>
+          <path d="M160 140 C350 140 450 40 538 30"/><path d="M160 150 C350 150 450 120 538 120"/><path d="M160 160 C350 200 450 210 538 210"/>
+        </g>
+        <circle r="7" fill="#7c3aed">
+          <animateMotion dur="6s" repeatCount="indefinite" keyPoints="0;0.33;0.66;1" keyTimes="0;0.3;0.6;1" calcMode="linear" path="M70 50 H255 H415 C480 40 510 30 615 30"/>
+        </circle>
+        <circle r="7" fill="#0284c7">
+          <animateMotion dur="6s" begin="3s" repeatCount="indefinite" path="M85 150 C350 150 450 120 615 120"/>
+        </circle>
+        <text x="10" y="245" font-size="11" style="fill:#64748b">Purple = Task.Run delegate task path · Blue = async-method promise task that faults</text>
+      </svg>
+    </figure>
+    <table>
+      <tr><th>Property</th><th>Meaning</th></tr>
+      <tr><td><code>IsCompleted</code></td><td>Reached any final state (success, fault, or cancel)</td></tr>
+      <tr><td><code>IsCompletedSuccessfully</code></td><td>Only <code>RanToCompletion</code></td></tr>
+      <tr><td><code>IsFaulted</code> / <code>Exception</code></td><td>Threw; <code>Exception</code> is an <code>AggregateException</code></td></tr>
+      <tr><td><code>IsCanceled</code></td><td>Ended by an <code>OperationCanceledException</code> tied to its token</td></tr>
+    </table>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="flow">
+    <h2>4. Step through an await ▶</h2>
+    <p class="lead">Press <b>Play</b> or use Next and Prev. Watch which thread runs which line, and notice that <b>nobody</b> waits while the HTTP call is in flight.</p>
+    <div class="stepper">
+      <div>
+<pre id="stepcode"><span class="ln" data-l="c1"><span class="cm">// Caller (e.g. a controller action)</span></span><span class="ln" data-l="c2"><span class="ty">Task</span>&lt;<span class="kw">string</span>&gt; task = GetUserAsync(<span class="st">42</span>);</span><span class="ln" data-l="c3">DoOtherWork();</span><span class="ln" data-l="c4"><span class="kw">string</span> name = <span class="kw">await</span> task;</span><span class="ln" data-l="c5">Console.WriteLine(name);</span><span class="ln" data-l="b"> </span><span class="ln" data-l="m1"><span class="kw">async</span> <span class="ty">Task</span>&lt;<span class="kw">string</span>&gt; GetUserAsync(<span class="kw">int</span> id)</span><span class="ln" data-l="m2">{</span><span class="ln" data-l="m3">    Log(<span class="st">"start"</span>);</span><span class="ln" data-l="m4">    <span class="kw">string</span> json = <span class="kw">await</span> http.GetStringAsync(url);</span><span class="ln" data-l="m5">    <span class="kw">var</span> user = Parse(json);</span><span class="ln" data-l="m6">    <span class="kw">return</span> user.Name;</span><span class="ln" data-l="m7">}</span></pre>
+        <div class="badges" style="margin-top:10px">
+          <span class="badge">GetUserAsync Task: <b id="b-task">—</b></span>
+          <span class="badge">HTTP Task: <b id="b-http">—</b></span>
+        </div>
+      </div>
+      <div class="lanes">
+        <div class="lane" id="lane-t5"><div class="name">🧵 Thread #5 (request thread)</div><div class="what"></div></div>
+        <div class="lane" id="lane-os"><div class="name">🌐 OS / network card (no .NET thread)</div><div class="what"></div></div>
+        <div class="lane" id="lane-t9"><div class="name">🧵 Thread #9 (thread pool)</div><div class="what"></div></div>
+        <div class="lane" id="lane-pool"><div class="name">🏊 Thread pool</div><div class="what"></div></div>
+      </div>
+    </div>
+    <div class="step-desc"><h4 id="s-title"></h4><div id="s-desc"></div></div>
+    <div class="controls">
+      <button class="sec" id="btn-prev">◀ Prev</button>
+      <button id="btn-play">▶ Play</button>
+      <button class="sec" id="btn-next">Next ▶</button>
+      <span id="s-count" class="muted"></span>
+      <div class="dots" id="dots"></div>
+    </div>
+    <div class="callout warn" style="margin-top:16px"><b>Key insight:</b> the method runs <b>synchronously</b> until it hits the first <code>await</code> on an <b>incomplete</b> task. If the awaited task is already complete (for example, from a cache), there is no thread switch at all, and execution just continues.</div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="compiler">
+    <h2>5. What the compiler generates: a state machine</h2>
+    <p class="lead"><code>async</code> is compiler magic. Your method is rewritten into a struct implementing <code>IAsyncStateMachine</code>. Each <code>await</code> becomes a numbered "resume point".</p>
+    <figure class="fig">
+      <svg viewBox="0 0 700 170" width="100%" role="img" aria-label="State machine states for an async method with two awaits">
+        <defs><marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/></marker></defs>
+        <g font-size="12">
+          <rect x="10" y="50" width="130" height="56" rx="10" fill="#ede9fe" stroke="#7c3aed"/><text x="75" y="74" text-anchor="middle" style="fill:#1e293b" font-weight="700">state = -1</text><text x="75" y="92" text-anchor="middle" style="fill:#475569" font-size="11">start → run to await #1</text>
+          <rect x="200" y="50" width="130" height="56" rx="10" fill="#e0f2fe" stroke="#0284c7"/><text x="265" y="74" text-anchor="middle" style="fill:#1e293b" font-weight="700">state = 0</text><text x="265" y="92" text-anchor="middle" style="fill:#475569" font-size="11">suspended at await #1</text>
+          <rect x="390" y="50" width="130" height="56" rx="10" fill="#e0f2fe" stroke="#0284c7"/><text x="455" y="74" text-anchor="middle" style="fill:#1e293b" font-weight="700">state = 1</text><text x="455" y="92" text-anchor="middle" style="fill:#475569" font-size="11">suspended at await #2</text>
+          <rect x="570" y="50" width="120" height="56" rx="10" fill="#16a34a"/><text x="630" y="74" text-anchor="middle" style="fill:#fff" font-weight="700">state = -2</text><text x="630" y="92" text-anchor="middle" style="fill:#fff" font-size="11">done: SetResult</text>
+        </g>
+        <g stroke="#7c3aed" stroke-width="2" fill="none" marker-end="url(#ar2)">
+          <path class="dash" d="M140 78 H198"/><path class="dash" d="M330 78 H388"/><path class="dash" d="M520 78 H568"/>
+        </g>
+        <g font-size="10.5" style="fill:#64748b">
+          <text x="145" y="40">not complete:</text><text x="145" y="128">continuation =</text><text x="145" y="142">MoveNext()</text>
+          <text x="335" y="40">resume → run</text><text x="335" y="128">to await #2</text>
+          <text x="525" y="40">resume →</text><text x="525" y="128">return value</text>
+        </g>
+      </svg>
+      <figcaption>Every resume calls <code>MoveNext()</code> again; a <code>switch(state)</code> jumps to the right spot.</figcaption>
+    </figure>
+<pre class="hl">// Simplified version of what the compiler emits for each `await x`
+var awaiter = x.GetAwaiter();
+if (!awaiter.IsCompleted)                 // fast path: already done? keep going synchronously
+{
+    state = 0;                            // remember where we are
+    this.awaiter0 = awaiter;              // locals become fields so they survive the pause
+    builder.AwaitUnsafeOnCompleted(ref awaiter, ref this);  // "call MoveNext when done"
+    return;                               // give the thread back
+}
+resume0:
+var result = awaiter.GetResult();         // returns the value or re-throws the exception</pre>
+    <ul>
+      <li><b>Locals become fields</b> on the state machine so they survive across awaits.</li>
+      <li><b>In Release builds, the state machine is a struct.</b> It is boxed onto the heap only the first time it actually has to suspend, so an awaited task that is already complete allocates almost nothing.</li>
+      <li><b>The builder</b> (<code>AsyncTaskMethodBuilder&lt;T&gt;</code>) creates the returned Task and later calls <code>SetResult</code> or <code>SetException</code> on it.</li>
+      <li><b>Anything with <code>GetAwaiter()</code> can be awaited.</b> This "awaitable pattern" is duck-typed, which is why <code>ValueTask</code>, <code>Task.Yield()</code> and custom awaiters work.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="nothread">
+    <h2>6. "There is no thread"</h2>
+    <p class="lead">During true async I/O, <b>no .NET thread waits</b>. The OS tracks the operation and notifies .NET when it's done.</p>
+    <figure class="fig">
+      <svg viewBox="0 0 700 150" width="100%" role="img" aria-label="Async I/O path from app to network card and back through completion port">
+        <defs><marker id="ar3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#0284c7"/></marker></defs>
+        <g font-size="12">
+          <rect x="10" y="40" width="120" height="50" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="70" y="62" text-anchor="middle" style="fill:#1e293b">Your code</text><text x="70" y="78" text-anchor="middle" font-size="10" style="fill:#475569">await ReadAsync</text>
+          <rect x="190" y="40" width="120" height="50" rx="8" fill="#e2e8f0" stroke="#94a3b8"/><text x="250" y="62" text-anchor="middle" style="fill:#1e293b">OS kernel</text><text x="250" y="78" text-anchor="middle" font-size="10" style="fill:#475569">I/O request queued</text>
+          <rect x="370" y="40" width="130" height="50" rx="8" fill="#fef3c7" stroke="#d97706"/><text x="435" y="62" text-anchor="middle" style="fill:#1e293b">Network card</text><text x="435" y="78" text-anchor="middle" font-size="10" style="fill:#475569">does the work (DMA)</text>
+          <rect x="560" y="40" width="130" height="50" rx="8" fill="#e0f2fe" stroke="#0284c7"/><text x="625" y="62" text-anchor="middle" style="fill:#1e293b">IOCP / epoll</text><text x="625" y="78" text-anchor="middle" font-size="10" style="fill:#475569">wakes a pool thread</text>
+        </g>
+        <g stroke="#0284c7" stroke-width="2" fill="none" marker-end="url(#ar3)"><path class="dash" d="M130 65 H188"/><path class="dash" d="M310 65 H368"/><path class="dash" d="M500 65 H558"/><path class="dash" d="M625 92 C625 140 70 140 70 94"/></g>
+        <text x="250" y="132" font-size="11" style="fill:#0284c7">continuation (rest of your method) runs on a pool thread</text>
+        <text x="190" y="22" font-size="11" style="fill:#dc2626">← during this whole span, zero .NET threads are blocked →</text>
+      </svg>
+    </figure>
+    <p>That's why 1,000 concurrent HTTP calls with <code>await</code> can run on a handful of threads, while 1,000 blocking calls need 1,000 threads.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="cpu">
+    <h2>7. CPU-bound vs I/O-bound</h2>
+    <div class="two">
+      <div class="callout ok" style="margin:0"><b>I/O-bound</b> (DB, HTTP, files, queues)<br>Use the library's <code>*Async</code> API directly and <code>await</code> it. <b>No <code>Task.Run</code></b>.
+<pre class="hl">var orders = await db.Orders.ToListAsync(ct);
+var body = await http.GetStringAsync(url, ct);</pre></div>
+      <div class="callout warn" style="margin:0"><b>CPU-bound</b> (hashing, image resize, big loops)<br>Use <code>Task.Run</code> to move work <b>off a UI thread</b>. In ASP.NET Core, usually just run it inline, because <code>Task.Run</code> only swaps one pool thread for another.
+<pre class="hl">// WPF / WinForms button handler
+var hash = await Task.Run(() =&gt; ComputeHash(file));</pre></div>
+    </div>
+    <div class="callout bad"><b>Anti-pattern, "fake async":</b> <code>public Task&lt;X&gt; GetAsync() =&gt; Task.Run(() =&gt; GetSync());</code> in a library. It hides a blocking call and still burns a thread. Expose a real async API, or stay synchronous and let the caller decide.</div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="context">
+    <h2>8. SynchronizationContext &amp; ConfigureAwait</h2>
+    <p class="lead">When you <code>await</code>, the current <b>SynchronizationContext</b> (or TaskScheduler) is captured. When the task completes, the continuation is <b>posted back</b> to it.</p>
+    <table>
+      <tr><th>App type</th><th>Context</th><th>Effect after await</th></tr>
+      <tr><td>WPF / WinForms / MAUI</td><td>UI context (single thread)</td><td>Resumes on the <b>UI thread</b>, so you can touch controls</td></tr>
+      <tr><td>Classic ASP.NET (.NET Framework)</td><td><code>AspNetSynchronizationContext</code></td><td>Resumes inside the request context (one at a time)</td></tr>
+      <tr><td><b>ASP.NET Core</b>, console, worker</td><td><b>None</b></td><td>Resumes on <b>any</b> thread-pool thread</td></tr>
+    </table>
+<pre class="hl">await SomethingAsync();                        // capture context, resume on it
+await SomethingAsync().ConfigureAwait(false);  // don't capture: resume on any pool thread</pre>
+    <div class="callout"><b>Rule of thumb:</b>
+      <ul style="margin:4px 0 0">
+        <li><b>Library code:</b> use <code>ConfigureAwait(false)</code> everywhere. You don't know who calls you, and it avoids deadlocks and context-switch overhead.</li>
+        <li><b>UI app code:</b> don't use it where the next line touches UI controls.</li>
+        <li><b>ASP.NET Core app code:</b> it makes no practical difference, since there is no context. Many teams omit it.</li>
+      </ul>
+    </div>
+    <p><b>ExecutionContext is different:</b> <code>AsyncLocal&lt;T&gt;</code>, culture, and security context <b>always flow</b> across awaits, even with <code>ConfigureAwait(false)</code>. That's how <code>HttpContext</code> accessors and logging scopes keep working.</p>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="deadlock">
+    <h2>9. The classic sync-over-async deadlock</h2>
+    <p class="lead">Blocking with <code>.Result</code> or <code>.Wait()</code> on a single-threaded context makes the two parts wait on each other forever.</p>
+<pre class="hl">// WPF button click (or old ASP.NET)
+void Button_Click(...)
+{
+    var data = GetDataAsync().Result;   // ❶ UI thread BLOCKS here
+}
+async Task&lt;string&gt; GetDataAsync()
+{
+    var s = await http.GetStringAsync(url);   // ❷ captures UI context
+    return s;                                 // ❸ needs the UI thread to continue… which is blocked by ❶
+}</pre>
+    <figure class="fig">
+      <svg viewBox="0 0 700 200" width="100%" role="img" aria-label="Animated deadlock cycle between the UI thread and the continuation">
+        <defs><marker id="ar4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#dc2626"/></marker></defs>
+        <rect x="40" y="60" width="230" height="80" rx="12" fill="#fee2e2" stroke="#dc2626" stroke-width="2"/>
+        <text x="155" y="92" text-anchor="middle" font-size="14" font-weight="700" style="fill:#1e293b">UI thread</text>
+        <text x="155" y="114" text-anchor="middle" font-size="12" style="fill:#7f1d1d">blocked on .Result</text>
+        <text x="155" y="130" text-anchor="middle" font-size="11" style="fill:#7f1d1d">"waiting for the Task to finish"</text>
+        <rect x="430" y="60" width="230" height="80" rx="12" fill="#fee2e2" stroke="#dc2626" stroke-width="2"/>
+        <text x="545" y="92" text-anchor="middle" font-size="14" font-weight="700" style="fill:#1e293b">Continuation (❸)</text>
+        <text x="545" y="114" text-anchor="middle" font-size="12" style="fill:#7f1d1d">queued to UI context</text>
+        <text x="545" y="130" text-anchor="middle" font-size="11" style="fill:#7f1d1d">"waiting for the UI thread"</text>
+        <path class="dash" d="M270 80 C340 20 360 20 428 80" stroke="#dc2626" stroke-width="2.5" fill="none" marker-end="url(#ar4)"/>
+        <path class="dash" d="M430 120 C360 180 340 180 272 120" stroke="#dc2626" stroke-width="2.5" fill="none" marker-end="url(#ar4)"/>
+        <text x="350" y="30" text-anchor="middle" font-size="11" style="fill:#dc2626">waits for</text>
+        <text x="350" y="190" text-anchor="middle" font-size="11" style="fill:#dc2626">waits for</text>
+        <text class="pulse-red" x="350" y="106" text-anchor="middle" font-size="22" font-weight="800" style="fill:#dc2626">🔒 DEADLOCK</text>
+      </svg>
+    </figure>
+    <div class="two">
+      <div class="callout ok" style="margin:0"><b>Fixes</b>
+        <ol style="margin:4px 0 0">
+          <li><b>Async all the way:</b> make the caller <code>async</code> and <code>await</code> it. This is the real fix.</li>
+          <li><code>ConfigureAwait(false)</code> inside library methods, so ❸ doesn't need the UI thread.</li>
+          <li>Last resort, only where you can't change the caller: <code>Task.Run(() =&gt; X()).GetAwaiter().GetResult()</code>.</li>
+        </ol></div>
+      <div class="callout warn" style="margin:0"><b>ASP.NET Core:</b> no context means no <i>deadlock</i>, but <code>.Result</code> still causes <b>thread-pool starvation</b>. Every blocked request holds a pool thread, the pool adds new threads only slowly, and latency explodes under load. Common symptom: low CPU but huge response times.</div>
+    </div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="parallel">
+    <h2>10. Sequential awaits vs Task.WhenAll</h2>
+    <p class="lead">Awaiting one call after another adds up the delays. Start the calls first and await them together, and the total is only as long as the slowest call.</p>
+    <div class="two">
+<pre class="hl">// Sequential: ~ 1s + 1.5s + 0.8s = 3.3s
+var user   = await GetUserAsync(id);
+var orders = await GetOrdersAsync(id);
+var promos = await GetPromosAsync(id);</pre>
+<pre class="hl">// Concurrent: ~ max(1, 1.5, 0.8) = 1.5s
+var tUser   = GetUserAsync(id);    // all three start now
+var tOrders = GetOrdersAsync(id);
+var tPromos = GetPromosAsync(id);
+await Task.WhenAll(tUser, tOrders, tPromos);
+var user = tUser.Result;  // safe: already completed</pre>
+    </div>
+    <div class="fig" id="fig-tl">
+      <div class="tl">
+        <b>Sequential</b><span></span>
+        <span>GetUser</span><div class="track"><div class="bar" style="left:0;width:30%;background:#16a34a;animation-timing-function:steps(1,end)">1.0s</div></div>
+        <span>GetOrders</span><div class="track"><div class="bar" style="left:30%;width:45%;background:#0284c7">1.5s</div></div>
+        <span>GetPromos</span><div class="track"><div class="bar" style="left:75%;width:25%;background:#7c3aed">0.8s</div></div>
+        <span class="muted">total</span><div class="muted"><b style="color:var(--bad)">≈ 3.3 s</b></div>
+        <b style="margin-top:10px">WhenAll</b><span></span>
+        <span>GetUser</span><div class="track"><div class="bar" style="left:0;width:30%;background:#16a34a">1.0s</div></div>
+        <span>GetOrders</span><div class="track"><div class="bar" style="left:0;width:45%;background:#0284c7">1.5s</div></div>
+        <span>GetPromos</span><div class="track"><div class="bar" style="left:0;width:25%;background:#7c3aed">0.8s</div></div>
+        <span class="muted">total</span><div class="muted"><b style="color:var(--ok)">≈ 1.5 s</b></div>
+      </div>
+      <figcaption>Same three calls, same scale. <button class="anim-btn" data-toggle="fig-tl">⏯ Pause / play</button></figcaption>
+    </div>
+    <ul>
+      <li><b><code>WhenAll</code></b> completes when all tasks finish. If any fail, it faults. <code>await</code> rethrows the <b>first</b> exception, and <code>whenAllTask.Exception</code> holds all of them.</li>
+      <li><b><code>WhenAny</code></b> completes when the first one finishes. Use it for timeouts, racing replicas, or processing results as they arrive. The other tasks <b>keep running</b>, so cancel them.</li>
+      <li><b>Limiting concurrency:</b> use <code>Parallel.ForEachAsync(items, new ParallelOptions { MaxDegreeOfParallelism = 8 }, ...)</code> or a <code>SemaphoreSlim</code>. Firing 10,000 calls at once can exhaust sockets or overload the database.</li>
+      <li><b>Don't</b> run <code>WhenAll</code> over queries on the same EF Core <code>DbContext</code>. It isn't thread-safe, so use separate contexts.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="errors">
+    <h2>11. Exceptions in async code</h2>
+    <table>
+      <tr><th>How you wait</th><th>What gets thrown</th></tr>
+      <tr><td><code>await task</code></td><td>The <b>original</b> exception (the first one, if there are several)</td></tr>
+      <tr><td><code>task.Result</code> / <code>task.Wait()</code></td><td><code>AggregateException</code> wrapping it, and it blocks</td></tr>
+      <tr><td><code>task.GetAwaiter().GetResult()</code></td><td>The original exception, and it blocks</td></tr>
+      <tr><td>Never awaited / observed</td><td>Swallowed; raises <code>TaskScheduler.UnobservedTaskException</code> when the task is garbage-collected</td></tr>
+    </table>
+    <div class="callout bad"><b><code>async void</code> is dangerous.</b> There's no Task, so the caller can't await it or catch its exceptions. An exception goes straight to the SynchronizationContext, or to the thread pool, and <b>crashes the process</b>. Use it only for event handlers, and wrap the body in try/catch.</div>
+<pre class="hl">// Exceptions are stored in the Task, not thrown at the call site
+Task t = FailAsync();          // nothing thrown yet (if it throws after the first await)
+try { await t; }               // thrown HERE
+catch (InvalidOperationException ex) { ... }
+
+// Eliding async/await: careful!
+Task&lt;string&gt; ReadAsync()       // no 'async' keyword
+{
+    using var s = File.OpenRead(path);
+    return ReadAllAsync(s);    // BUG: s is disposed before the read finishes
+}</pre>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="cancel">
+    <h2>12. Cancellation</h2>
+    <p class="lead">Cancellation in .NET is <b>cooperative</b>. A <code>CancellationToken</code> only <i>asks</i> the work to stop, and the code has to check for it.</p>
+<pre class="hl">using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));  // auto-cancel after 5s
+
+public async Task&lt;Report&gt; BuildAsync(CancellationToken ct)
+{
+    var rows = await db.Rows.ToListAsync(ct);          // pass it down to every async call
+    foreach (var r in rows)
+    {
+        ct.ThrowIfCancellationRequested();             // check in CPU loops
+        Process(r);
+    }
+    return Build(rows);
+}
+// ASP.NET Core: bind CancellationToken in the action -> it's HttpContext.RequestAborted</pre>
+    <ul>
+      <li>When a token cancels, operations throw <code>OperationCanceledException</code> and the task ends <code>Canceled</code>, not <code>Faulted</code>.</li>
+      <li>To combine a caller's token with a timeout: <code>CancellationTokenSource.CreateLinkedTokenSource(ct)</code> plus <code>CancelAfter</code>.</li>
+      <li>.NET 6+: <code>task.WaitAsync(timeout, ct)</code> stops <i>waiting</i>, but it doesn't stop the underlying work.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="valuetask">
+    <h2>13. ValueTask, Task.Yield, TaskCompletionSource, IAsyncEnumerable</h2>
+    <h3>ValueTask&lt;T&gt;</h3>
+    <p>A struct that holds either the result directly or a <code>Task</code>. It avoids a heap allocation when the result is usually available synchronously, like a cache hit or buffered data.</p>
+<pre class="hl">public ValueTask&lt;User&gt; GetAsync(int id) =&gt;
+    _cache.TryGetValue(id, out var u)
+        ? new ValueTask&lt;User&gt;(u)                // no allocation on the hot path
+        : new ValueTask&lt;User&gt;(LoadAsync(id));    // falls back to a real Task</pre>
+    <div class="callout warn"><b>ValueTask rules:</b> await it <b>only once</b>, never await it concurrently, and never call <code>.Result</code> before it completes. If you need any of those, call <code>.AsTask()</code>. Default to <code>Task</code>, and use <code>ValueTask</code> only on measured hot paths.</div>
+    <table>
+      <tr><th>Tool</th><th>Use it for</th></tr>
+      <tr><td><code>TaskCompletionSource&lt;T&gt;</code></td><td>Turning a callback or event API into an awaitable Task. Create it with <code>TaskCreationOptions.RunContinuationsAsynchronously</code> so continuations don't run inline on the thread that completes it.</td></tr>
+      <tr><td><code>Task.Yield()</code></td><td>Forcing the method to give up the thread and continue asynchronously, e.g. to let the UI repaint inside a long loop</td></tr>
+      <tr><td><code>Task.FromResult</code> / <code>Task.CompletedTask</code></td><td>Returning an already-completed task from a non-async implementation of an async interface</td></tr>
+      <tr><td><code>IAsyncEnumerable&lt;T&gt;</code> + <code>await foreach</code></td><td>Streaming results item by item (paged APIs, DB streams) with <code>yield return</code></td></tr>
+      <tr><td><code>IAsyncDisposable</code> + <code>await using</code></td><td>Async cleanup, like flushing streams or closing connections</td></tr>
+      <tr><td><code>Channel&lt;T&gt;</code></td><td>Async producer/consumer queues with back-pressure</td></tr>
+    </table>
+  </section>
+
+  <!-- ============ 14 ============ -->
+  <section id="pitfalls">
+    <h2>14. Pitfalls cheat sheet</h2>
+    <table>
+      <tr><th>❌ Don't</th><th>✅ Do</th><th>Why</th></tr>
+      <tr><td><code>.Result</code>, <code>.Wait()</code></td><td><code>await</code> all the way up</td><td>Deadlocks, thread-pool starvation</td></tr>
+      <tr><td><code>async void</code> methods</td><td><code>async Task</code></td><td>Exceptions crash the process and can't be awaited</td></tr>
+      <tr><td><code>Task.Run</code> wrapping I/O</td><td>Call the real <code>*Async</code> API</td><td>Wastes a thread</td></tr>
+      <tr><td>Fire-and-forget <code>_ = DoAsync();</code> in a web request</td><td>Background queue + <code>BackgroundService</code></td><td>Lost exceptions; work dies with app shutdown; scoped services already disposed</td></tr>
+      <tr><td>Sequential awaits of independent calls</td><td><code>Task.WhenAll</code></td><td>Latency adds up</td></tr>
+      <tr><td>Ignoring <code>CancellationToken</code></td><td>Accept it and pass it down everywhere</td><td>Abandoned requests keep consuming resources</td></tr>
+      <tr><td><code>lock</code> around <code>await</code></td><td><code>SemaphoreSlim.WaitAsync()</code></td><td>The compiler forbids await inside lock; the thread may change after await</td></tr>
+      <tr><td><code>Thread.Sleep</code> in async code</td><td><code>await Task.Delay</code></td><td>Sleep blocks a pool thread</td></tr>
+      <tr><td>Parallel queries on one <code>DbContext</code></td><td>One context per concurrent operation</td><td>DbContext is not thread-safe</td></tr>
+    </table>
+  </section>
+
+  <!-- ============ 15 ============ -->
+  <section id="qa">
+    <h2>15. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>Does <code>await</code> create a new thread?</summary>No. <code>await</code> checks whether the task has completed. If it hasn't, it registers the rest of the method as a continuation and <b>returns</b>, freeing the current thread. For I/O, no thread is used while waiting. The continuation later runs on the captured context, or on a pool thread.</details>
+    <details><summary>Is async code faster?</summary>Not for a single call. The state machine adds a small overhead. The gain is <b>scalability</b>: freed threads serve other requests, so throughput under load is much higher, and UI apps stay responsive.</details>
+    <details><summary>What happens to an async method before its first await?</summary>It runs <b>synchronously</b> on the caller's thread. That includes argument validation, so exceptions thrown there are still stored in the returned Task rather than thrown immediately. Code that must throw eagerly needs a non-async wrapper that validates arguments first and then calls an async local function.</details>
+    <details><summary>Explain the .Result deadlock and how ASP.NET Core differs.</summary>On a single-threaded SynchronizationContext (UI, classic ASP.NET), <code>.Result</code> blocks the context thread. The awaited continuation is queued to that same context and can never run, so each side waits for the other. ASP.NET Core has no SynchronizationContext, so it doesn't deadlock, but blocking still causes thread-pool starvation under load.</details>
+    <details><summary>When should you use ConfigureAwait(false)?</summary>In general-purpose library code, so callers on a UI or legacy context don't deadlock, and to avoid unnecessary context switches. Avoid it in UI code that touches controls after the await. In ASP.NET Core application code it makes no difference.</details>
+    <details><summary>Task vs ValueTask: when and why?</summary>Use <code>ValueTask</code> when a method often completes synchronously on a hot path (caching, buffered reads), to avoid allocations. It has strict rules: await it once only, never concurrently. Default to <code>Task</code>, which is simpler and safe to await multiple times.</details>
+    <details><summary>How do you run 1,000 HTTP calls without killing the server?</summary>Limit concurrency with <code>Parallel.ForEachAsync</code> and a <code>MaxDegreeOfParallelism</code>, or with a <code>SemaphoreSlim</code>. Reuse <code>HttpClient</code> through <code>IHttpClientFactory</code>, add a Polly retry and timeout, pass a <code>CancellationToken</code>, and collect the results with <code>WhenAll</code> in batches. For long-running work, put it on a queue instead.</details>
+    <details><summary>How would you diagnose thread-pool starvation in production?</summary>Symptoms: latency rises while CPU stays low, and requests queue up. Use <code>dotnet-counters monitor System.Runtime</code> and watch the ThreadPool Thread Count climb and the Queue Length grow. Take a dump with <code>dotnet-dump</code> and check <code>clrstack</code> or parallel stacks for many threads blocked in <code>.Result</code>, <code>.Wait</code>, or <code>Monitor.Enter</code>. The fix is to remove sync-over-async. Raising <code>ThreadPool.SetMinThreads</code> only buys time.</details>
+    <details><summary>What's the difference between Task.Run and Task.Factory.StartNew?</summary><code>Task.Run</code> is the safe default: it uses the default scheduler, denies child attach, and unwraps async lambdas. <code>StartNew</code> with an async lambda returns <code>Task&lt;Task&gt;</code>, so you'd await only the outer task. It also uses the <i>current</i> scheduler. Use it only for special options such as <code>LongRunning</code>.</details>
+    <details><summary>How do exceptions behave with Task.WhenAll?</summary>The resulting task faults with every inner exception. <code>await</code> rethrows only the first one. To see all of them, keep a reference to the <code>WhenAll</code> task and inspect <code>.Exception.InnerExceptions</code>, or check each task's status individually.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · .NET / C# · async/await deep dive</footer>
+
+<script>
+/* ---------- simple syntax highlight for pre.hl ---------- */
+document.querySelectorAll('pre.hl').forEach(pre => {
+  const KW = /\b(async|await|var|void|return|new|public|private|using|foreach|if|try|catch|string|int|out|ref|this|static|null|true|false)\b/g;
+  const TY = /\b(Task|ValueTask|CancellationToken|CancellationTokenSource|TimeSpan|File|Console|User|Report|InvalidOperationException)\b/g;
+  pre.innerHTML = pre.innerHTML.split('\n').map(line => {
+    const i = line.indexOf('//');
+    let code = i >= 0 ? line.slice(0, i) : line, cm = i >= 0 ? line.slice(i) : '';
+    code = code.replace(/("[^"]*")/g, '<span class="st">$1</span>')
+               .replace(KW, '<span class="kw">$1</span>')
+               .replace(TY, '<span class="ty">$1</span>');
+    return code + (cm ? '<span class="cm">' + cm + '</span>' : '');
+  }).join('\n');
+});
+
+/* ---------- pause / play buttons for CSS animations ---------- */
+document.querySelectorAll('[data-toggle]').forEach(b =>
+  b.addEventListener('click', () => document.getElementById(b.dataset.toggle).classList.toggle('paused')));
+
+/* ---------- await stepper ---------- */
+const steps = [
+  { l: ['c2'], t5: ['run', 'Calls GetUserAsync(42)'], os: ['free', 'idle'], t9: ['free', 'busy with other requests'], pool: ['free', 'threads available'], task: '—', http: '—',
+    h: 'Call the async method', d: 'The caller invokes <code>GetUserAsync</code> on Thread #5 like a normal method. Calling an async method does <b>not</b> start a new thread.' },
+  { l: ['m1', 'm3'], t5: ['run', 'Runs Log("start") synchronously'], os: ['free', 'idle'], t9: ['free', 'busy with other requests'], pool: ['free', 'threads available'], task: 'created', http: '—',
+    h: 'Runs synchronously until the first await', d: 'Everything before the first <code>await</code> runs on the <b>caller\'s thread</b>. The compiler-generated state machine starts with <code>state = -1</code>.' },
+  { l: ['m4'], t5: ['run', 'Starts HTTP request → gets an incomplete Task'], os: ['wait', 'Request sent; waiting for bytes from the network'], t9: ['free', 'busy with other requests'], pool: ['free', 'threads available'], task: 'WaitingForActivation', http: 'WaitingForActivation',
+    h: 'await an incomplete Task', d: '<code>GetStringAsync</code> starts the I/O and immediately returns a Task that hasn\'t completed. <code>await</code> sees <code>IsCompleted == false</code>, so it stores <code>state = 0</code>, registers <code>MoveNext</code> as the continuation, and <b>returns an incomplete Task&lt;string&gt;</b> to the caller.' },
+  { l: ['c3'], t5: ['run', 'Back in the caller: DoOtherWork()'], os: ['wait', 'Still waiting for the response… (no thread!)'], t9: ['free', 'busy with other requests'], pool: ['free', 'threads available'], task: 'WaitingForActivation', http: 'WaitingForActivation',
+    h: 'The caller keeps going', d: 'Control returned to the caller, which can do other work. While the HTTP request is in flight, <b>no .NET thread is waiting</b>. The OS and network card handle it.' },
+  { l: ['c4'], t5: ['free', 'Returned to the pool → serves other requests'], os: ['wait', 'Still waiting for the response… (no thread!)'], t9: ['free', 'busy with other requests'], pool: ['run', 'Thread #5 is free for other work'], task: 'WaitingForActivation', http: 'WaitingForActivation',
+    h: 'The caller awaits too, so the thread is released', d: 'The caller awaits a task that hasn\'t completed, so it also registers a continuation and returns. In ASP.NET Core, Thread #5 goes <b>back to the thread pool</b> and starts serving other HTTP requests. This is where the scalability comes from.' },
+  { l: ['m4'], t5: ['free', 'serving another request'], os: ['run', 'Response arrives → IOCP signals completion'], t9: ['free', 'busy with other requests'], pool: ['wait', 'Continuation (MoveNext) queued'], task: 'WaitingForActivation', http: 'RanToCompletion',
+    h: 'The I/O completes', d: 'The network card finishes. The OS completion port (IOCP on Windows, epoll on Linux) notifies .NET. The HTTP Task is completed, and its continuation, our <code>MoveNext</code>, is <b>queued to the thread pool</b>. No context was captured because this is ASP.NET Core.' },
+  { l: ['m5'], t5: ['free', 'serving another request'], os: ['free', 'idle'], t9: ['run', 'MoveNext(): state 0 → Parse(json)'], pool: ['free', 'threads available'], task: 'WaitingForActivation', http: 'RanToCompletion',
+    h: 'Resume, possibly on a different thread', d: 'A free pool thread (here #9) runs <code>MoveNext()</code>. The <code>switch(state)</code> jumps to just after the await, and <code>GetResult()</code> returns the JSON. <b>The thread changed:</b> don\'t rely on thread-local state across awaits. <code>AsyncLocal</code> still flows.' },
+  { l: ['m6'], t5: ['free', 'serving another request'], os: ['free', 'idle'], t9: ['run', 'return → builder.SetResult(name)'], pool: ['wait', "Caller's continuation queued"], task: 'RanToCompletion', http: 'RanToCompletion',
+    h: 'return completes the Task', d: '<code>return user.Name</code> calls <code>SetResult</code> on the method\'s builder. GetUserAsync\'s Task becomes <b>RanToCompletion</b>, which triggers the <b>caller\'s</b> continuation.' },
+  { l: ['c4', 'c5'], t5: ['free', 'serving another request'], os: ['free', 'idle'], t9: ['run', 'Caller resumes: name = "Ada"; WriteLine'], pool: ['free', 'threads available'], task: 'RanToCompletion', http: 'RanToCompletion',
+    h: 'The caller resumes', d: 'The caller\'s state machine resumes, <code>await task</code> produces the string, and execution continues. In total, threads only ran <b>CPU work</b>. They were never parked waiting for the network.' },
+];
+let cur = 0, timer = null;
+const $ = id => document.getElementById(id);
+const dots = $('dots');
+steps.forEach((_, i) => { const s = document.createElement('span'); s.title = 'Step ' + (i + 1); s.onclick = () => { stop(); show(i); }; dots.appendChild(s); });
+function setLane(id, [cls, text]) { const el = $(id); el.className = 'lane ' + cls; el.querySelector('.what').textContent = text; }
+function show(i) {
+  cur = i; const s = steps[i];
+  document.querySelectorAll('#stepcode .ln').forEach(el => el.classList.toggle('hl', s.l.includes(el.dataset.l)));
+  setLane('lane-t5', s.t5); setLane('lane-os', s.os); setLane('lane-t9', s.t9); setLane('lane-pool', s.pool);
+  $('b-task').textContent = s.task; $('b-http').textContent = s.http;
+  $('s-title').textContent = (i + 1) + '. ' + s.h; $('s-desc').innerHTML = s.d;
+  $('s-count').textContent = 'Step ' + (i + 1) + ' / ' + steps.length;
+  $('btn-prev').disabled = i === 0;
+  [...dots.children].forEach((d, k) => d.classList.toggle('on', k === i));
+}
+function stop() { clearInterval(timer); timer = null; $('btn-play').textContent = '▶ Play'; }
+$('btn-next').onclick = () => { stop(); show((cur + 1) % steps.length); };
+$('btn-prev').onclick = () => { stop(); if (cur > 0) show(cur - 1); };
+$('btn-play').onclick = () => {
+  if (timer) return stop();
+  $('btn-play').textContent = '⏸ Pause';
+  if (cur === steps.length - 1) show(0);
+  timer = setInterval(() => cur < steps.length - 1 ? show(cur + 1) : stop(), 3500);
+};
+show(0);
+</script>
+</body>
+</html>

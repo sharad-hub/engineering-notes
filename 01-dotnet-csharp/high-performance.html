@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>High-Performance C#: Span, Pooling, ValueTask, Benchmarks</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #c2410c; --c-soft: #ffedd5; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #431407; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .bars { display: grid; gap: 6px; margin: 10px 0; }
+  .bar { display: grid; grid-template-columns: 250px 1fr 150px; gap: 10px; align-items: center; font-size: .84rem; }
+  .bar code { font-size: .78rem; }
+  .bar .track { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; height: 18px; overflow: hidden; }
+  .bar .fill { height: 100%; background: var(--c); }
+  .bar b { font-family: Consolas, monospace; font-size: .8rem; text-align: right; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } .bar { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#c2410c">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← .NET / C# topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🏎️ High-performance C#: Span, pooling, ValueTask and benchmarks</h1>
+    <p>Part 10 of the .NET / C# series. Writing allocation-free hot paths with Span&lt;T&gt;, Memory&lt;T&gt; and stackalloc, reusing buffers with ArrayPool and ObjectPool, Task vs ValueTask, streaming with IAsyncEnumerable, and proving it with BenchmarkDotNet. With an allocation calculator and a Task vs ValueTask calculator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. Why allocations matter</a>
+    <a href="#span">2. Span&lt;T&gt; &amp; stackalloc</a>
+    <a href="#memory">3. Memory&lt;T&gt;</a>
+    <a href="#calc">4. Allocation calculator ▶</a>
+    <a href="#pool">5. ArrayPool &amp; ObjectPool</a>
+    <a href="#valuetask">6. Task vs ValueTask ▶</a>
+    <a href="#asyncenum">7. IAsyncEnumerable</a>
+    <a href="#more">8. More tools</a>
+    <a href="#bench">9. BenchmarkDotNet</a>
+    <a href="#qa">10. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. Why allocations matter</h2>
+    <p>Allocating is cheap; what costs is what follows: more frequent GCs, more objects surviving into older generations, and cache misses. On a hot path called 50,000 times a second, 1 KB per call is 50 MB/s of garbage. Cutting allocations is usually the first and biggest win in .NET performance work (GC lesson).</p>
+    <div class="callout info"><b>Rule:</b> measure first. Optimize the 1% of code that is hot, keep the other 99% simple and readable.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="span">
+    <h2>2. Span&lt;T&gt; &amp; stackalloc</h2>
+<pre>ReadOnlySpan&lt;char&gt; line = "42,17,99";
+int comma = line.IndexOf(',');
+int first = int.Parse(line[..comma]);            <span class="kw">// slice: no substring allocated</span>
+
+Span&lt;byte&gt; buffer = stackalloc byte[256];        <span class="kw">// on the stack, freed when the method returns</span>
+if (!Utf8Formatter.TryFormat(value, buffer, out int written)) { … }
+
+Span&lt;int&gt; nums = len &lt;= 128 ? stackalloc int[len] : new int[len];   <span class="kw">// small: stack, large: heap</span></pre>
+    <ul>
+      <li><code>Span&lt;T&gt;</code> is a <b>view</b> (pointer + length) over contiguous memory: an array, part of a string, stack memory or native memory. Slicing is free and bounds-checked.</li>
+      <li>It is a <code>ref struct</code>: it can only live on the stack. It cannot be a field of a class, boxed, captured by a lambda, or used across <code>await</code> / <code>yield</code> (C# 13 allows ref struct locals in async methods if they are not used across an await).</li>
+      <li>Most BCL APIs have span overloads: <code>int.Parse(ReadOnlySpan&lt;char&gt;)</code>, <code>TryFormat</code>, <code>Encoding.GetBytes(span, span)</code>, <code>Stream.Read(Span&lt;byte&gt;)</code>, <code>MemoryExtensions.Split</code>.</li>
+      <li><code>stackalloc</code>: keep it small (a few KB; the stack is 1 MB by default) and never with a size from user input without a cap.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="memory">
+    <h2>3. Memory&lt;T&gt;</h2>
+    <ul>
+      <li><code>Memory&lt;T&gt;</code> / <code>ReadOnlyMemory&lt;T&gt;</code> is the heap-friendly version: a normal struct you can store in fields and pass across <code>await</code>. Call <code>.Span</code> when you do the synchronous work.</li>
+      <li>Async APIs take it: <code>stream.ReadAsync(Memory&lt;byte&gt;)</code>, <code>socket.SendAsync(ReadOnlyMemory&lt;byte&gt;)</code>.</li>
+      <li><code>IMemoryOwner&lt;T&gt;</code> (from <code>MemoryPool&lt;T&gt;.Shared.Rent</code>) makes the owner of a pooled buffer explicit: whoever disposes it returns it.</li>
+      <li><code>ReadOnlySequence&lt;T&gt;</code> represents data spread over several segments (System.IO.Pipelines, Kestrel).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="calc">
+    <h2>4. Allocation calculator ▶</h2>
+    <p class="lead">Task: parse a line of comma-separated integers into numbers, for example an incoming CSV record. Compare five implementations. Byte counts use x64 object sizes (24 bytes minimum, strings 22 + 2 bytes per char, rounded up to 8).</p>
+    <div class="form">
+      <label><span>Fields per line <b id="al-nv"></b></span><input type="range" id="al-n" min="1" max="200" step="1" value="20"></label>
+      <label><span>Digits per field <b id="al-dv"></b></span><input type="range" id="al-d" min="1" max="10" step="1" value="5"></label>
+      <label><span>Lines per second <b id="al-rv"></b></span><input type="range" id="al-r" min="2" max="6" step="0.1" value="4.7"></label>
+    </div>
+    <div class="bars" id="al-bars"></div>
+    <div class="kpis" id="al-kpis"></div>
+<pre><span class="kw">// D: span-based, pooled output</span>
+int[] rented = ArrayPool&lt;int&gt;.Shared.Rent(maxFields);
+int count = 0;
+foreach (Range r in line.AsSpan().Split(','))         <span class="kw">// .NET 9 MemoryExtensions.Split: no strings</span>
+    rented[count++] = int.Parse(line.AsSpan(r));
+try { Process(rented.AsSpan(0, count)); }
+finally { ArrayPool&lt;int&gt;.Shared.Return(rented); }</pre>
+    <div class="callout info" id="al-note"></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="pool">
+    <h2>5. ArrayPool &amp; ObjectPool</h2>
+    <ul>
+      <li><code>ArrayPool&lt;T&gt;.Shared.Rent(n)</code> returns an array of <b>at least</b> n elements (usually a power of two): always track the real length. <code>Return</code> it exactly once, in a <code>finally</code>; after returning, never touch it (another thread may be using it).</li>
+      <li>Rented arrays are <b>not cleared</b>: use <code>Return(arr, clearArray: true)</code> for sensitive data.</li>
+      <li>Pool buffers ≥ 85 KB to avoid LOH churn (GC lesson). <code>RecyclableMemoryStream</code> does the same for streams.</li>
+      <li><code>ObjectPool&lt;T&gt;</code> (Microsoft.Extensions.ObjectPool) pools expensive objects such as <code>StringBuilder</code>s; ASP.NET Core uses pooling internally for HttpContext, buffers and more.</li>
+      <li>Pooling has costs (complexity, use-after-return bugs, memory held). Only pool objects that are expensive or allocated at very high rates.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="valuetask">
+    <h2>6. Task vs ValueTask ▶</h2>
+<pre>public ValueTask&lt;Product?&gt; GetAsync(int id)
+{
+    if (_cache.TryGetValue(id, out var p)) return ValueTask.FromResult&lt;Product?&gt;(p);   <span class="kw">// sync: no allocation</span>
+    return new ValueTask&lt;Product?&gt;(LoadAsync(id));                                    <span class="kw">// async: wraps a Task</span>
+}</pre>
+    <p class="lead">An <code>async Task&lt;T&gt;</code> method allocates a Task even when it completes synchronously (except a few cached results such as true/false and small ints). <code>ValueTask&lt;T&gt;</code> avoids that. Estimate the savings:</p>
+    <div class="form">
+      <label><span>Calls per second <b id="vt-nv"></b></span><input type="range" id="vt-n" min="2" max="6.5" step="0.1" value="5"></label>
+      <label><span>Completes synchronously (cache hit) <b id="vt-hv"></b></span><input type="range" id="vt-h" min="0" max="100" step="1" value="90"></label>
+    </div>
+    <div class="kpis" id="vt-kpis"></div>
+    <div class="callout warn"><b>ValueTask rules:</b> await it exactly once; never await it twice, never call <code>.Result</code> before it completes, never await it concurrently. If you need to do any of that, call <code>.AsTask()</code>. Keep returning <code>Task</code> by default; use ValueTask for hot paths that usually complete synchronously (caches, buffered streams) or for interfaces where that may happen.</div>
+    <div class="callout info" id="vt-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="asyncenum">
+    <h2>7. IAsyncEnumerable</h2>
+<pre>public async IAsyncEnumerable&lt;Order&gt; StreamOrdersAsync([EnumeratorCancellation] CancellationToken ct = default)
+{
+    await foreach (var page in _api.GetPagesAsync(ct))
+        foreach (var order in page.Items)
+            yield return order;                         <span class="kw">// items flow as pages arrive</span>
+}
+
+await foreach (var o in StreamOrdersAsync().WithCancellation(ct)) { … }</pre>
+    <ul>
+      <li>Streams results <b>as they arrive</b> instead of buffering everything in a <code>List&lt;T&gt;</code>: lower memory and earlier first result. Good for paging APIs, database readers (EF Core <code>AsAsyncEnumerable()</code>), gRPC streams, Channels (<code>reader.ReadAllAsync()</code>).</li>
+      <li>ASP.NET Core can return an <code>IAsyncEnumerable&lt;T&gt;</code> from an endpoint and System.Text.Json streams it as a JSON array.</li>
+      <li>Use <code>[EnumeratorCancellation]</code> so that <code>WithCancellation</code> flows the token into the iterator. System.Linq.Async (and <code>System.Linq.AsyncEnumerable</code> in .NET 10) adds LINQ operators.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="more">
+    <h2>8. More tools</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Tool</th><th>Use</th></tr>
+      <tr><td><code>string.Create</code>, interpolated string handlers, <code>TryFormat</code></td><td>Build strings in one allocation, or format directly into a span</td></tr>
+      <tr><td><code>SearchValues&lt;T&gt;</code></td><td>Vectorized "find any of these chars / strings"</td></tr>
+      <tr><td><code>FrozenDictionary</code> / <code>FrozenSet</code></td><td>Read-mostly lookups built once, faster reads</td></tr>
+      <tr><td><code>CollectionsMarshal.AsSpan(list)</code>, <code>GetValueRefOrAddDefault</code></td><td>Avoid copies and double lookups (careful: no list changes meanwhile)</td></tr>
+      <tr><td><code>sealed</code> classes, avoiding interface/virtual calls in loops, struct enumerators</td><td>Lets the JIT devirtualize and inline</td></tr>
+      <tr><td><code>System.IO.Pipelines</code></td><td>High-performance parsing of network streams with pooled buffers and backpressure</td></tr>
+      <tr><td>System.Text.Json source generators</td><td>No reflection at runtime, faster startup, AOT friendly</td></tr>
+      <tr><td><code>Vector&lt;T&gt;</code> / <code>Vector128</code> and hardware intrinsics</td><td>SIMD for numeric loops</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="bench">
+    <h2>9. BenchmarkDotNet</h2>
+<pre>[MemoryDiagnoser]
+public class ParseBench
+{
+    private readonly string _line = string.Join(',', Enumerable.Range(0, 20).Select(i =&gt; i * 1234));
+
+    [Benchmark(Baseline = true)] public int[] SplitLinq() =&gt; _line.Split(',').Select(int.Parse).ToArray();
+    [Benchmark] public int SpanSplit() { int sum = 0; foreach (var r in _line.AsSpan().Split(',')) sum += int.Parse(_line.AsSpan(r)); return sum; }
+}
+<span class="kw">// dotnet run -c Release  →  BenchmarkRunner.Run&lt;ParseBench&gt;()</span>
+
+| Method    | Mean     | Ratio | Gen0   | Allocated |
+|---------- |---------:|------:|-------:|----------:|
+| SplitLinq | 520.1 ns |  1.00 | 0.1036 |     976 B |
+| SpanSplit | 210.4 ns |  0.40 |      - |         - |       <span class="kw">(illustrative numbers)</span></pre>
+    <ul>
+      <li>It handles warm-up, JIT tiers, many iterations, outlier removal and statistics; a <code>Stopwatch</code> loop gets all of that wrong.</li>
+      <li>Always run in <b>Release</b>, without a debugger, and return or consume results so the JIT can’t remove dead code.</li>
+      <li><code>[MemoryDiagnoser]</code> shows allocations per operation: often more telling than time. Compare runtimes with <code>[SimpleJob(RuntimeMoniker.Net80)]</code> and <code>Net90</code> jobs.</li>
+      <li>Micro-benchmarks prove a hot path is faster; confirm the end-to-end effect with a load test and production metrics.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="qa">
+    <h2>10. Interview Q&amp;A</h2>
+    <details><summary>What is Span&lt;T&gt; and why is it a ref struct?</summary>A type-safe view over contiguous memory (array, string, stack or native memory) that can be sliced without copying. It may point to stack memory or into the middle of an object, so it must never escape to the heap: being a ref struct means it cannot be boxed, stored in class fields, captured in lambdas or kept across await. Use Memory&lt;T&gt; when you need to store it or use it in async code.</details>
+    <details><summary>When would you use ValueTask instead of Task?</summary>On hot paths that usually complete synchronously, like cache hits or reads from an already filled buffer, to avoid allocating a Task per call. It has restrictions: await it once, don’t block on it before completion, don’t await concurrently. Otherwise Task is simpler and the default.</details>
+    <details><summary>How does ArrayPool help, and what are the pitfalls?</summary>It reuses arrays instead of allocating new ones, especially large buffers that would go to the LOH. Pitfalls: the returned array can be larger than requested, it is not cleared, you must return it exactly once (try/finally), and you must not use it after returning. Forgetting to return just loses the pooling benefit; using after return corrupts data.</details>
+    <details><summary>How do you find allocation hot spots?</summary>dotnet-counters for the allocation rate and GC counts, then an allocation profile (dotnet-trace with gc-verbose, Visual Studio or PerfView allocation view, dotMemory) to see which call stacks allocate most. Fix the top ones, verify with BenchmarkDotNet [MemoryDiagnoser] and a load test.</details>
+    <details><summary>What does IAsyncEnumerable give you over Task&lt;List&lt;T&gt;&gt;?</summary>Streaming: the consumer processes items as they are produced, memory stays bounded, the first result arrives earlier, and cancellation can stop production early. Task&lt;List&lt;T&gt;&gt; waits for and holds everything.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const r8 = b => Math.ceil(b / 8) * 8;
+  const strSize = len => Math.max(24, r8(22 + 2 * len));
+  const refArr = n => r8(24 + 8 * n);
+  const intArr = n => r8(24 + 4 * n);
+
+  /* ---------- 4. Allocation calculator ---------- */
+  function allocs(n, d) {
+    const len = n * (d + 1) - 1;
+    const strs = n * strSize(d);
+    let growth = 0, cap = 0, steps = 0;
+    while (cap < n) { cap = cap === 0 ? 4 : cap * 2; growth += intArr(cap); steps++; }
+    const list = [
+      { id: 'A', name: 'line.Split(\',\').Select(int.Parse).ToArray()', bytes: refArr(n) + strs + 48 + intArr(n), objs: n + 3 },
+      { id: 'B', name: 'Split + loop into new List&lt;int&gt;()', bytes: refArr(n) + strs + 32 + growth, objs: n + 2 + steps },
+      { id: 'C', name: 'IndexOf + Substring + int.Parse, int[] result', bytes: strs + intArr(n), objs: n + 1 },
+      { id: 'D', name: 'Span Split + ArrayPool (rented output)', bytes: 0, objs: 0 },
+      { id: 'E', name: 'Span Split + stackalloc output', bytes: n <= 256 ? 0 : intArr(n), objs: n <= 256 ? 0 : 1 }
+    ];
+    list.forEach(x => { x.ns = len * 1.2 + n * 6 + x.objs * 12 + x.bytes * 0.08; });   // parse work + allocation overhead
+    return { len, list };
+  }
+  const big = v => v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(1) + 'k' : String(Math.round(v));
+  const bytes = b => b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : b >= 1e6 ? (b / 1e6).toFixed(1) + ' MB' : b >= 1e3 ? (b / 1e3).toFixed(1) + ' KB' : Math.round(b) + ' B';
+  function renderAl() {
+    const n = +$('al-n').value, d = +$('al-d').value, rate = Math.round(Math.pow(10, +$('al-r').value));
+    $('al-nv').textContent = n; $('al-dv').textContent = d; $('al-rv').textContent = big(rate);
+    const r = allocs(n, d), mx = Math.max(1, ...r.list.map(x => x.bytes));
+    $('al-bars').innerHTML = r.list.map(x => '<div class="bar"><code>' + x.id + '. ' + x.name + '</code><div class="track"><div class="fill" style="width:' + (x.bytes / mx * 100) + '%"></div></div><b>' + bytes(x.bytes) + ' · ' + x.objs + ' obj</b></div>').join('');
+    const A = r.list[0], D = r.list[3];
+    const mbA = A.bytes * rate, cpuA = A.ns * rate / 1e9, cpuD = D.ns * rate / 1e9;
+    $('al-kpis').innerHTML = [['Line length', r.len + ' chars', '', n + ' fields'], ['Garbage with A', bytes(mbA) + '/s', mbA > 100e6 ? 'bad' : mbA > 20e6 ? 'meh' : 'good', big(A.objs * rate) + ' objects/s'], ['CPU with A', (cpuA * 100).toFixed(1) + '% core', '', '≈ ' + Math.round(A.ns) + ' ns per line'], ['CPU with D', (cpuD * 100).toFixed(1) + '% core', 'good', '≈ ' + Math.round(D.ns) + ' ns per line, 0 B']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('al-note').innerHTML = 'Most of A’s cost is the ' + n + ' small strings and the string[] that Split creates just to be parsed and thrown away. Spans parse the digits in place. At ' + big(rate) + ' lines/s, A produces ' + bytes(mbA) + ' of garbage per second' + (mbA > 100e6 ? ', which means frequent gen0 GCs and more objects promoted' : '') + '. B shows the cost of not pre-sizing a List: ' + (r.list[1].objs - n - 2) + ' growth arrays. (Timings are a rough model: measure with BenchmarkDotNet.)';
+    return r;
+  }
+  ['al-n', 'al-d', 'al-r'].forEach(id => { $(id).oninput = renderAl; });
+  renderAl();
+
+  /* ---------- 6. Task vs ValueTask ---------- */
+  function vt(calls, hit) {
+    const TASK = 72, BOX = 136;            // Task<T> object; async state machine box when it really awaits
+    const taskB = calls * (hit * TASK + (1 - hit) * BOX);
+    const vtB = calls * (1 - hit) * BOX;
+    return { taskB, vtB, saved: taskB - vtB, savedPct: taskB ? (taskB - vtB) / taskB : 0 };
+  }
+  function renderVt() {
+    const calls = Math.round(Math.pow(10, +$('vt-n').value)), hit = +$('vt-h').value / 100;
+    $('vt-nv').textContent = big(calls); $('vt-hv').textContent = Math.round(hit * 100) + '%';
+    const r = vt(calls, hit);
+    $('vt-kpis').innerHTML = [['Task&lt;T&gt; allocations', bytes(r.taskB) + '/s', r.taskB > 50e6 ? 'meh' : '', 'every call allocates'], ['ValueTask&lt;T&gt;', bytes(r.vtB) + '/s', 'good', 'only real awaits allocate'], ['Saved', Math.round(r.savedPct * 100) + '%', r.savedPct > 0.5 ? 'good' : r.savedPct > 0.2 ? 'meh' : '', bytes(r.saved) + '/s'], ['Worth it?', r.saved > 20e6 ? 'yes' : r.saved > 2e6 ? 'maybe' : 'no', r.saved > 20e6 ? 'good' : r.saved > 2e6 ? 'meh' : 'bad', 'vs added complexity']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('vt-note').innerHTML = hit < 0.3 ? 'When most calls really go async, both allocate the state machine box; ValueTask saves little and adds rules. Keep Task.' : r.saved > 20e6 ? 'Mostly synchronous completion on a hot path: the classic ValueTask case (this is why Stream.ReadAsync(Memory) and many ASP.NET Core internals return ValueTask).' : 'Savings exist but are small at this call rate. Measure before changing public APIs.';
+    return r;
+  }
+  ['vt-n', 'vt-h'].forEach(id => { $(id).oninput = renderVt; });
+  renderVt();
+
+  window.__perfSim = { allocs, vt, strSize };
+})();
+</script>
+</body>
+</html>

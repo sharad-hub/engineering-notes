@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Modern C#: Records, Patterns, Generics and Variance</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0369a1; --c-soft: #e0f2fe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #082f49; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .arms { font-family: Consolas, monospace; font-size: .88rem; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .arms div { padding: 5px 12px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; gap: 10px; }
+  .arms div:last-child { border-bottom: 0; }
+  .arms div.hit { background: var(--c-soft); font-weight: 700; }
+  .arms div.skip { color: var(--muted); }
+  .arms small { font-family: "Segoe UI", sans-serif; color: var(--muted); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#0369a1">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← .NET / C# topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>✨ Modern C#: records, patterns, generics and variance</h1>
+    <p>Part 2 of the .NET / C# series. The language features senior C# interviews expect you to use fluently and explain precisely: records and value equality, init and required members, pattern matching and switch expressions, generics with constraints and static abstract members, covariance and contravariance, nullable reference types, and what arrived from C# 9 to C# 14. With a pattern-matching evaluator and a variance checker</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#records">1. Records</a>
+    <a href="#init">2. init, required &amp; primary constructors</a>
+    <a href="#patterns">3. Pattern matching</a>
+    <a href="#patplay">4. Switch expression evaluator ▶</a>
+    <a href="#generics">5. Generics &amp; constraints</a>
+    <a href="#variance">6. Covariance &amp; contravariance</a>
+    <a href="#varplay">7. Variance checker ▶</a>
+    <a href="#nullable">8. Nullable reference types</a>
+    <a href="#versions">9. C# 9 → 14 at a glance</a>
+    <a href="#qa">10. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="records">
+    <h2>1. Records</h2>
+<pre><span class="kw">public record</span> Money(decimal Amount, string Currency);          <span class="kw">// positional record class</span>
+<span class="kw">public readonly record struct</span> Point(int X, int Y);           <span class="kw">// value type, immutable</span>
+
+var a = new Money(10, "EUR");
+var b = a with { Amount = 12 };     <span class="kw">// non-destructive mutation: copy with changes</span>
+Console.WriteLine(a == new Money(10, "EUR"));   <span class="kw">// True: value equality</span>
+Console.WriteLine(b);               <span class="kw">// Money { Amount = 12, Currency = EUR }</span>
+var (amount, currency) = b;         <span class="kw">// deconstruction</span></pre>
+    <ul>
+      <li>The compiler generates <code>Equals</code>, <code>GetHashCode</code>, <code>==</code> / <code>!=</code>, <code>ToString</code>, <code>Deconstruct</code>, a copy constructor and <code>with</code> support. Positional properties are <code>init</code>-only on record classes and readonly record structs.</li>
+      <li>Equality is <b>shallow</b>: a record holding a <code>List&lt;T&gt;</code> compares the list by reference.</li>
+      <li>Great for DTOs, messages, value objects, query results. Be careful with EF Core entities: value equality conflicts with identity tracking; keep entities as classes.</li>
+      <li>Record inheritance includes an <code>EqualityContract</code>, so a <code>Student</code> record never equals a <code>Person</code> record with the same fields.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="init">
+    <h2>2. init, required &amp; primary constructors</h2>
+<pre>public class Order
+{
+    public required Guid Id { get; init; }            <span class="kw">// must be set in the object initializer; immutable afterwards</span>
+    public required string Customer { get; init; }
+    public List&lt;Line&gt; Lines { get; } = [];             <span class="kw">// collection expression (C# 12)</span>
+}
+
+public class OrderService(IOrderRepo repo, ILogger&lt;OrderService&gt; log)   <span class="kw">// primary constructor (C# 12)</span>
+{
+    public Task&lt;Order?&gt; Get(Guid id) =&gt; repo.Find(id);
+}</pre>
+    <ul>
+      <li><code>init</code> accessors allow setting during construction / object initializers only. <code>required</code> makes the compiler enforce that callers set them (with <code>[SetsRequiredMembers]</code> on constructors that do).</li>
+      <li><b>Primary constructors on classes</b> capture parameters, not fields: they are mutable and can be accidentally captured twice. Assign to a <code>readonly</code> field if you need immutability; on records, they become public properties instead.</li>
+      <li>C# 14 adds the <code>field</code> keyword: <code>public string Name { get; set =&gt; field = value.Trim(); }</code> without declaring a backing field.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="patterns">
+    <h2>3. Pattern matching</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Pattern</th><th>Example</th></tr>
+      <tr><td>Type / declaration</td><td><code>if (shape is Circle c) area = Math.PI * c.R * c.R;</code></td></tr>
+      <tr><td>Constant, null</td><td><code>x is null</code>, <code>x is not null</code> (never overloaded <code>==</code>)</td></tr>
+      <tr><td>Relational, logical</td><td><code>age is &gt;= 18 and &lt; 65</code>, <code>c is 'a' or 'e' or 'i'</code></td></tr>
+      <tr><td>Property (nested, extended)</td><td><code>order is { Customer.Tier: "Gold", Total: &gt; 1000 }</code></td></tr>
+      <tr><td>Positional</td><td><code>point is (0, 0)</code> using <code>Deconstruct</code></td></tr>
+      <tr><td>List (C# 11)</td><td><code>args is ["--verbose", .. var rest]</code>, <code>arr is [_, _, ..]</code></td></tr>
+      <tr><td>Switch expression</td><td><code>var fee = method switch { "card" =&gt; 0.029m, "sepa" =&gt; 0.003m, _ =&gt; 0.05m };</code></td></tr>
+    </table></div>
+    <p>The compiler checks <b>exhaustiveness</b> (warns if some input isn’t handled) and <b>subsumption</b> (errors if an arm can never match because an earlier arm covers it). Arms are evaluated top to bottom, so put specific cases first.</p>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="patplay">
+    <h2>4. Switch expression evaluator ▶</h2>
+    <p class="lead">A discount rule written as a switch expression. Change the order and watch which arm wins, and which arms never get a chance.</p>
+    <div class="form">
+      <label><span>Order</span><select id="pm-n"><option value="0">exists</option><option value="1">null</option></select></label>
+      <label><span>Items in order <b id="pm-iv"></b></span><input type="range" id="pm-i" min="0" max="10" step="1" value="3"></label>
+      <label><span>Total <b id="pm-tv"></b></span><input type="range" id="pm-t" min="0" max="3000" step="10" value="1500"></label>
+      <label><span>Customer tier</span><select id="pm-c"><option>Gold</option><option selected>Silver</option><option>Bronze</option><option value="">(no customer)</option></select></label>
+    </div>
+    <div class="arms" id="pm-arms"></div>
+    <div class="callout info" id="pm-note"></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="generics">
+    <h2>5. Generics &amp; constraints</h2>
+<pre>T Max&lt;T&gt;(T a, T b) where T : IComparable&lt;T&gt; =&gt; a.CompareTo(b) &gt;= 0 ? a : b;   <span class="kw">// no boxing for int</span>
+
+<span class="kw">// generic math (C# 11, static abstract interface members)</span>
+T Sum&lt;T&gt;(IEnumerable&lt;T&gt; xs) where T : INumber&lt;T&gt; { var s = T.Zero; foreach (var x in xs) s += x; return s; }</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Constraint</th><th>Meaning</th></tr>
+      <tr><td><code>where T : class</code> / <code>class?</code></td><td>Reference type (non-nullable / nullable)</td></tr>
+      <tr><td><code>where T : struct</code></td><td>Non-nullable value type</td></tr>
+      <tr><td><code>where T : notnull</code></td><td>Any non-nullable type (useful for dictionary keys)</td></tr>
+      <tr><td><code>where T : unmanaged</code></td><td>Value type with no references (blittable): pointers, <code>stackalloc</code>, interop</td></tr>
+      <tr><td><code>where T : new()</code></td><td>Public parameterless constructor</td></tr>
+      <tr><td><code>where T : BaseClass, IInterface</code></td><td>Inherit / implement</td></tr>
+      <tr><td><code>where T : allows ref struct</code> (C# 13)</td><td>T may be a ref struct like <code>Span&lt;char&gt;</code></td></tr>
+    </table></div>
+    <ul>
+      <li>For value types the JIT generates <b>specialised code per type</b> (no boxing, full inlining); reference types share one implementation (<code>__Canon</code>).</li>
+      <li>Static fields of a generic type are per closed type: <code>Cache&lt;int&gt;.Instance</code> and <code>Cache&lt;string&gt;.Instance</code> are different, a handy pattern for per-type caches.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="variance">
+    <h2>6. Covariance &amp; contravariance</h2>
+    <div class="three">
+      <div><h3>Covariance (<code>out T</code>)</h3><p>A producer of <code>Dog</code> can be used as a producer of <code>Animal</code>: <code>IEnumerable&lt;Dog&gt;</code> → <code>IEnumerable&lt;Animal&gt;</code>, <code>Func&lt;Dog&gt;</code> → <code>Func&lt;Animal&gt;</code>. T only appears in output positions.</p></div>
+      <div><h3>Contravariance (<code>in T</code>)</h3><p>A consumer of <code>Animal</code> can be used as a consumer of <code>Dog</code>: <code>Action&lt;Animal&gt;</code> → <code>Action&lt;Dog&gt;</code>, <code>IComparer&lt;Animal&gt;</code> → <code>IComparer&lt;Dog&gt;</code>. T only appears in input positions.</p></div>
+      <div><h3>Invariance</h3><p>Read and write: <code>List&lt;Dog&gt;</code> is never a <code>List&lt;Animal&gt;</code>, or you could add a <code>Cat</code> to a list of dogs. Classes and structs are always invariant; only interfaces and delegates can declare variance.</p></div>
+    </div>
+    <div class="callout warn">Variance works only for <b>reference type arguments</b> (it relies on identical representation): <code>IEnumerable&lt;int&gt;</code> is not an <code>IEnumerable&lt;object&gt;</code>. And arrays are covariant unsafely: <code>object[] a = new string[1]; a[0] = 1;</code> compiles and throws <code>ArrayTypeMismatchException</code>.</div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="varplay">
+    <h2>7. Variance checker ▶</h2>
+    <p class="lead">Hierarchy: <code>Dog : Animal : object</code>, <code>string : object</code>, and <code>int</code> (a value type). Pick a generic type and two type arguments: does <code>Target t = source;</code> compile?</p>
+    <div class="form">
+      <label><span>Generic type</span><select id="vc-g">
+        <option value="IEnumerable" selected>IEnumerable&lt;out T&gt;</option><option value="IReadOnlyList">IReadOnlyList&lt;out T&gt;</option><option value="Func">Func&lt;out TResult&gt;</option>
+        <option value="Action">Action&lt;in T&gt;</option><option value="IComparer">IComparer&lt;in T&gt;</option><option value="IList">IList&lt;T&gt;</option><option value="List">List&lt;T&gt; (class)</option><option value="Array">T[] (array)</option></select></label>
+      <label><span>Source type argument</span><select id="vc-s"><option>Dog</option><option>Animal</option><option>object</option><option>string</option><option>int</option></select></label>
+      <label><span>Target type argument</span><select id="vc-t"><option>Dog</option><option selected>Animal</option><option>object</option><option>string</option><option>int</option></select></label>
+    </div>
+<pre id="vc-code"></pre>
+    <div class="kpis" id="vc-kpis"></div>
+    <div class="callout info" id="vc-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="nullable">
+    <h2>8. Nullable reference types</h2>
+<pre>&lt;Nullable&gt;enable&lt;/Nullable&gt;            <span class="kw">// project-wide; treat warnings as errors in new code</span>
+
+string name = null;                  <span class="kw">// warning CS8600</span>
+string? maybe = Find();              <span class="kw">// may be null</span>
+int len = maybe.Length;              <span class="kw">// warning CS8602: possible null dereference</span>
+if (maybe is { Length: &gt; 0 }) …      <span class="kw">// flow analysis: non-null inside</span>
+ArgumentNullException.ThrowIfNull(arg);
+customer?.Address?.City ??= "unknown";  <span class="kw">// C# 14 allows ?. on the left of assignments</span></pre>
+    <ul>
+      <li>Annotations are compile-time only: no runtime checks, no change to IL types. They document intent and catch most null bugs before production.</li>
+      <li>Attributes refine analysis: <code>[NotNullWhen(true)]</code> on <code>TryGet</code> out parameters, <code>[MemberNotNull]</code>, <code>[return: NotNullIfNotNull]</code>.</li>
+      <li>The null-forgiving operator <code>!</code> silences warnings; each one is a claim you must be able to justify.</li>
+      <li>Enable gradually in legacy code with <code>#nullable enable</code> per file.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="versions">
+    <h2>9. C# 9 → 14 at a glance</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Version (.NET)</th><th>Highlights</th></tr>
+      <tr><td>C# 9 (.NET 5)</td><td>Records, init-only setters, top-level statements, relational / logical patterns, target-typed <code>new()</code></td></tr>
+      <tr><td>C# 10 (.NET 6)</td><td>Record structs, global and implicit usings, file-scoped namespaces, extended property patterns, constant interpolated strings</td></tr>
+      <tr><td>C# 11 (.NET 7)</td><td>Raw string literals, list patterns, required members, generic math (static abstract interface members), UTF-8 literals, <code>file</code> types</td></tr>
+      <tr><td>C# 12 (.NET 8)</td><td>Primary constructors for classes, collection expressions <code>[1, 2, ..rest]</code>, alias any type, inline arrays, default lambda parameters</td></tr>
+      <tr><td>C# 13 (.NET 9)</td><td><code>params</code> collections (<code>params ReadOnlySpan&lt;T&gt;</code>), new <code>System.Threading.Lock</code>, <code>ref struct</code> interfaces and <code>allows ref struct</code>, partial properties, <code>\e</code> escape</td></tr>
+      <tr><td>C# 14 (.NET 10)</td><td>Extension members (extension properties and static members), <code>field</code> keyword, null-conditional assignment, implicit span conversions, <code>nameof</code> on unbound generics, partial constructors and events</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="qa">
+    <h2>10. Interview Q&amp;A</h2>
+    <details><summary>When would you use a record instead of a class?</summary>For data whose identity is its values: DTOs, API contracts, messages, value objects, configuration snapshots. Records give value equality, immutability by default, with-expressions and readable ToString. Use classes for entities with identity and lifecycle (EF entities, services), and readonly record structs for small, high-volume values.</details>
+    <details><summary>Explain covariance and contravariance with an example.</summary>Covariance (out) lets a more derived type argument stand in where a less derived one is expected for producers: IEnumerable&lt;Dog&gt; can be used as IEnumerable&lt;Animal&gt;. Contravariance (in) is the reverse for consumers: an Action&lt;Animal&gt; can be used as an Action&lt;Dog&gt;. Only interfaces and delegates can be variant, only for reference type arguments; List&lt;T&gt; is invariant because it both reads and writes T.</details>
+    <details><summary>Why does the order of switch arms matter?</summary>Arms are tried top to bottom and the first match wins, so a general arm before a specific one hides it; the compiler reports an error when an arm is completely subsumed, but partial overlaps compile and silently change behaviour. Put specific patterns first and finish with a discard or rely on exhaustiveness warnings.</details>
+    <details><summary>What do nullable reference types actually do at runtime?</summary>Nothing: they are compile-time annotations and flow analysis that produce warnings. The IL type is the same, so null can still arrive from unannotated libraries, deserialisation or the ! operator. Validate at trust boundaries (API input, deserialised data) with ThrowIfNull or validation.</details>
+    <details><summary>What is generic math?</summary>C# 11 allows static abstract members in interfaces, so generic code can call operators and static methods on T. .NET’s numeric types implement interfaces like INumber&lt;T&gt;, so one generic Sum&lt;T&gt; works for int, double and decimal with full performance, no boxing and no dynamic.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 4. Switch expression ---------- */
+  const ARMS = [
+    { p: 'null', r: '"no order"', t: o => o === null },
+    { p: '{ Items.Count: 0 }', r: '"empty cart"', t: o => o.items === 0 },
+    { p: '{ Total: > 1000, Customer.Tier: "Gold" }', r: '"VIP: 15% off"', t: o => o.total > 1000 && o.tier === 'Gold' },
+    { p: '{ Total: > 1000 }', r: '"10% off"', t: o => o.total > 1000 },
+    { p: '{ Customer.Tier: "Gold" or "Silver" }', r: '"loyalty: 5% off"', t: o => o.tier === 'Gold' || o.tier === 'Silver' },
+    { p: '{ Total: >= 50 and < 100 }', r: '"free shipping"', t: o => o.total >= 50 && o.total < 100 },
+    { p: '_', r: '"no discount"', t: () => true }
+  ];
+  function evaluate(o) {
+    for (let i = 0; i < ARMS.length; i++) {
+      if (o === null) { if (i === 0) return i; continue; }
+      if (i === 0) continue;
+      if (ARMS[i].t(o)) return i;
+    }
+    return ARMS.length - 1;
+  }
+  function renderPm() {
+    const isNull = $('pm-n').value === '1', o = isNull ? null : { items: +$('pm-i').value, total: +$('pm-t').value, tier: $('pm-c').value };
+    $('pm-iv').textContent = $('pm-i').value; $('pm-tv').textContent = '$' + $('pm-t').value;
+    const hit = evaluate(o);
+    $('pm-arms').innerHTML = '<div><span>var offer = order switch {</span><small></small></div>' + ARMS.map((a, i) => {
+      const would = o === null ? i === 0 : i > 0 && a.t(o);
+      return '<div class="' + (i === hit ? 'hit' : i > hit ? 'skip' : '') + '"><span>&nbsp;&nbsp;' + a.p.replace(/</g, '&lt;').replace(/>/g, '&gt;') + ' =&gt; ' + a.r + ',</span><small>' + (i === hit ? '← first match' : i < hit ? 'tested: no match' : would ? 'would match, never reached' : 'not evaluated') + '</small></div>';
+    }).join('') + '<div><span>};</span><small></small></div>';
+    const shadowed = o ? ARMS.slice(hit + 1).filter(a => a.t(o) && a.p !== '_').length : 0;
+    $('pm-note').innerHTML = 'Result: <b>' + ARMS[hit].r.replace(/"/g, '') + '</b>. ' + (hit === 3 && o.tier === 'Silver' ? 'A Silver customer with a big order gets 10%, not 10% + 5%: only one arm ever runs. ' : '') + (shadowed ? shadowed + ' later arm' + (shadowed > 1 ? 's' : '') + ' would also match this input but never run: order expresses priority. ' : '') + 'Swap the two "Total > 1000" arms and the compiler would report CS8510: the Gold arm is subsumed by the more general one.';
+    return { hit, result: ARMS[hit].r };
+  }
+  ['pm-n', 'pm-i', 'pm-t', 'pm-c'].forEach(id => { $(id).oninput = renderPm; $(id).onchange = renderPm; });
+  renderPm();
+
+  /* ---------- 7. Variance ---------- */
+  const PARENT = { Dog: 'Animal', Animal: 'object', string: 'object', int: 'object', object: null };
+  const isRef = t => t !== 'int';
+  function refConv(a, b) { if (!isRef(a) || !isRef(b)) return a === b; let x = a; while (x) { if (x === b) return true; x = PARENT[x]; } return false; }
+  const VAR = { IEnumerable: 'out', IReadOnlyList: 'out', Func: 'out', Action: 'in', IComparer: 'in', IList: 'inv', List: 'inv', Array: 'array' };
+  function check(g, s, t) {
+    const v = VAR[g];
+    if (s === t) return { ok: true, kind: 'identity', why: 'Same type argument: identity conversion.' };
+    if (v === 'inv') return { ok: false, kind: 'invariant', why: (g === 'List' ? 'Classes are always invariant.' : 'IList&lt;T&gt; uses T for input and output, so it is invariant.') + ' If ' + g + '&lt;' + s + '&gt; were usable as ' + g + '&lt;' + t + '&gt;, code could ' + (refConv(s, t) ? 'Add a different ' + t + ' into a list that must only contain ' + s + '.' : 'read values of the wrong type.') + ' Use IEnumerable&lt;' + t + '&gt; / IReadOnlyList&lt;' + t + '&gt; for read-only access.' };
+    if (!isRef(s) || !isRef(t)) return { ok: false, kind: 'value type', why: 'Variance only applies to reference type arguments: int → object needs boxing, which changes representation, so ' + g + '&lt;' + s + '&gt; is not a ' + g + '&lt;' + t + '&gt;. Use .Cast&lt;object&gt;() or .Select(x =&gt; (object)x).' };
+    if (!refConv(s, t) && !refConv(t, s)) return { ok: false, kind: 'unrelated types', why: s + ' and ' + t + ' are not related by inheritance, so no variance direction can convert between them.' };
+    if (v === 'out' || v === 'array') {
+      if (refConv(s, t)) return { ok: true, kind: v === 'array' ? 'array covariance (unsafe)' : 'covariant', warn: v === 'array', why: v === 'array' ? 'Arrays are covariant for reference types, but writes are checked at runtime: storing a non-' + s + ' into the array throws ArrayTypeMismatchException. A legacy design; prefer IReadOnlyList&lt;' + t + '&gt;.' : 'T is out: every ' + s + ' produced is also a ' + t + ', so a producer of ' + s + ' safely serves as a producer of ' + t + '.' };
+      return { ok: false, kind: 'covariant, wrong direction', why: 'Covariance goes from more derived to less derived. A producer of ' + s + ' cannot promise to produce ' + t + ' values.' };
+    }
+    if (refConv(t, s)) return { ok: true, kind: 'contravariant', why: 'T is in: something that accepts any ' + s + ' can certainly accept a ' + t + ' (a ' + t + ' is a ' + s + ').' };
+    return { ok: false, kind: 'contravariant, wrong direction', why: 'Contravariance goes from less derived to more derived. A consumer of ' + s + ' may not handle arbitrary ' + t + ' values.' };
+  }
+  const decl = (g, a) => g === 'Array' ? a + '[]' : g + '<' + a + '>';
+  function renderVc() {
+    const g = $('vc-g').value, s = $('vc-s').value, t = $('vc-t').value, r = check(g, s, t);
+    $('vc-code').textContent = decl(g, s) + ' source = …;\n' + decl(g, t) + ' target = source;   // ' + (r.ok ? (r.warn ? 'compiles (runtime write checks)' : 'compiles') : 'error CS0266: cannot implicitly convert');
+    $('vc-kpis').innerHTML = [['Compiles?', r.ok ? 'yes' : 'no', r.ok ? (r.warn ? 'meh' : 'good') : 'bad', decl(g, s) + ' → ' + decl(g, t)], ['Variance', VAR[g] === 'inv' ? 'invariant' : VAR[g] === 'array' ? 'array (covariant)' : VAR[g], '', g === 'List' ? 'classes are invariant' : 'declared on the type parameter'], ['Rule applied', r.kind, '', s + ' → ' + t + ': ' + (refConv(s, t) ? 'reference conversion' : refConv(t, s) ? 'reverse direction' : 'unrelated / boxing')]]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i.replace(/</g, '&lt;') + '</i></div>').join('');
+    $('vc-note').innerHTML = r.why;
+    return r;
+  }
+  ['vc-g', 'vc-s', 'vc-t'].forEach(id => { $(id).onchange = renderVc; });
+  renderVc();
+
+  window.__csSim = { evaluate, ARMS, check, refConv };
+})();
+</script>
+</body>
+</html>

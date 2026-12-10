@@ -1,0 +1,579 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kubernetes Fundamentals</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #326ce5; --c-soft: #dbeafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #172554; } }
+  .chart { background: var(--bg); border: 1px solid var(--border); border-radius: 12px; padding: 6px; }
+  .chart svg { display: block; width: 100%; height: auto; }
+  .chart text { fill: var(--text); }
+  .arch rect.box { fill: #326ce5; fill-opacity: .12; stroke: #326ce5; stroke-opacity: .45; transition: fill-opacity .25s; }
+  .arch g.on rect.box { fill-opacity: .55; stroke-width: 2.5; }
+  .arch g.on text { font-weight: 700; }
+  .sg-ctl { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  .row2 { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; align-items: center; }
+  .row2 .lbl { font-size: .78rem; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin-right: 4px; }
+  .btn.sm { padding: 5px 10px; font-size: .82rem; }
+  .nodes { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin: 10px 0; }
+  .node { border: 1px solid var(--border); border-radius: 12px; padding: 8px 10px; background: var(--card); }
+  .node.cordon { opacity: .55; border-style: dashed; }
+  .node h4 { margin: 0 0 4px; font-size: .9rem; display: flex; justify-content: space-between; }
+  .node h4 small { color: var(--muted); font-weight: 400; }
+  .meter { height: 9px; border-radius: 99px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; position: relative; margin: 2px 0 6px; }
+  .meter div { position: absolute; top: 0; bottom: 0; left: 0; }
+  .meter .req { background: #326ce5; opacity: .7; }
+  .meter .use { background: #f59e0b; opacity: .55; height: 45%; top: auto; }
+  .meter.over .use { background: #dc2626; opacity: .8; }
+  .mlab { font: 11px Consolas, monospace; color: var(--muted); display: flex; justify-content: space-between; }
+  .pods { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; min-height: 26px; }
+  .pod { font: 11px Consolas, monospace; border-radius: 6px; padding: 2px 6px; border: 1px solid; }
+  .pod.G { background: #dcfce7; border-color: #16a34a; color: #14532d; }
+  .pod.B { background: #dbeafe; border-color: #2563eb; color: #1e3a8a; }
+  .pod.BE { background: #fef3c7; border-color: #d97706; color: #78350f; }
+  .pod.new { animation: pop .4s; }
+  .pend { border: 1px dashed var(--bad); border-radius: 10px; padding: 6px 10px; font-size: .84rem; background: var(--bad-soft); margin: 6px 0; }
+  .elog { background: var(--code-bg); color: var(--code-text); border-radius: 10px; padding: 8px 12px; font: 12px/1.5 Consolas, monospace; max-height: 210px; overflow-y: auto; white-space: pre-wrap; }
+  .elog .w { color: #fbbf24; } .elog .e { color: #f87171; } .elog .n { color: #4ade80; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: .8rem; margin: 4px 0; }
+</style>
+</head>
+<body style="--accent:#326ce5">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Kubernetes &amp; Docker topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>☸️ Kubernetes fundamentals</h1>
+    <p>Part 2 of the Kubernetes &amp; Docker series. The control plane and nodes, what really happens on <code>kubectl apply</code>, workload types, a production-ready Deployment, requests, limits and QoS, how the scheduler places pods and how the kubelet evicts them, storage, namespaces and quotas, and the kubectl you need</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#arch">1. Architecture</a>
+    <a href="#apply">2. What happens on kubectl apply ▶</a>
+    <a href="#workloads">3. Workload types</a>
+    <a href="#manifest">4. A production-ready Deployment</a>
+    <a href="#resources">5. Requests, limits &amp; QoS</a>
+    <a href="#sched">6. Scheduler &amp; eviction simulator ▶</a>
+    <a href="#placement">7. Controlling placement</a>
+    <a href="#storage">8. Storage &amp; StatefulSets</a>
+    <a href="#ns">9. Namespaces, quotas &amp; priorities</a>
+    <a href="#kubectl">10. kubectl essentials</a>
+    <a href="#incidents">11. Real-world problems</a>
+    <a href="#qa">12. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="arch">
+    <h2>1. Architecture</h2>
+    <div class="two">
+      <div>
+        <h3>Control plane (managed for you on AKS / EKS)</h3>
+        <ul>
+          <li><b>kube-apiserver</b>: the only component that talks to etcd. Every client (kubectl, controllers, kubelets) goes through it: authentication → authorization (RBAC) → admission (mutating, validating) → persist.</li>
+          <li><b>etcd</b>: a consistent key-value store holding the desired and observed state of every object.</li>
+          <li><b>kube-scheduler</b>: watches for pods without a node, filters nodes that fit, scores them, and binds the pod to the best one.</li>
+          <li><b>kube-controller-manager</b>: dozens of reconciliation loops (Deployment, ReplicaSet, Node, Job, EndpointSlice…).</li>
+          <li><b>cloud-controller-manager</b>: talks to Azure / AWS for load balancers, routes and node lifecycle.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Every node</h3>
+        <ul>
+          <li><b>kubelet</b>: watches pods bound to its node, asks the container runtime to run them, runs probes, reports status, and evicts pods under resource pressure.</li>
+          <li><b>Container runtime</b> (containerd) via the CRI: pulls images, creates containers.</li>
+          <li><b>CNI plugin</b> (Azure CNI, AWS VPC CNI, Cilium): gives each pod an IP and wires the network.</li>
+          <li><b>kube-proxy</b> (iptables / IPVS) or an eBPF data plane (Cilium): implements Service virtual IPs.</li>
+        </ul>
+        <div class="callout info"><b>The core idea:</b> you declare desired state; controllers continuously compare it with actual state and act to close the gap. Nothing is "executed once". That's why a deleted pod comes back, and why fixing the YAML (not the pod) is how you fix things.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="apply">
+    <h2>2. What happens on <code>kubectl apply</code> ▶</h2>
+    <p class="lead">A classic interview question. Step through a Deployment with 3 replicas going from YAML to serving traffic.</p>
+    <div class="sg-ctl">
+      <button class="btn sec" id="ap-prev">◀ Back</button>
+      <button class="btn" id="ap-next">Next ▶</button>
+      <b id="ap-title"></b>
+    </div>
+    <div class="chart">
+      <svg id="ap-svg" class="arch" viewBox="0 0 740 300" role="img" aria-label="Kubernetes components with the active step highlighted">
+        <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>
+        <g font-size="11" text-anchor="middle">
+          <rect x="150" y="8" width="430" height="150" rx="12" fill="none" stroke="#94a3b8" stroke-dasharray="5 4"/><text x="365" y="24" font-size="10" fill="#64748b">control plane</text>
+          <rect x="150" y="178" width="580" height="114" rx="12" fill="none" stroke="#94a3b8" stroke-dasharray="5 4"/><text x="440" y="194" font-size="10" fill="#64748b">worker node</text>
+          <g id="c-user"><rect class="box" x="10" y="70" width="110" height="40" rx="8"/><text x="65" y="94">kubectl / CI</text></g>
+          <g id="c-api"><rect class="box" x="250" y="62" width="130" height="50" rx="8"/><text x="315" y="84">kube-apiserver</text><text x="315" y="99" font-size="9">authn · RBAC · admission</text></g>
+          <g id="c-etcd"><rect class="box" x="250" y="122" width="130" height="28" rx="8"/><text x="315" y="141">etcd</text></g>
+          <g id="c-ctrl"><rect class="box" x="420" y="36" width="150" height="40" rx="8"/><text x="495" y="53">controller-manager</text><text x="495" y="67" font-size="9">Deployment · ReplicaSet</text></g>
+          <g id="c-sched"><rect class="box" x="420" y="90" width="150" height="34" rx="8"/><text x="495" y="111">kube-scheduler</text></g>
+          <g id="c-kubelet"><rect class="box" x="170" y="210" width="120" height="40" rx="8"/><text x="230" y="234">kubelet</text></g>
+          <g id="c-cri"><rect class="box" x="310" y="210" width="120" height="40" rx="8"/><text x="370" y="228">containerd</text><text x="370" y="242" font-size="9">pull · start</text></g>
+          <g id="c-cni"><rect class="box" x="450" y="210" width="120" height="40" rx="8"/><text x="510" y="228">CNI</text><text x="510" y="242" font-size="9">pod IP</text></g>
+          <g id="c-pod"><rect class="box" x="590" y="205" width="130" height="50" rx="8"/><text x="655" y="226">Pods ×3</text><text x="655" y="241" font-size="9">probes → Ready</text></g>
+          <g id="c-svc"><rect class="box" x="600" y="70" width="128" height="50" rx="8"/><text x="664" y="90">Service</text><text x="664" y="105" font-size="9">EndpointSlice</text></g>
+          <line x1="120" y1="90" x2="248" y2="88" stroke="#64748b" marker-end="url(#ar)"/>
+          <line x1="315" y1="112" x2="315" y2="121" stroke="#64748b"/>
+          <line x1="380" y1="78" x2="418" y2="60" stroke="#64748b"/>
+          <line x1="380" y1="96" x2="418" y2="106" stroke="#64748b"/>
+          <line x1="290" y1="112" x2="240" y2="208" stroke="#64748b"/>
+          <line x1="290" y1="230" x2="308" y2="230" stroke="#64748b" marker-end="url(#ar)"/>
+          <line x1="430" y1="230" x2="448" y2="230" stroke="#64748b" marker-end="url(#ar)"/>
+          <line x1="570" y1="230" x2="588" y2="230" stroke="#64748b" marker-end="url(#ar)"/>
+          <line x1="655" y1="205" x2="662" y2="122" stroke="#64748b" stroke-dasharray="4 3"/>
+        </g>
+      </svg>
+    </div>
+    <div class="callout info" id="ap-text"></div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="workloads">
+    <h2>3. Workload types</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Object</th><th>What it does</th><th>Use for</th></tr>
+      <tr><td><b>Pod</b></td><td>One or more containers sharing network namespace (localhost) and volumes; the unit of scheduling</td><td>Never directly in production: no self-healing</td></tr>
+      <tr><td><b>Deployment</b> → ReplicaSet</td><td>N identical, interchangeable pods; rolling updates and rollbacks (each revision is a ReplicaSet)</td><td>Stateless APIs, web apps, workers</td></tr>
+      <tr><td><b>StatefulSet</b></td><td>Stable names (<code>db-0</code>, <code>db-1</code>), stable per-pod volumes, ordered start/stop</td><td>Databases, Kafka, ZooKeeper, anything with identity</td></tr>
+      <tr><td><b>DaemonSet</b></td><td>One pod per (matching) node</td><td>Log/metrics agents, CNI, CSI drivers, security agents</td></tr>
+      <tr><td><b>Job</b> / <b>CronJob</b></td><td>Run to completion, with retries (<code>backoffLimit</code>), parallelism; on a schedule</td><td>Migrations, batch processing, reports, clean-ups</td></tr>
+      <tr><td><b>Service</b></td><td>Stable virtual IP + DNS name in front of a changing set of pods (by label selector)</td><td>Every pod-to-pod call (<a href="networking-ingress.html">part 4</a>)</td></tr>
+      <tr><td><b>ConfigMap / Secret</b></td><td>Configuration as env vars or mounted files. Secrets are only base64-encoded, not encrypted</td><td>Config; secrets better from Key Vault / Secrets Manager (<a href="secrets-management.html">part 5</a>)</td></tr>
+      <tr><td><b>PodDisruptionBudget</b></td><td>Limits voluntary disruptions (drains, upgrades) to keep N pods available</td><td>Every production Deployment with ≥ 2 replicas</td></tr>
+      <tr><td><b>HPA</b></td><td>Changes replicas from metrics</td><td><a href="../05-microservices/autoscaling-aks.html">Autoscaling deep dive</a></td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="manifest">
+    <h2>4. A production-ready Deployment</h2>
+<pre class="yml">apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-api
+  namespace: shop
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 25%, maxUnavailable: 0 }    # never drop below desired capacity
+  selector:
+    matchLabels: { app: orders-api }                       # immutable after creation
+  template:
+    metadata:
+      labels: { app: orders-api, version: "4.13.0" }
+    spec:
+      serviceAccountName: orders-api                       # its own identity (workload identity, RBAC)
+      priorityClassName: business-critical
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:                           # spread replicas across zones
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: { matchLabels: { app: orders-api } }
+      securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: app
+          image: acrshop.azurecr.io/orders-api:4.13.0     # immutable tag (or @sha256 digest)
+          ports: [{ name: http, containerPort: 8080 }]
+          resources:
+            requests: { cpu: 500m, memory: 512Mi }        # what the scheduler reserves
+            limits:   { memory: 1Gi }                     # memory limit: yes; CPU limit: often omitted
+          startupProbe:   { httpGet: { path: /healthz/live,  port: http }, periodSeconds: 5, failureThreshold: 30 }
+          readinessProbe: { httpGet: { path: /healthz/ready, port: http }, periodSeconds: 5 }
+          livenessProbe:  { httpGet: { path: /healthz/live,  port: http }, periodSeconds: 10, failureThreshold: 3 }
+          envFrom: [{ configMapRef: { name: orders-api-config } }]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts: [{ name: tmp, mountPath: /tmp }]
+      volumes: [{ name: tmp, emptyDir: {} }]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: orders-api, namespace: shop }
+spec:
+  minAvailable: 2                                          # node drains / upgrades keep 2 serving
+  selector: { matchLabels: { app: orders-api } }</pre>
+    <p class="sub">Probes, preStop hooks and graceful shutdown get their own deep dive in <a href="pod-lifecycle.html">part 3</a>; security context in <a href="cluster-security.html">part 6</a>.</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="resources">
+    <h2>5. Requests, limits &amp; QoS</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Request</b> = a reservation. The scheduler only places a pod where the sum of requests fits the node's <b>allocatable</b> (capacity minus system reservations). It also sets the CPU share under contention.</li>
+          <li><b>Limit</b> = a ceiling enforced by cgroups at runtime. The scheduler ignores limits.</li>
+          <li><b>CPU is compressible</b>: over the limit, the container is <b>throttled</b> (slower, never killed).</li>
+          <li><b>Memory is not</b>: over the limit, the kernel <b>OOM-kills</b> the container (exit code 137, <code>OOMKilled</code>) and it restarts.</li>
+          <li>If the <b>node</b> runs low on memory, the kubelet <b>evicts</b> whole pods, starting with those using the most beyond their requests.</li>
+        </ul>
+      </div>
+      <div class="tablewrap"><table>
+        <tr><th>QoS class</th><th>Rule</th><th>Under node memory pressure</th></tr>
+        <tr><td style="color:#16a34a"><b>Guaranteed</b></td><td>Every container has CPU and memory requests = limits</td><td>Evicted last; lowest OOM score</td></tr>
+        <tr><td style="color:#2563eb"><b>Burstable</b></td><td>At least one request or limit, but not Guaranteed</td><td>Evicted if using more than requested</td></tr>
+        <tr><td style="color:#d97706"><b>BestEffort</b></td><td>No requests or limits at all</td><td>Evicted first (any usage exceeds a 0 request)</td></tr>
+      </table></div>
+    </div>
+    <div class="callout warn"><b>Practical defaults:</b> always set CPU and memory <b>requests</b> (from measured p95 usage), and a memory <b>limit</b> (equal to the request for predictability, or modestly above it). Many teams omit <b>CPU limits</b> on latency-sensitive services because CFS throttling causes p99 spikes even when the node has idle CPU; the CPU request still guarantees a fair share. Enforce defaults per namespace with a LimitRange (section 9).</div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="sched">
+    <h2>6. Scheduler &amp; eviction simulator ▶</h2>
+    <p class="lead">Three nodes, each with <b>3.8 vCPU and 13 GiB allocatable</b>. Add pods, then trigger events. The blue bar is <i>requested</i> (what the scheduler sees); the amber strip is <i>actual usage</i> (what the kubelet sees).</p>
+    <div class="row2"><span class="lbl">Add pod</span>
+      <button class="btn sm" data-add="api">api (Burstable)</button>
+      <button class="btn sm" data-add="worker">worker (Guaranteed)</button>
+      <button class="btn sm" data-add="cache">cache (Burstable, 4 GiB)</button>
+      <button class="btn sm" data-add="batch">batch (BestEffort)</button>
+      <button class="btn sm" data-add="report">report (3 vCPU / 8 GiB)</button>
+      <button class="btn sm" data-add="gpu">gpu-job (GPU pool)</button>
+    </div>
+    <div class="row2"><span class="lbl">Events</span>
+      <button class="btn sec sm" id="ev-leakL">Memory leak in a pod WITH a limit</button>
+      <button class="btn sec sm" id="ev-leakN">Memory leak in a pod WITHOUT a limit</button>
+      <button class="btn sec sm" id="ev-drain">Drain a node (upgrade)</button>
+      <button class="btn sec sm" id="ev-node">Add node (cluster autoscaler)</button>
+      <button class="btn sec sm" id="ev-gpu">Add GPU node (tainted)</button>
+    </div>
+    <div class="row2"><span class="lbl">Scoring</span>
+      <select id="s-score"><option value="least">LeastAllocated: spread (default)</option><option value="most">MostAllocated: bin-pack (cost)</option></select>
+      <button class="btn sec sm" id="s-typical">Load a typical mix</button>
+      <button class="btn sec sm" id="s-reset">Reset</button>
+    </div>
+    <div class="legend"><span class="pod G">Guaranteed</span><span class="pod B">Burstable</span><span class="pod BE">BestEffort</span><span>· bars: <b style="color:#326ce5">requested</b> / <b style="color:#d97706">used</b></span></div>
+    <div class="nodes" id="s-nodes"></div>
+    <div id="s-pending"></div>
+    <div class="elog" id="s-log"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="placement">
+    <h2>7. Controlling placement</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Mechanism</th><th>Direction</th><th>Example</th></tr>
+      <tr><td><b>nodeSelector</b> / <b>node affinity</b></td><td>Pod → "I want nodes like this" (required or preferred)</td><td>Run on the <code>pool=gpu</code> node pool; prefer Arm nodes</td></tr>
+      <tr><td><b>Taints</b> &amp; <b>tolerations</b></td><td>Node → "keep away unless you tolerate me"</td><td>GPU and system node pools; spot nodes (<code>kubernetes.azure.com/scalesetpriority=spot:NoSchedule</code>)</td></tr>
+      <tr><td><b>Pod anti-affinity</b></td><td>Pod ↔ pod: not on the same node / zone</td><td>Two replicas of a quorum service never share a node</td></tr>
+      <tr><td><b>Topology spread constraints</b></td><td>Even distribution over zones / nodes with a max skew</td><td>3 replicas across 3 availability zones</td></tr>
+      <tr><td><b>Priority &amp; preemption</b></td><td>Higher-priority pending pods evict lower-priority ones</td><td>Checkout preempts batch jobs when the cluster is full</td></tr>
+    </table></div>
+    <div class="callout info"><b>Taints repel, affinity attracts. You usually need both:</b> a taint so other pods stay off the GPU nodes, and a selector or affinity so the GPU job actually lands there. Tolerating a taint only <i>allows</i> scheduling on that node; it doesn't require it.</div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="storage">
+    <h2>8. Storage &amp; StatefulSets</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>PersistentVolumeClaim</b> (PVC): a pod's request for storage ("20 GiB, ReadWriteOnce, class managed-csi-premium").</li>
+          <li><b>StorageClass</b>: how to provision it dynamically (CSI driver, disk SKU, reclaim policy, <code>volumeBindingMode: WaitForFirstConsumer</code> so the disk is created in the zone where the pod lands).</li>
+          <li><b>PersistentVolume</b> (PV): the actual disk or share, bound to one PVC.</li>
+          <li><b>StatefulSet</b> <code>volumeClaimTemplates</code>: one PVC per replica (<code>data-db-0</code>, <code>data-db-1</code>), kept when pods are rescheduled or the set is scaled down.</li>
+        </ul>
+      </div>
+      <div class="tablewrap"><table>
+        <tr><th>Need</th><th>AKS</th><th>EKS</th></tr>
+        <tr><td>Block, one node (RWO)</td><td>Azure Disk (Premium SSD v2)</td><td>EBS (gp3, io2)</td></tr>
+        <tr><td>Shared file (RWX)</td><td>Azure Files (SMB/NFS), Azure NetApp Files</td><td>EFS, FSx</td></tr>
+        <tr><td>Blob as files</td><td>Blob CSI (BlobFuse / NFS)</td><td>Mountpoint for S3 CSI</td></tr>
+        <tr><td>Zone caveat</td><td colspan="2">Disks are zonal: a pod with a disk in zone 1 can only run in zone 1. Zone-redundant disks (ZRS) on Azure help</td></tr>
+      </table></div>
+    </div>
+    <div class="callout warn"><b>Should you run databases in Kubernetes?</b> You can (operators for PostgreSQL, Kafka with Strimzi, Redis), but you then own backups, failover, upgrades and performance tuning. For most teams on AKS / EKS, managed services (Azure SQL / RDS / Cosmos DB / DynamoDB, managed Redis and Kafka) are the better default. Keep stateful workloads in the cluster when there's a strong reason: portability, cost at scale, or no managed equivalent.</div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="ns">
+    <h2>9. Namespaces, quotas &amp; priorities</h2>
+<pre class="yml">apiVersion: v1
+kind: ResourceQuota                       # caps the team's total footprint
+metadata: { name: team-orders, namespace: shop }
+spec:
+  hard:
+    requests.cpu: "40"
+    requests.memory: 80Gi
+    limits.memory: 120Gi
+    pods: "200"
+    persistentvolumeclaims: "20"
+---
+apiVersion: v1
+kind: LimitRange                          # defaults for pods that forget resources
+metadata: { name: defaults, namespace: shop }
+spec:
+  limits:
+    - type: Container
+      defaultRequest: { cpu: 100m, memory: 256Mi }
+      default:        { memory: 512Mi }
+      max:            { cpu: "4", memory: 8Gi }
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: { name: business-critical }
+value: 100000
+preemptionPolicy: PreemptLowerPriority
+description: "Customer-facing request path (checkout, payments)"</pre>
+    <div class="callout info"><b>Namespaces are a soft boundary</b>: names, RBAC, quotas, network policies and defaults hang off them, but they don't isolate the kernel, nodes or noisy neighbours. For harder isolation between teams or tenants, add dedicated node pools (taints), network policies and Pod Security (<a href="cluster-security.html">part 6</a>), or separate clusters. See also <a href="../05-microservices/rate-limiting-multitenancy.html">multi-tenancy &amp; noisy neighbours</a>.</div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="kubectl">
+    <h2>10. kubectl essentials</h2>
+    <div class="two">
+<pre class="sh"># what's running, and where
+$ kubectl get pods -n shop -o wide
+$ kubectl get deploy,rs,svc,ingress,hpa -n shop
+$ kubectl get events -n shop --sort-by=.lastTimestamp | tail -20
+
+# why is it unhappy?
+$ kubectl describe pod orders-api-7c9d6f5b8-2kq9x -n shop
+$ kubectl logs deploy/orders-api -n shop --since=10m
+$ kubectl logs orders-api-7c9d6f5b8-2kq9x -n shop --previous   # the crashed container
+$ kubectl top pods -n shop --sort-by=memory
+
+# get inside (even distroless)
+$ kubectl exec -it deploy/orders-api -n shop -- sh
+$ kubectl debug -it orders-api-7c9d6f5b8-2kq9x -n shop --image=busybox --target=app
+$ kubectl port-forward svc/orders-api 8080:80 -n shop</pre>
+<pre class="sh"># deployments
+$ kubectl rollout status deploy/orders-api -n shop
+$ kubectl rollout history deploy/orders-api -n shop
+$ kubectl rollout undo deploy/orders-api -n shop
+$ kubectl rollout restart deploy/orders-api -n shop
+
+# change safely
+$ kubectl diff -f k8s/
+$ kubectl apply -f k8s/ --server-side
+$ kubectl create deploy x --image=nginx --dry-run=client -o yaml   # scaffold YAML
+
+# nodes and capacity
+$ kubectl get nodes -L topology.kubernetes.io/zone,agentpool
+$ kubectl describe node aks-user-12345-vmss000002 | grep -A8 "Allocated resources"
+$ kubectl cordon NODE &amp;&amp; kubectl drain NODE --ignore-daemonsets --delete-emptydir-data
+
+# answer questions with jsonpath / explain
+$ kubectl get pods -n shop -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.qosClass}{"\n"}{end}'
+$ kubectl explain deployment.spec.strategy.rollingUpdate</pre>
+    </div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="incidents">
+    <h2>11. Real-world problems</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>Pods <code>Pending</code>: "0/6 nodes are available: 6 Insufficient cpu", yet nodes show 30% CPU used</td><td>Requests set far above real usage; the scheduler only looks at requests</td><td>Right-size requests from measured p95 (VPA in recommendation mode); cluster autoscaler for real growth</td></tr>
+      <tr><td>Random pods evicted every night</td><td>A BestEffort batch CronJob used 9 GiB on shared nodes → memory pressure → evictions</td><td>Requests and limits on the batch job; LimitRange defaults; a separate node pool for batch</td></tr>
+      <tr><td><code>OOMKilled</code> restarts every few hours</td><td>A memory leak, or a limit below the real working set (GC heap, caches)</td><td>Dump and fix (<a href="../01-dotnet-csharp/memory-leaks.html">memory leaks</a>); size the limit from real usage</td></tr>
+      <tr><td>p99 latency spikes, CPU usage only 40%</td><td>CPU limit 500m → CFS throttling in 100 ms periods</td><td>Remove or raise the CPU limit; watch <code>container_cpu_cfs_throttled_periods_total</code></td></tr>
+      <tr><td>All 3 replicas died with one node</td><td>No anti-affinity / topology spread: the scheduler packed them together</td><td>Topology spread across zones and nodes; PDB</td></tr>
+      <tr><td>Node upgrade stuck for hours</td><td>A PDB with <code>minAvailable: 1</code> on a single-replica Deployment: no pod can ever be evicted</td><td>≥ 2 replicas, or <code>maxUnavailable: 1</code>; review PDBs before upgrades</td></tr>
+      <tr><td>A StatefulSet pod stuck <code>Pending</code> after a zone outage</td><td>Its disk lives in the failed zone; the pod can't move</td><td>Replication at the application level across zones; ZRS disks where supported</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="qa">
+    <h2>12. Interview Q&amp;A</h2>
+    <details><summary>What happens when you run kubectl apply for a Deployment?</summary>kubectl sends the object to the API server, which authenticates, authorizes (RBAC), runs mutating and validating admission (defaults, policies) and stores it in etcd. The Deployment controller sees it and creates a ReplicaSet; the ReplicaSet controller creates Pod objects with no node. The scheduler filters and scores nodes and binds each pod. The kubelet on that node sees the binding, pulls the image via containerd, sets up networking via CNI, starts the containers and runs probes. When readiness passes, the EndpointSlice controller adds the pod IP to the Service, and traffic starts flowing.</details>
+    <details><summary>Requests vs limits?</summary>Requests are reservations used by the scheduler for placement and by the kernel for CPU shares under contention. Limits are runtime ceilings: exceeding the CPU limit throttles the container; exceeding the memory limit OOM-kills it. QoS class follows from them (Guaranteed when requests equal limits for CPU and memory in every container, BestEffort with none, Burstable otherwise) and affects eviction order under node pressure.</details>
+    <details><summary>What's the difference between an OOMKill and an eviction?</summary>An OOMKill happens when a container exceeds its own memory limit: the kernel kills that container and the kubelet restarts it in the same pod (restart count goes up, reason OOMKilled, exit code 137). An eviction happens when the node itself runs low on memory or disk: the kubelet terminates whole pods (status Evicted), choosing those using the most beyond their requests first, considering priority. Their controllers then recreate them, possibly on other nodes.</details>
+    <details><summary>Deployment vs StatefulSet vs DaemonSet?</summary>Deployments run interchangeable replicas with rolling updates: stateless services. StatefulSets give each replica a stable name, stable network identity and its own persistent volume, with ordered rollout: databases and clustered systems. DaemonSets run exactly one pod on each (matching) node: node agents for logs, metrics, networking, storage and security.</details>
+    <details><summary>A pod is stuck in Pending. How do you investigate?</summary><code>kubectl describe pod</code> and read the scheduler event: "Insufficient cpu/memory" (requests too large or cluster full: right-size or let the cluster autoscaler add nodes, check its status and quotas), "didn't match node selector/affinity", "untolerated taint", "pod has unbound immediate PersistentVolumeClaims" or volume zone conflicts, "too many pods" (max pods per node / IP exhaustion with Azure CNI or VPC CNI). If there's no event at all, check that a scheduler is running and that ResourceQuota or admission didn't block pod creation at the ReplicaSet level (<code>kubectl describe rs</code>).</details>
+    <details><summary>How do you make a service highly available on Kubernetes?</summary>At least 2–3 replicas; topology spread constraints across zones and nodes; a PodDisruptionBudget; readiness probes and graceful shutdown so rollouts and drains don't drop traffic; resource requests so it's scheduled reliably and a priority class so it isn't preempted; node pools spread across availability zones; and dependencies (DB, cache) that are themselves zone-redundant.</details>
+    <details><summary>Taints/tolerations vs node affinity?</summary>A taint on a node repels pods that don't tolerate it; a toleration only permits a pod to schedule there. Node affinity (or nodeSelector) makes a pod require or prefer certain nodes. To dedicate a node pool (GPU, spot, system), use both: taint the pool so others stay off, and give the intended pods a toleration plus affinity so they go there.</details>
+    <details><summary>Why might you not set CPU limits?</summary>CPU limits are enforced by CFS quota per 100 ms period; a bursty service can be throttled even when the node has idle cores, which shows up as p99 latency spikes. With CPU requests set, every pod already gets its fair share under contention, so many teams omit CPU limits for latency-sensitive services while keeping memory limits. Use limits where you need hard isolation (multi-tenant, batch) or predictable Guaranteed QoS.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= kubectl apply stepper ================= */
+  const AP = [
+    ['1. kubectl sends the Deployment', ['c-user', 'c-api'], '<code>kubectl apply -f deploy.yaml</code> sends an HTTPS request to the API server. It <b>authenticates</b> you (Entra ID / IAM token), <b>authorizes</b> via RBAC ("can this user create deployments in shop?"), then runs <b>admission</b>: mutating webhooks add defaults or sidecars, validating policies (Pod Security, Azure Policy / Kyverno) can reject it.'],
+    ['2. Stored in etcd', ['c-api', 'c-etcd'], 'The object is persisted in etcd. kubectl returns "deployment.apps/orders-api created" now. <b>Nothing is running yet</b>: everything from here is asynchronous, driven by controllers watching the API server.'],
+    ['3. Deployment controller → ReplicaSet', ['c-ctrl', 'c-api'], 'The Deployment controller notices a Deployment with no matching ReplicaSet and creates one (named with a hash of the pod template). On a later update it creates a new ReplicaSet and scales old and new up and down according to maxSurge / maxUnavailable: that\'s a rolling update.'],
+    ['4. ReplicaSet controller → 3 Pods', ['c-ctrl', 'c-api'], 'The ReplicaSet controller sees 0 of 3 pods and creates 3 Pod objects. They have no <code>nodeName</code> yet, so their status is <b>Pending</b>.'],
+    ['5. Scheduler binds pods to nodes', ['c-sched', 'c-api'], 'The scheduler watches unscheduled pods. <b>Filter</b>: nodes with enough allocatable CPU/memory for the requests, matching selectors/affinity, tolerated taints, volume zones. <b>Score</b>: spread, affinity preferences, image locality. Then it writes a <b>binding</b>. If no node fits, the pod stays Pending with an event explaining why (section 6).'],
+    ['6. kubelet picks up the pod', ['c-kubelet', 'c-api'], 'The kubelet on the chosen node watches for pods bound to it. It creates the pod sandbox, mounts volumes (ConfigMaps, Secrets, CSI volumes such as Key Vault secrets), and runs init containers in order.'],
+    ['7. containerd pulls and starts', ['c-kubelet', 'c-cri'], 'Through the CRI, containerd pulls the image layers it doesn\'t have (<a href="docker-images.html">part 1</a>: small images start faster) and starts the containers with cgroup limits from the resources section.'],
+    ['8. CNI assigns the pod IP', ['c-cni'], 'The CNI plugin gives the pod an IP (from the VNet/VPC with Azure CNI / AWS VPC CNI, or an overlay range) and wires routes. Running out of IPs in the subnet is a classic cause of pods stuck in ContainerCreating.'],
+    ['9. Probes → Ready', ['c-pod', 'c-kubelet'], 'The startup probe gates the others; then the readiness probe must pass before the pod is <b>Ready</b>. The liveness probe restarts a container that hangs. The kubelet reports status back to the API server.'],
+    ['10. Endpoints updated, traffic flows', ['c-svc', 'c-pod', 'c-api'], 'The EndpointSlice controller adds Ready pod IPs to the Service\'s endpoints; kube-proxy / eBPF on every node and the ingress controller update their routing. Only now does traffic reach the new pods. Reverse it on shutdown: the pod is removed from endpoints while it drains (<a href="pod-lifecycle.html">part 3</a>).']
+  ];
+  let ap = 0;
+  function drawAp() {
+    const [t, on, x] = AP[ap];
+    document.querySelectorAll('#ap-svg g[id]').forEach(g => g.classList.toggle('on', on.includes(g.id)));
+    $('ap-title').textContent = t + '  (' + (ap + 1) + ' / ' + AP.length + ')';
+    $('ap-text').innerHTML = x;
+    $('ap-prev').disabled = ap === 0; $('ap-next').disabled = ap === AP.length - 1;
+  }
+  $('ap-prev').onclick = () => { if (ap > 0) { ap--; drawAp(); } };
+  $('ap-next').onclick = () => { if (ap < AP.length - 1) { ap++; drawAp(); } };
+  drawAp();
+
+  /* ================= Scheduler & eviction simulator ================= */
+  const ALLOC = { cpu: 3800, mem: 13 };          // millicores, GiB
+  const T = {
+    api:    { qos: 'B',  req: { cpu: 500, mem: 1 },  lim: { cpu: 0, mem: 2 },   use: { cpu: 350, mem: 0.9 } },
+    worker: { qos: 'G',  req: { cpu: 1000, mem: 2 }, lim: { cpu: 1000, mem: 2 }, use: { cpu: 900, mem: 1.7 } },
+    cache:  { qos: 'B',  req: { cpu: 250, mem: 4 },  lim: { cpu: 0, mem: 6 },   use: { cpu: 150, mem: 3.6 } },
+    batch:  { qos: 'BE', req: { cpu: 0, mem: 0 },    lim: null,                 use: { cpu: 700, mem: 1.5 } },
+    report: { qos: 'G',  req: { cpu: 3000, mem: 8 }, lim: { cpu: 3000, mem: 8 }, use: { cpu: 2500, mem: 6 } },
+    gpu:    { qos: 'G',  req: { cpu: 2000, mem: 6 }, lim: { cpu: 2000, mem: 6 }, use: { cpu: 1800, mem: 5 }, selector: 'gpu' }
+  };
+  let nodes, pods, logs, seq, nodeSeq, fresh;
+  function reset() {
+    nodes = []; pods = []; logs = []; seq = 0; nodeSeq = 0; fresh = new Set();
+    for (let i = 0; i < 3; i++) addNodeRaw(false);
+  }
+  function addNodeRaw(gpu) {
+    nodeSeq++;
+    const n = { name: gpu ? 'gpu-' + nodeSeq : 'node-' + nodeSeq, gpu, cordon: false };
+    nodes.push(n); return n;
+  }
+  const log = (cls, s) => logs.push('<span class="' + cls + '">' + s + '</span>');
+  const onNode = n => pods.filter(p => p.node === n.name);
+  const reqSum = (n, k) => onNode(n).reduce((s, p) => s + p.req[k], 0);
+  const useSum = (n, k) => onNode(n).reduce((s, p) => s + p.use[k], 0);
+  function filterReason(p, n) {
+    if (n.cordon) return 'node(s) were unschedulable';
+    if (p.selector === 'gpu' && !n.gpu) return "node(s) didn't match Pod's node affinity/selector";
+    if (n.gpu && p.selector !== 'gpu') return 'node(s) had untolerated taint {sku: gpu}';
+    if (reqSum(n, 'cpu') + p.req.cpu > ALLOC.cpu) return 'Insufficient cpu';
+    if (reqSum(n, 'mem') + p.req.mem > ALLOC.mem + 1e-9) return 'Insufficient memory';
+    return null;
+  }
+  function schedule(p) {
+    const mode = $('s-score').value;
+    let best = null, bestScore = -Infinity; const reasons = {};
+    nodes.forEach(n => {
+      const r = filterReason(p, n);
+      if (r) { reasons[r] = (reasons[r] || 0) + 1; return; }
+      const freeC = 1 - (reqSum(n, 'cpu') + p.req.cpu) / ALLOC.cpu, freeM = 1 - (reqSum(n, 'mem') + p.req.mem) / ALLOC.mem;
+      const sc = mode === 'least' ? (freeC + freeM) / 2 : -(freeC + freeM) / 2;
+      if (sc > bestScore + 1e-9) { bestScore = sc; best = n; }
+    });
+    if (best) { p.node = best.name; p.reason = null; return true; }
+    p.node = null;
+    p.reason = '0/' + nodes.length + ' nodes are available: ' + Object.entries(reasons).map(([r, c]) => c + ' ' + r).join(', ') + '.';
+    return false;
+  }
+  function addPod(type, quiet) {
+    const t = T[type]; seq++;
+    const p = { id: type + '-' + seq.toString(36) + Math.floor(seq * 7919 % 1000).toString(36), type, qos: t.qos, req: { ...t.req }, lim: t.lim ? { ...t.lim } : null, use: { ...t.use }, selector: t.selector, restarts: 0, node: null };
+    pods.push(p); fresh.add(p.id);
+    if (schedule(p)) { if (!quiet) log('n', 'Scheduled ' + p.id + ' → ' + p.node); }
+    else if (!quiet) log('w', 'FailedScheduling ' + p.id + ': ' + p.reason);
+    return p;
+  }
+  function retryPending() {
+    pods.filter(p => !p.node).forEach(p => { if (schedule(p)) log('n', 'Scheduled pending ' + p.id + ' → ' + p.node); });
+  }
+  function evictionPass(n) {
+    // kubelet: memory.available below threshold → evict by (usage > request), priority, then (usage − request)
+    let over = useSum(n, 'mem') - ALLOC.mem;
+    const evicted = [];
+    while (over > 0) {
+      const cand = onNode(n).sort((a, b) => ((b.use.mem > b.req.mem) - (a.use.mem > a.req.mem)) || ((b.use.mem - b.req.mem) - (a.use.mem - a.req.mem)))[0];
+      if (!cand) break;
+      log('e', 'Evicted ' + cand.id + ' (' + qosName(cand.qos) + ', using ' + cand.use.mem.toFixed(1) + ' GiB vs request ' + cand.req.mem + ' GiB): The node was low on resource: memory.');
+      evicted.push(cand); pods.splice(pods.indexOf(cand), 1);
+      over = useSum(n, 'mem') - ALLOC.mem;
+    }
+    evicted.forEach(e => { const np = addPod(e.type, true); log('n', 'ReplicaSet recreated ' + e.type + ' as ' + np.id + (np.node ? ' → ' + np.node : ' (Pending: ' + np.reason + ')')); });
+    return evicted;
+  }
+  const qosName = q => ({ G: 'Guaranteed', B: 'Burstable', BE: 'BestEffort' })[q];
+  function leakWithLimit() {
+    const p = pods.find(x => x.node && x.lim && x.lim.mem && x.qos === 'B') || addPod('api', false);
+    if (!p.node) { render(); return; }
+    p.use.mem = p.lim.mem; p.restarts++;
+    log('e', p.id + ' on ' + p.node + ': container reached its 2 GiB limit → OOMKilled (exit 137). Restart #' + p.restarts + ', back-off before the next start.');
+    log('n', 'Node ' + p.node + ' unaffected: other pods keep running. The limit contained the blast radius.');
+    p.use.mem = T[p.type].use.mem;
+    render();
+  }
+  function leakNoLimit() {
+    let p = pods.find(x => x.node && !x.lim);
+    if (!p) { p = addPod('batch', false); if (!p.node) { render(); return; } }
+    const n = nodes.find(x => x.name === p.node);
+    const grow = ALLOC.mem - useSum(n, 'mem') + 1.2;
+    p.use.mem += grow;
+    log('w', p.id + ' (no memory limit) grows to ' + p.use.mem.toFixed(1) + ' GiB → ' + n.name + ' memory.available below the eviction threshold (MemoryPressure=True).');
+    const ev = evictionPass(n);
+    if (!ev.length) log('w', 'Nothing could be evicted.');
+    render();
+  }
+  function drain() {
+    const n = nodes.find(x => !x.cordon && !x.gpu && onNode(x).length) || nodes.find(x => !x.cordon);
+    if (!n) return;
+    n.cordon = true;
+    log('w', 'kubectl cordon ' + n.name + ' && kubectl drain ' + n.name + ' (node image upgrade)');
+    const victims = onNode(n);
+    victims.forEach(v => { pods.splice(pods.indexOf(v), 1); });
+    victims.forEach(v => { const np = addPod(v.type, true); log(np.node ? 'n' : 'e', 'Evicted ' + v.id + ' → recreated ' + np.id + (np.node ? ' on ' + np.node : ' PENDING: ' + np.reason)); });
+    render();
+  }
+  function addNode(gpu) {
+    const n = addNodeRaw(gpu);
+    log('n', (gpu ? 'GPU node pool scaled up: ' : 'Cluster autoscaler added ') + n.name + (gpu ? ' (taint sku=gpu:NoSchedule)' : '') + '. Retrying pending pods.');
+    retryPending(); render();
+  }
+  function typical() {
+    reset();
+    ['api', 'api', 'api', 'api', 'worker', 'worker', 'cache', 'batch', 'batch'].forEach(t => addPod(t, false));
+    render();
+  }
+  const fmtCpu = m => (m / 1000).toFixed(m % 1000 ? 1 : 0);
+  function render() {
+    $('s-nodes').innerHTML = nodes.map(n => {
+      const rc = reqSum(n, 'cpu'), rm = reqSum(n, 'mem'), uc = useSum(n, 'cpu'), um = useSum(n, 'mem');
+      const bar = (req, use, cap, label, unit) => '<div class="mlab"><span>' + label + '</span><span>req ' + req + ' / used ' + use + ' of ' + cap + unit + '</span></div>' +
+        '<div class="meter' + (parseFloat(use) > parseFloat(cap) ? ' over' : '') + '"><div class="req" style="width:' + Math.min(100, parseFloat(req) / parseFloat(cap) * 100) + '%"></div><div class="use" style="width:' + Math.min(100, parseFloat(use) / parseFloat(cap) * 100) + '%"></div></div>';
+      return '<div class="node' + (n.cordon ? ' cordon' : '') + '"><h4>' + n.name + ' <small>' + (n.cordon ? 'cordoned' : n.gpu ? 'GPU · tainted' : 'D4s') + '</small></h4>' +
+        bar(fmtCpu(rc), fmtCpu(uc), fmtCpu(ALLOC.cpu), 'CPU', ' vCPU') +
+        bar(rm.toFixed(1), um.toFixed(1), ALLOC.mem.toFixed(0), 'Memory', ' GiB') +
+        '<div class="pods">' + onNode(n).map(p => '<span class="pod ' + p.qos + (fresh.has(p.id) ? ' new' : '') + '" title="' + qosName(p.qos) + ' · req ' + p.req.cpu + 'm/' + p.req.mem + 'Gi' + (p.lim ? ' · lim ' + (p.lim.cpu ? p.lim.cpu + 'm' : '–') + '/' + p.lim.mem + 'Gi' : ' · no limits') + '">' + p.id + (p.restarts ? ' ↻' + p.restarts : '') + '</span>').join('') + '</div></div>';
+    }).join('');
+    const pend = pods.filter(p => !p.node);
+    $('s-pending').innerHTML = pend.map(p => '<div class="pend"><b>' + p.id + '</b> Pending: <code>' + p.reason + '</code></div>').join('');
+    $('s-log').innerHTML = logs.length ? logs.slice(-40).join('\n') : 'Events appear here. Add pods or load a typical mix.';
+    $('s-log').scrollTop = 1e6;
+    fresh.clear();
+  }
+  document.querySelectorAll('[data-add]').forEach(b => b.onclick = () => { addPod(b.dataset.add, false); render(); });
+  $('ev-leakL').onclick = leakWithLimit; $('ev-leakN').onclick = leakNoLimit; $('ev-drain').onclick = drain;
+  $('ev-node').onclick = () => addNode(false); $('ev-gpu').onclick = () => addNode(true);
+  $('s-typical').onclick = typical; $('s-reset').onclick = () => { reset(); render(); };
+  $('s-score').onchange = () => { log('n', 'Scoring changed to ' + $('s-score').value + '. Applies to pods scheduled from now on.'); render(); };
+  typical();
+
+  window.__k8sSim = { reset, addPod, leakWithLimit, leakNoLimit, drain, addNode, typical, state: () => ({ nodes, pods, logs }), reqSum, useSum };
+})();
+</script>
+</body>
+</html>

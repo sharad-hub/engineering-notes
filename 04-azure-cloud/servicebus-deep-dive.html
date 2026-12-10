@@ -1,0 +1,626 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Service Bus In Depth</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  /* lifecycle simulator */
+  .life { display: grid; grid-template-columns: 1.2fr 1fr; gap: 16px; margin-top: 10px; }
+  .life > * { min-width: 0; }
+  .states { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .stt { border: 2px solid var(--border); border-radius: 10px; padding: 8px; text-align: center; font-size: .85rem; background: var(--bg); transition: all .25s; }
+  .stt b { display: block; font-size: .95rem; }
+  .stt.on { transform: scale(1.04); color: #fff; }
+  .stt.on.s-active { background: var(--c); border-color: var(--c); }
+  .stt.on.s-locked { background: var(--warn); border-color: var(--warn); }
+  .stt.on.s-completed { background: var(--ok); border-color: var(--ok); }
+  .stt.on.s-dlq { background: var(--bad); border-color: var(--bad); }
+  .stt.on.s-deferred { background: var(--info); border-color: var(--info); }
+  .stt.on.s-scheduled { background: #0d9488; border-color: #0d9488; }
+  .lockbar { height: 12px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; margin: 10px 0 4px; }
+  .lockbar div { height: 100%; width: 0; background: var(--warn); transition: width .1s linear; }
+  .pips { display: flex; gap: 5px; align-items: center; margin: 8px 0; flex-wrap: wrap; font-size: .85rem; }
+  .pip { width: 22px; height: 22px; border-radius: 6px; border: 2px solid var(--border); display: grid; place-items: center; font-size: .72rem; font-weight: 700; }
+  .pip.used { background: var(--warn); border-color: var(--warn); color: #fff; }
+  .pip.over { background: var(--bad); border-color: var(--bad); color: #fff; }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .actions .btn { padding: 6px 10px; font-size: .88rem; }
+  .evlog { background: var(--code-bg); color: var(--code-text); border-radius: 10px; padding: 10px 12px; font: 12.5px/1.5 Consolas, monospace; height: 290px; overflow-y: auto; }
+  .evlog div { animation: pop .3s ease; }
+  .evlog .t { color: #94a3b8; } .evlog .g { color: #4ade80; } .evlog .r { color: #f87171; } .evlog .y2 { color: #fbbf24; } .evlog .p { color: #c4b5fd; }
+  @media (max-width: 860px) { .life { grid-template-columns: 1fr; } .states { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#0284c7">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🚌 Azure Service Bus in depth</h1>
+    <p>Peek-lock, retries and the DLQ, sessions and ordering, duplicate detection, transactions and the outbox, scaling, observability, and real incidents, with C#</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#when">1. When Service Bus?</a>
+    <a href="#model">2. Queues, topics, subscriptions</a>
+    <a href="#lifecycle">3. Message lifecycle ▶</a>
+    <a href="#consumer">4. The consumer in C#</a>
+    <a href="#retry">5. Retries &amp; poison messages</a>
+    <a href="#dlq">6. Dead-letter queue operations</a>
+    <a href="#sessions">7. Ordering &amp; sessions</a>
+    <a href="#dupes">8. Duplicates &amp; idempotency</a>
+    <a href="#outbox">9. Transactions &amp; the outbox</a>
+    <a href="#features">10. TTL, scheduling, deferral, forwarding</a>
+    <a href="#scale">11. Throughput &amp; scaling</a>
+    <a href="#obs">12. Observability</a>
+    <a href="#incidents">13. Real-world incidents</a>
+    <a href="#qa">14. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="when">
+    <h2>1. When to use Service Bus</h2>
+    <p class="lead">Service Bus is an <b>enterprise message broker</b>: each message is owned by a consumer until it's settled. That's very different from the <a href="eventhub-consumer.html">Event Hubs</a> log model.</p>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Service Bus</th><th>Event Hubs</th><th>Event Grid</th><th>Storage Queue</th></tr>
+      <tr><td>Model</td><td>Broker: queues and topics</td><td>Partitioned log</td><td>Push-based event routing</td><td>Simple queue</td></tr>
+      <tr><td>Best for</td><td><b>Commands and business workflows</b> (orders, payments)</td><td>High-volume streams (telemetry, clickstream)</td><td>Reacting to events ("blob created")</td><td>Cheap, simple background work</td></tr>
+      <tr><td>Per-message ack, retry, DLQ</td><td class="y">Yes</td><td class="n">No (checkpoints)</td><td class="m">Retry + dead-letter to blob</td><td class="m">Visibility timeout; no DLQ</td></tr>
+      <tr><td>Ordering</td><td class="y">Sessions (FIFO per key)</td><td class="y">Per partition</td><td class="n">No</td><td class="n">No</td></tr>
+      <tr><td>Replay old messages</td><td class="n">No (deleted once completed)</td><td class="y">Yes, within retention</td><td class="n">No</td><td class="n">No</td></tr>
+      <tr><td>Transactions, duplicate detection, scheduling</td><td class="y">Yes</td><td class="n">No</td><td class="n">No</td><td class="n">No</td></tr>
+      <tr><td>Max message size</td><td>256 KB Standard / up to 100 MB Premium</td><td>1 MB</td><td>1 MB</td><td>64 KB</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="model">
+    <h2>2. Queues, topics &amp; subscriptions</h2>
+    <figure class="fig">
+      <svg viewBox="0 0 720 250" width="100%" role="img" aria-label="Queue with competing consumers; topic with three subscriptions and filters fanning out to different services">
+        <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>
+        <g font-size="12">
+          <text x="0" y="18" font-weight="700">Queue: point-to-point, competing consumers</text>
+          <rect x="0" y="34" width="95" height="40" rx="8" fill="#e2e8f0" stroke="#94a3b8"/><text x="47" y="58" text-anchor="middle" style="fill:#1e293b">Orders API</text>
+          <rect x="130" y="34" width="140" height="40" rx="8" fill="#e0f2fe" stroke="#0284c7" stroke-width="2"/><text x="200" y="52" text-anchor="middle" font-weight="700" style="fill:#0c4a6e">queue: payments</text><text x="200" y="67" text-anchor="middle" font-size="10" style="fill:#0c4a6e">▮▮▮▮▮▮▮</text>
+          <rect x="305" y="20" width="95" height="30" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="352" y="40" text-anchor="middle" style="fill:#1e293b">worker pod 1</text>
+          <rect x="305" y="58" width="95" height="30" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="352" y="78" text-anchor="middle" style="fill:#1e293b">worker pod 2</text>
+          <text x="410" y="50" font-size="10.5" style="fill:#64748b">each message goes to ONE</text><text x="410" y="64" font-size="10.5" style="fill:#64748b">consumer (load balanced)</text>
+
+          <text x="0" y="128" font-weight="700">Topic: publish/subscribe, each subscription gets its own copy</text>
+          <rect x="0" y="150" width="95" height="40" rx="8" fill="#e2e8f0" stroke="#94a3b8"/><text x="47" y="174" text-anchor="middle" style="fill:#1e293b">Orders API</text>
+          <rect x="130" y="150" width="140" height="40" rx="8" fill="#ede9fe" stroke="#7c3aed" stroke-width="2"/><text x="200" y="168" text-anchor="middle" font-weight="700" style="fill:#4c1d95">topic: order-events</text><text x="200" y="183" text-anchor="middle" font-size="10" style="fill:#4c1d95">OrderPlaced, OrderCancelled</text>
+          <rect x="320" y="138" width="150" height="30" rx="8" fill="#fef3c7" stroke="#d97706"/><text x="395" y="157" text-anchor="middle" style="fill:#1e293b">sub: billing (all)</text>
+          <rect x="320" y="175" width="150" height="30" rx="8" fill="#fef3c7" stroke="#d97706"/><text x="395" y="194" text-anchor="middle" style="fill:#1e293b">sub: shipping</text>
+          <rect x="320" y="212" width="150" height="30" rx="8" fill="#fef3c7" stroke="#d97706"/><text x="395" y="231" text-anchor="middle" style="fill:#1e293b">sub: vip-alerts</text>
+          <text x="480" y="194" font-size="10.5" style="fill:#64748b">filter: Subject = 'OrderPlaced'</text>
+          <text x="480" y="231" font-size="10.5" style="fill:#64748b">SQL filter: total &gt; 1000 AND tier = 'vip'</text>
+          <text x="480" y="157" font-size="10.5" style="fill:#64748b">default rule: TrueFilter</text>
+        </g>
+        <g stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#a1)">
+          <path class="dash" d="M95 54 H128"/><path class="dash" d="M270 48 C285 40 290 35 303 35"/><path class="dash" d="M270 60 C285 68 290 73 303 73"/>
+          <path class="dash" d="M95 170 H128"/><path class="dash" d="M270 165 C295 155 300 153 318 153"/><path class="dash" d="M270 170 H318"/><path class="dash" d="M270 178 C295 200 300 227 318 227"/>
+        </g>
+      </svg>
+    </figure>
+    <ul>
+      <li><b>Subscriptions behave like queues</b>: each has its own lock, delivery count, DLQ and backlog. A slow billing service doesn't affect shipping.</li>
+      <li><b>Filters:</b> correlation filters (match on Subject, CorrelationId or properties; fast, preferred) or SQL filters (flexible, more CPU). Actions can modify properties.</li>
+      <li>With no matching subscription, a message published to a topic is <b>dropped silently</b>. Keep a catch-all "audit" subscription if that matters to you.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="lifecycle">
+    <h2>3. Message lifecycle: peek-lock, settle, DLQ ▶</h2>
+    <p class="lead">In <b>PeekLock</b> mode (the default), receiving <b>locks</b> the message for <code>LockDuration</code> (default 1 min, max 5 min). You then settle it. If the lock expires or you abandon it, the message comes back and its <b>DeliveryCount</b> goes up. When the count exceeds <code>MaxDeliveryCount</code> (default 10), the broker moves it to the <b>dead-letter queue</b>.</p>
+    <div class="row">
+      <label>MaxDeliveryCount (demo): <select id="l-max"><option>3</option><option>5</option><option>10</option></select></label>
+      <button class="btn sec" id="l-reset">↺ New message</button>
+    </div>
+    <div class="life">
+      <div>
+        <div class="states">
+          <div class="stt s-active" data-s="active"><b>Active</b>available to receive</div>
+          <div class="stt s-locked" data-s="locked"><b>Locked</b>a consumer owns it</div>
+          <div class="stt s-completed" data-s="completed"><b>Completed</b>deleted ✔</div>
+          <div class="stt s-deferred" data-s="deferred"><b>Deferred</b>by sequence number</div>
+          <div class="stt s-scheduled" data-s="scheduled"><b>Scheduled</b>visible later</div>
+          <div class="stt s-dlq" data-s="dlq"><b>Dead-lettered</b>$deadletterqueue</div>
+        </div>
+        <div class="lockbar"><div id="l-bar"></div></div>
+        <div class="muted" style="font-size:.8rem" id="l-lockt">lock: –</div>
+        <div class="pips" id="l-pips"></div>
+        <div class="actions">
+          <button class="btn" id="b-recv">📥 Receive (PeekLock)</button>
+          <button class="btn ok" id="b-complete">✅ Complete</button>
+          <button class="btn warn" id="b-abandon">🔁 Abandon / throw</button>
+          <button class="btn sec" id="b-renew">🔄 Renew lock</button>
+          <button class="btn danger" id="b-dlq">☠ DeadLetter</button>
+          <button class="btn info" id="b-defer">⏸ Defer</button>
+          <button class="btn sec" id="b-sched">⏰ Retry later (clone + schedule)</button>
+          <button class="btn sec" id="b-slow">🐢 Handler too slow</button>
+        </div>
+      </div>
+      <div class="evlog" id="l-log"></div>
+    </div>
+    <div class="simnote" id="l-note">Press <b>Receive</b>. Then try letting the lock run out with 🐢, abandoning until it dead-letters, or retrying later with a delay.</div>
+    <div class="tablewrap"><table>
+      <tr><th>Settlement</th><th>Effect</th><th>Use when</th></tr>
+      <tr><td><code>CompleteMessageAsync</code></td><td>Deletes the message</td><td>Processed successfully</td></tr>
+      <tr><td><code>AbandonMessageAsync</code></td><td>Releases the lock <b>immediately</b>; DeliveryCount + 1</td><td>Rarely on its own: there's <b>no backoff</b>, so it's redelivered within milliseconds</td></tr>
+      <tr><td><code>DeadLetterMessageAsync</code></td><td>Moves the message to the DLQ with a reason and description</td><td>Poison or permanently failing messages</td></tr>
+      <tr><td><code>DeferMessageAsync</code></td><td>Sets it aside; it can only be received later <b>by sequence number</b></td><td>Out-of-order workflow steps ("payment arrived before order")</td></tr>
+      <tr><td><i>(lock expires)</i></td><td>Same as abandon, but after waiting out the lock duration</td><td>Never intentionally. It signals slow handlers or a crash.</td></tr>
+      <tr><td><code>ReceiveMode.ReceiveAndDelete</code></td><td>Deleted on receive: at-most-once</td><td>Only when losing a message is acceptable (e.g. non-critical telemetry)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="consumer">
+    <h2>4. The consumer in C# (<code>Azure.Messaging.ServiceBus</code>)</h2>
+<pre class="hl">// Program.cs: one ServiceBusClient for the whole app (it owns the AMQP connection)
+builder.Services.AddAzureClients(c =&gt;
+{
+    c.AddServiceBusClientWithNamespace("contoso-prod.servicebus.windows.net");
+    c.UseCredential(new DefaultAzureCredential());                 // Workload Identity on AKS
+});
+builder.Services.AddHostedService&lt;PaymentsWorker&gt;();</pre>
+<pre class="hl">public sealed class PaymentsWorker(ServiceBusClient client, IPaymentHandler handler, ILogger&lt;PaymentsWorker&gt; log) : BackgroundService
+{
+    private ServiceBusProcessor? _processor;
+    private ServiceBusSender? _retrySender;
+
+    protected override async Task ExecuteAsync(CancellationToken ct)
+    {
+        _retrySender = client.CreateSender("payments");
+        _processor = client.CreateProcessor("payments", new ServiceBusProcessorOptions
+        {
+            AutoCompleteMessages = false,                          // settle explicitly: no surprises
+            MaxConcurrentCalls = 16,                               // default is 1! (per pod)
+            PrefetchCount = 0,                                     // see section 11 before raising this
+            MaxAutoLockRenewalDuration = TimeSpan.FromMinutes(10)  // keeps renewing the lock for long handlers
+        });
+        _processor.ProcessMessageAsync += OnMessageAsync;
+        _processor.ProcessErrorAsync += args =&gt;
+        {
+            log.LogError(args.Exception, "Service Bus error {Source} on {Entity}", args.ErrorSource, args.EntityPath);
+            return Task.CompletedTask;
+        };
+        await _processor.StartProcessingAsync(ct);
+    }
+
+    private async Task OnMessageAsync(ProcessMessageEventArgs args)
+    {
+        var msg = args.Message;
+        using var scope = log.BeginScope(new Dictionary&lt;string, object&gt;
+        {
+            ["MessageId"] = msg.MessageId, ["DeliveryCount"] = msg.DeliveryCount,
+            ["CorrelationId"] = msg.CorrelationId ?? "", ["EnqueuedTime"] = msg.EnqueuedTime
+        });
+        try
+        {
+            var cmd = msg.Body.ToObjectFromJson&lt;ChargeCard&gt;();              // JsonException → poison
+            await handler.HandleAsync(cmd, msg.MessageId, args.CancellationToken);   // idempotent (section 8)
+            await args.CompleteMessageAsync(msg, args.CancellationToken);
+        }
+        catch (Exception ex) when (IsPoison(ex))
+        {
+            await args.DeadLetterMessageAsync(msg, "ValidationFailed", ex.Message, args.CancellationToken);
+        }
+        catch (Exception ex) when (IsTransient(ex))
+        {
+            await RetryLaterAsync(args, ex);                                  // section 5
+        }
+        // Anything else: let it throw. The processor abandons the message → it's redelivered → after MaxDeliveryCount it's dead-lettered.
+    }
+
+    public override async Task StopAsync(CancellationToken ct)
+    {
+        if (_processor is not null) { await _processor.StopProcessingAsync(ct); await _processor.DisposeAsync(); }
+        await base.StopAsync(ct);
+    }
+}</pre>
+    <div class="callout warn"><b>Must-knows</b>
+      <ul>
+        <li><b>Reuse</b> <code>ServiceBusClient</code>, senders and processors. Creating a client per message opens a new connection every time: slow, and it exhausts connections.</li>
+        <li>With <code>AutoCompleteMessages = true</code> (the default), the processor completes the message when your handler returns and abandons it if your handler throws. Fire-and-forget work inside the handler therefore gets "completed" before it's finished.</li>
+        <li>The lock belongs to <b>one receive</b>. If your handler outlives the lock (and renewal), settling throws <code>ServiceBusException</code> with reason <code>MessageLockLost</code>, and another consumer may already be processing the same message.</li>
+      </ul></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="retry">
+    <h2>5. Retries &amp; poison messages</h2>
+    <p class="lead">Service Bus redelivers right away. That's good for crash recovery, but it gives <b>no backoff</b> for a downstream that is down. Use three layers.</p>
+    <div class="three">
+      <div class="callout"><b>① In-process retry</b><br>Polly, with 2–3 quick retries (ms to s) for blips. Keep the total well under the lock duration.</div>
+      <div class="callout warn"><b>② Delayed redelivery</b><br>Clone the message, <b>schedule</b> it for later with an attempt counter, and complete the original. This gives exponential backoff over minutes.</div>
+      <div class="callout bad"><b>③ Dead-letter</b><br>Poison, or retries exhausted: dead-letter with a clear reason. Alert, investigate, and resubmit once fixed.</div>
+    </div>
+<pre class="hl">private async Task RetryLaterAsync(ProcessMessageEventArgs args, Exception ex)
+{
+    var msg = args.Message;
+    var attempt = msg.ApplicationProperties.TryGetValue("retry-attempt", out var a) ? Convert.ToInt32(a) : 0;
+    if (attempt &gt;= 5)
+    {
+        await args.DeadLetterMessageAsync(msg, "RetriesExhausted", ex.Message, args.CancellationToken);
+        return;
+    }
+    var retry = new ServiceBusMessage(msg);                       // copies body, MessageId, properties
+    retry.ApplicationProperties["retry-attempt"] = attempt + 1;
+    var delay = TimeSpan.FromSeconds(30 * Math.Pow(2, attempt));  // 30s, 1m, 2m, 4m, 8m
+    await _retrySender!.ScheduleMessageAsync(retry, DateTimeOffset.UtcNow + delay, args.CancellationToken);
+    await args.CompleteMessageAsync(msg, args.CancellationToken);
+    // Not atomic: a crash between the two lines means a duplicate, which idempotency absorbs.
+    // For atomicity, use a TransactionScope on a client with EnableCrossEntityTransactions = true.
+}</pre>
+    <div class="callout"><b>Downstream fully down?</b> Retrying every message just fills the DLQ. Use a <b>circuit breaker</b>: when it opens, <b>stop the processor</b> (<code>StopProcessingAsync</code>), wait, then start it again. The messages stay safely in the queue. This is the Service Bus version of "pause the partition".</div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="dlq">
+    <h2>6. Dead-letter queue operations</h2>
+    <div class="two">
+      <div>
+        <p>Every queue and subscription has a DLQ at <code>&lt;entity&gt;/$deadletterqueue</code>. Messages arrive there by:</p>
+        <ul>
+          <li><b>MaxDeliveryCountExceeded</b>: repeated abandons or lock expiries</li>
+          <li><b>Explicit</b> <code>DeadLetterMessageAsync</code> with your own reason</li>
+          <li><b>TTLExpiredException</b>: only if <code>DeadLetteringOnMessageExpiration</code> is enabled. <b>Otherwise expired messages are deleted silently.</b></li>
+          <li>Subscription filter evaluation errors, or a full forwarding destination</li>
+        </ul>
+        <div class="callout bad"><b>DLQ messages never expire and are never processed on their own.</b> A DLQ that nobody watches is just a slower way to lose messages.</div>
+      </div>
+<pre class="hl">// DLQ inspector / resubmit tool (run as a job or admin endpoint)
+await using var dlq = client.CreateReceiver("payments",
+    new ServiceBusReceiverOptions { SubQueue = SubQueue.DeadLetter });
+await using var sender = client.CreateSender("payments");
+
+foreach (var m in await dlq.ReceiveMessagesAsync(50, TimeSpan.FromSeconds(5)))
+{
+    log.LogInformation("DLQ {Id} reason={Reason} desc={Desc} count={Count}",
+        m.MessageId, m.DeadLetterReason, m.DeadLetterErrorDescription, m.DeliveryCount);
+
+    if (ShouldResubmit(m))
+    {
+        var copy = new ServiceBusMessage(m);
+        copy.ApplicationProperties.Remove("retry-attempt");
+        await sender.SendMessageAsync(copy);
+        await dlq.CompleteMessageAsync(m);                 // remove it from the DLQ
+    }
+    else await dlq.AbandonMessageAsync(m);                 // leave it for a human
+}</pre>
+    </div>
+    <p><b>Runbook:</b> alert on <code>DeadletteredMessages &gt; 0</code> → group by <code>DeadLetterReason</code> → fix the bug or data → resubmit in batches → confirm the DLQ drains. Store the dead-letter reason and description, because they're your evidence.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="sessions">
+    <h2>7. Ordering &amp; sessions</h2>
+    <p class="lead">With competing consumers and concurrency, <b>there is no global order</b>. Sessions give you <b>FIFO per key</b> (e.g. per customer or order) while different keys run in parallel.</p>
+    <figure class="fig">
+      <svg viewBox="0 0 720 200" width="100%" role="img" aria-label="Messages with session ids A, B and C; each session is locked to one consumer at a time and processed in order">
+        <defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>
+        <g font-size="11.5">
+          <text x="0" y="16" font-weight="700" font-size="12.5">Session-enabled queue "orders" (RequiresSession = true)</text>
+          <rect x="0" y="30" width="330" height="150" rx="10" fill="#e0f2fe" stroke="#0284c7"/>
+          <text x="10" y="58">A</text><g transform="translate(30,44)"><rect width="40" height="22" rx="4" fill="#0284c7"/><rect x="45" width="40" height="22" rx="4" fill="#0284c7"/><rect x="90" width="40" height="22" rx="4" fill="#0284c7"/></g>
+          <text x="40" y="59" style="fill:#fff">A1</text><text x="85" y="59" style="fill:#fff">A2</text><text x="130" y="59" style="fill:#fff">A3</text>
+          <text x="10" y="103">B</text><g transform="translate(30,89)"><rect width="40" height="22" rx="4" fill="#d97706"/><rect x="45" width="40" height="22" rx="4" fill="#d97706"/></g>
+          <text x="40" y="104" style="fill:#fff">B1</text><text x="85" y="104" style="fill:#fff">B2</text>
+          <text x="10" y="148">C</text><g transform="translate(30,134)"><rect width="40" height="22" rx="4" fill="#16a34a"/><rect x="45" width="40" height="22" rx="4" fill="#16a34a"/><rect x="90" width="40" height="22" rx="4" fill="#16a34a"/><rect x="135" width="40" height="22" rx="4" fill="#16a34a"/></g>
+          <text x="40" y="149" style="fill:#fff">C1</text><text x="85" y="149" style="fill:#fff">C2</text><text x="130" y="149" style="fill:#fff">C3</text><text x="175" y="149" style="fill:#fff">C4</text>
+          <rect x="430" y="36" width="170" height="40" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="515" y="53" text-anchor="middle" style="fill:#1e293b" font-weight="700">pod 1 🔒 session A</text><text x="515" y="68" text-anchor="middle" font-size="10" style="fill:#475569">A1 → A2 → A3, in order</text>
+          <rect x="430" y="88" width="170" height="40" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="515" y="105" text-anchor="middle" style="fill:#1e293b" font-weight="700">pod 1 🔒 session C</text><text x="515" y="120" text-anchor="middle" font-size="10" style="fill:#475569">(MaxConcurrentSessions = 2)</text>
+          <rect x="430" y="140" width="170" height="40" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="515" y="157" text-anchor="middle" style="fill:#1e293b" font-weight="700">pod 2 🔒 session B</text><text x="515" y="172" text-anchor="middle" font-size="10" style="fill:#475569">B1 → B2</text>
+          <text x="612" y="60" font-size="10.5" style="fill:#64748b">a session is locked</text><text x="612" y="74" font-size="10.5" style="fill:#64748b">to ONE receiver</text><text x="612" y="88" font-size="10.5" style="fill:#64748b">at a time</text>
+        </g>
+        <g stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#a2)"><path class="dash" d="M330 55 H428"/><path class="dash" d="M330 145 C380 145 390 108 428 108"/><path class="dash" d="M330 100 C380 100 390 160 428 160"/></g>
+      </svg>
+    </figure>
+<pre class="hl">// Producer: the SessionId decides the ordering group
+await sender.SendMessageAsync(new ServiceBusMessage(BinaryData.FromObjectAsJson(evt))
+{
+    MessageId = evt.EventId.ToString(),
+    SessionId = evt.OrderId.ToString(),       // all events of one order: strictly FIFO
+    Subject = evt.GetType().Name
+});
+
+// Consumer: a session processor
+var sp = client.CreateSessionProcessor("orders", new ServiceBusSessionProcessorOptions
+{
+    MaxConcurrentSessions = 8,                // parallelism ACROSS sessions
+    MaxConcurrentCallsPerSession = 1,         // keep 1 to preserve order within a session
+    SessionIdleTimeout = TimeSpan.FromSeconds(15),   // release idle sessions quickly
+    AutoCompleteMessages = false
+});
+sp.ProcessMessageAsync += async args =&gt;
+{
+    var state = await args.GetSessionStateAsync();               // per-session saved state (e.g. a workflow step)
+    // ... process args.Message ...
+    await args.SetSessionStateAsync(BinaryData.FromObjectAsJson(newState));
+    await args.CompleteMessageAsync(args.Message);
+};</pre>
+    <div class="callout warn"><b>Session gotchas:</b> one poison message <b>blocks its whole session</b> until it's dead-lettered. A hot session key limits throughput, because one session is processed sequentially. A long <code>SessionIdleTimeout</code> makes consumers sit on empty sessions while others wait. And <b>every</b> message on a session-enabled entity must have a SessionId.</div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="dupes">
+    <h2>8. Duplicates &amp; idempotency</h2>
+    <div class="two">
+      <div>
+        <h3>Where duplicates come from</h3>
+        <ul>
+          <li><b>Producer</b> retries a send after a timeout, although the first send actually succeeded.</li>
+          <li><b>Consumer</b> finishes the work, then crashes or loses the lock before <code>Complete</code>, so the message is redelivered.</li>
+          <li>Retry-later clones (section 5), DLQ resubmits, and manual replays.</li>
+        </ul>
+        <div class="callout"><b>Duplicate detection</b> (<code>RequiresDuplicateDetection</code>, set at entity creation) drops messages whose <b>MessageId</b> was seen within the time window (default 10 min). It only handles <b>producer-side</b> resends. Consumers still see redeliveries.</div>
+      </div>
+      <div>
+        <h3>Making the consumer idempotent</h3>
+<pre class="hl">// Inbox table with MessageId as the PRIMARY KEY, written in the same DB transaction
+await using var tx = await db.Database.BeginTransactionAsync(ct);
+try
+{
+    db.Inbox.Add(new InboxRow(messageId, DateTime.UtcNow));
+    await db.SaveChangesAsync(ct);            // throws a unique violation if already processed
+}
+catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+{
+    log.LogInformation("Duplicate {MessageId}, skipping", messageId);
+    return;                                    // caller completes the message
+}
+await ChargeAsync(cmd, ct);                    // the business change
+await db.SaveChangesAsync(ct);
+await tx.CommitAsync(ct);
+// For external side effects (payment gateway), pass messageId as the gateway's idempotency key too.</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="outbox">
+    <h2>9. Transactions &amp; the transactional outbox</h2>
+    <p class="lead">"Save the order AND publish OrderPlaced" can't be one distributed transaction across SQL and Service Bus. The <b>outbox</b> makes it reliable.</p>
+    <figure class="fig">
+      <svg viewBox="0 0 720 210" width="100%" role="img" aria-label="Outbox pattern: API writes order and outbox row in one transaction; relay publishes to Service Bus; consumer dedupes with inbox">
+        <defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#0284c7"/></marker></defs>
+        <g font-size="11.5">
+          <rect x="0" y="70" width="100" height="50" rx="8" fill="#e2e8f0" stroke="#94a3b8"/><text x="50" y="92" text-anchor="middle" font-weight="700" style="fill:#1e293b">Orders API</text><text x="50" y="108" text-anchor="middle" font-size="10" style="fill:#475569">POST /orders</text>
+          <rect x="135" y="30" width="190" height="130" rx="10" fill="#fef3c7" stroke="#d97706" stroke-width="2"/><text x="230" y="50" text-anchor="middle" font-weight="700" style="fill:#78350f">SQL: ONE transaction</text>
+          <rect x="150" y="62" width="160" height="32" rx="6" fill="#fff" stroke="#d97706"/><text x="230" y="83" text-anchor="middle" style="fill:#1e293b">INSERT Orders</text>
+          <rect x="150" y="102" width="160" height="32" rx="6" fill="#fff" stroke="#d97706"/><text x="230" y="123" text-anchor="middle" style="fill:#1e293b">INSERT Outbox (OrderPlaced)</text>
+          <text x="230" y="152" text-anchor="middle" font-size="10" style="fill:#78350f">both commit, or neither</text>
+          <rect x="360" y="100" width="120" height="50" rx="8" fill="#e0f2fe" stroke="#0284c7"/><text x="420" y="121" text-anchor="middle" font-weight="700" style="fill:#1e293b">Outbox relay</text><text x="420" y="137" text-anchor="middle" font-size="10" style="fill:#475569">poll → send → mark sent</text>
+          <rect x="515" y="100" width="95" height="50" rx="8" fill="#ede9fe" stroke="#7c3aed"/><text x="562" y="121" text-anchor="middle" font-weight="700" style="fill:#1e293b">Service Bus</text><text x="562" y="137" text-anchor="middle" font-size="10" style="fill:#475569">dup detection</text>
+          <rect x="635" y="100" width="85" height="50" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="677" y="121" text-anchor="middle" font-weight="700" style="fill:#1e293b">Consumer</text><text x="677" y="137" text-anchor="middle" font-size="10" style="fill:#475569">inbox dedupe</text>
+          <text x="360" y="182" font-size="10.5" style="fill:#64748b">The relay may send twice (crash after send, before "mark sent"), so the MessageId stays stable</text>
+          <text x="360" y="197" font-size="10.5" style="fill:#64748b">and duplicate detection plus the consumer inbox absorb it. The result is effectively-once.</text>
+        </g>
+        <g stroke="#0284c7" stroke-width="2" fill="none" marker-end="url(#a3)"><path class="dash" d="M100 95 H133"/><path class="dash" d="M310 118 C335 118 340 125 358 125"/><path class="dash" d="M480 125 H513"/><path class="dash" d="M610 125 H633"/></g>
+      </svg>
+    </figure>
+    <ul>
+      <li><b>Without an outbox:</b> commit the DB and then crash before publishing, and the event is lost forever. Publish first and then fail to commit, and you've announced an order that doesn't exist.</li>
+      <li><b>Relay options:</b> a BackgroundService polling the Outbox table (<code>WHERE SentAt IS NULL ORDER BY Id</code>, in batches), CDC, or libraries such as MassTransit or NServiceBus, which have built-in outbox and inbox support.</li>
+      <li><b>Service Bus transactions</b> cover operations <b>within the same namespace</b> only: receive + send + complete atomically, which is useful for "consume one message, emit another" handlers. They can't include your database.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="features">
+    <h2>10. TTL, scheduling, deferral, auto-forwarding</h2>
+<pre class="hl">// Entity settings (Bicep) you should choose deliberately
+resource payments 'Microsoft.ServiceBus/namespaces/queues@2022-10-01-preview' = {
+  name: 'payments'
+  parent: sbNamespace
+  properties: {
+    lockDuration: 'PT1M'                          // ≥ normal handler time; renewal covers long tails
+    maxDeliveryCount: 10
+    defaultMessageTimeToLive: 'P7D'
+    deadLetteringOnMessageExpiration: true        // expired → DLQ instead of silent delete
+    requiresDuplicateDetection: true              // creation-time only (can't change later)
+    duplicateDetectionHistoryTimeWindow: 'PT30M'
+    requiresSession: false                        // creation-time only
+    enablePartitioning: false
+  }
+}</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Feature</th><th>Use case</th></tr>
+      <tr><td><code>ScheduleMessageAsync</code> / <code>ScheduledEnqueueTime</code></td><td>Delayed retries, reminders ("cancel the order if unpaid after 30 min"). Cancel with <code>CancelScheduledMessageAsync</code>.</td></tr>
+      <tr><td><code>TimeToLive</code></td><td>Messages that are useless when late (price quotes, OTPs)</td></tr>
+      <tr><td>Deferral</td><td>Park a message until a prerequisite arrives; keep its sequence number in state</td></tr>
+      <tr><td>Auto-forwarding</td><td>Chain a subscription to a queue (fan-in), or a DLQ to a central "errors" queue</td></tr>
+      <tr><td>Claim-check pattern</td><td>Large payloads: store them in Blob storage and send only a reference</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="scale">
+    <h2>11. Throughput &amp; scaling on AKS</h2>
+    <ul>
+      <li><b>Concurrency = pods × <code>MaxConcurrentCalls</code></b> (or sessions × calls per session). The default is 1 per processor, a classic "why is it so slow?" cause.</li>
+      <li><b>Prefetch</b> pulls messages into a local buffer, and <b>their locks start ticking while they sit there</b>. If prefetch is much larger than what you process within the lock duration, messages expire in the buffer, get redelivered, and DeliveryCount climbs, eventually leading to false dead-letters. Keep it at 0 or small, roughly 1–2× MaxConcurrentCalls for fast handlers.</li>
+      <li><b>Scale on queue length</b> with KEDA's <code>azure-servicebus</code> scaler (target active messages per replica). Unlike Event Hubs, there's <b>no partition cap</b>: more pods means more competing consumers.</li>
+      <li><b>Downstream is the real limit</b>: 50 pods × 16 calls = 800 concurrent DB writes. Size your concurrency for the database, not the queue.</li>
+      <li><b>Premium tier</b> gives dedicated messaging units, predictable latency, VNet/private endpoints, large messages, and geo-replication. Standard is shared and can be throttled.</li>
+    </ul>
+<pre class="yml">apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: { name: payments-worker }
+spec:
+  scaleTargetRef: { name: payments-worker }
+  minReplicaCount: 2
+  maxReplicaCount: 20                 # bounded by what the downstream DB can take
+  triggers:
+    - type: azure-servicebus
+      metadata:
+        namespace: contoso-prod
+        queueName: payments
+        messageCount: "100"           # target active messages per replica
+      authenticationRef: { name: keda-workload-identity }</pre>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="obs">
+    <h2>12. Observability</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Signal</th><th>Source</th><th>Alert when</th></tr>
+      <tr><td><b>Active messages</b> (backlog)</td><td>Azure Monitor metric <code>ActiveMessages</code> per entity</td><td>Growing for 15+ minutes</td></tr>
+      <tr><td><b>Dead-lettered messages</b></td><td><code>DeadletteredMessages</code></td><td><b>&gt; 0</b>. Every DLQ message is a business transaction that didn't happen.</td></tr>
+      <tr><td><b>Oldest message age</b> / queue wait time</td><td>Custom histogram: <code>now − EnqueuedTime</code> at receive</td><td>p95 above your SLA</td></tr>
+      <tr><td>Processing duration, success/failure, retries</td><td>Custom metrics (Meter)</td><td>Failure rate spikes; duration close to the lock duration</td></tr>
+      <tr><td>DeliveryCount distribution</td><td>Log or metric at receive</td><td>Many messages with DeliveryCount &gt; 1, meaning lock expiries or crashes</td></tr>
+      <tr><td>Lock-lost errors</td><td><code>ProcessErrorAsync</code> / exceptions with <code>MessageLockLost</code></td><td>Any sustained rate</td></tr>
+      <tr><td>Server errors, throttling</td><td><code>ServerErrors</code>, <code>ThrottledRequests</code></td><td>&gt; 0 sustained</td></tr>
+      <tr><td>Scheduled messages</td><td><code>ScheduledMessages</code></td><td>Unexpected growth (a retry storm in progress)</td></tr>
+    </table></div>
+    <p><b>Tracing:</b> the SDK propagates W3C trace context through the message (<code>Diagnostic-Id</code> / <code>traceparent</code> application properties), so with OpenTelemetry (<code>AddSource("Azure.Messaging.ServiceBus.*")</code>; still behind the <code>Azure.Experimental.EnableActivitySource</code> switch) one trace spans API → send → receive → DB. Log <code>MessageId</code>, <code>CorrelationId</code>, <code>DeliveryCount</code> and the business id on every line.</p>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="incidents">
+    <h2>13. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>Customers charged twice</td><td>The handler took 70 s against a 60 s lock with no renewal. The lock expired, a second pod processed the same message, and the first one's Complete failed with LockLost.</td><td>Lock renewal (<code>MaxAutoLockRenewalDuration</code>), shorter handlers, and an idempotency key at the payment gateway</td></tr>
+      <tr><td>The DLQ quietly grew to 40,000 messages</td><td>No alert on <code>DeadletteredMessages</code>; a schema change made every message fail deserialization</td><td>DLQ alert, contract tests, a resubmit tool</td></tr>
+      <tr><td>Healthy messages dead-lettered with MaxDeliveryCountExceeded</td><td><code>PrefetchCount = 500</code> with slow handlers, so locks expired inside the prefetch buffer</td><td>Prefetch 0 or small; scale out instead</td></tr>
+      <tr><td>Throughput stuck at about 5 msg/s with 10 pods</td><td><code>MaxConcurrentCalls</code> left at its default of 1 and a 200 ms handler</td><td>Raise concurrency; measure DB limits</td></tr>
+      <tr><td>A DB outage dead-lettered thousands of good messages in 2 minutes</td><td>Immediate abandon-and-retry (10 deliveries in seconds)</td><td>A circuit breaker that pauses the processor; scheduled backoff retries</td></tr>
+      <tr><td>"OrderShipped" processed before "OrderCreated"</td><td>Competing consumers with concurrency, so there's no ordering</td><td>Sessions keyed by OrderId, or handlers that tolerate out-of-order messages (versioning, deferral)</td></tr>
+      <tr><td>Messages "disappear" from a topic</td><td>No subscription matched the filter after a property was renamed, or the TTL expired without dead-lettering</td><td>A catch-all audit subscription; <code>DeadLetteringOnMessageExpiration</code></td></tr>
+      <tr><td>Latency spikes and connection errors under load</td><td>A new <code>ServiceBusClient</code> per request</td><td>A singleton client via <code>AddAzureClients</code></td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 14 ============ -->
+  <section id="qa">
+    <h2>14. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>PeekLock vs ReceiveAndDelete?</summary>PeekLock locks the message and requires an explicit settlement (complete, abandon, dead-letter or defer). If the consumer crashes, the lock expires and the message is redelivered, giving at-least-once delivery. ReceiveAndDelete removes the message on receive, giving at-most-once: faster, but a crash loses the message.</details>
+    <details><summary>How does a message end up in the DLQ?</summary>DeliveryCount exceeds MaxDeliveryCount (repeated abandons or lock expiries); the code explicitly dead-letters it; the TTL expires with dead-lettering on expiration enabled; or a subscription filter or forwarding error occurs. DLQ messages stay until someone processes them.</details>
+    <details><summary>How do you implement retry with backoff in Service Bus?</summary>Abandon redelivers immediately, so it gives no backoff. For short blips, retry in-process with Polly. For longer delays, clone the message with an incremented attempt property, schedule it with <code>ScheduledEnqueueTime</code>, and complete the original (atomically via a transaction if needed). After N attempts, dead-letter it. During outages, use a circuit breaker to pause the processor.</details>
+    <details><summary>How do you guarantee ordering?</summary>Use sessions: set SessionId to the entity key, and use a session processor with MaxConcurrentCallsPerSession = 1. Each session is locked to a single receiver and processed FIFO, while different sessions are processed in parallel. Without sessions, competing consumers and concurrency mean there's no ordering guarantee.</details>
+    <details><summary>Does duplicate detection give you exactly-once?</summary>No. It drops producer-side resends with the same MessageId inside the time window. Consumers can still receive a message more than once (lock expiry, crash before complete). Exactly-once <i>effects</i> need idempotent consumers: an inbox table, upserts, or idempotency keys.</details>
+    <details><summary>How do you reliably publish an event after saving to the DB?</summary>Use the transactional outbox: write the business data and an outbox record in the same DB transaction, and have a relay publish the outbox records to Service Bus with a stable MessageId and mark them sent. The relay may publish twice, so duplicate detection and consumer idempotency handle that.</details>
+    <details><summary>What happens if processing takes longer than the lock duration?</summary>The lock expires, the message becomes visible again, and another consumer may process it at the same time. The original consumer's Complete then fails with MessageLockLost. Prevent it with lock renewal (MaxAutoLockRenewalDuration), shorter processing, and idempotency as a safety net.</details>
+    <details><summary>What's the risk of a high PrefetchCount?</summary>Prefetched messages are already locked, and their lock time runs while they wait in the local buffer. If they aren't processed before the lock expires, they're redelivered and their delivery count increases. That can cause duplicates and even false dead-lettering. Use 0 or a small prefetch and scale consumers instead.</details>
+    <details><summary>Queue vs topic: when to use each?</summary>A queue is for point-to-point commands where exactly one service should act ("charge card"). A topic is for publish/subscribe events where several independent services react ("order placed" → billing, shipping, analytics), each with its own subscription, filters, backlog and DLQ.</details>
+    <details><summary>A downstream DB is down for 30 minutes. What should your consumer do?</summary>Not dead-letter everything. Detect it with a circuit breaker, stop or pause the processor, and let messages wait safely in the queue (TTL permitting). Alert on backlog. When the circuit half-opens and succeeds, resume. Messages already in flight retry via scheduled backoff.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · Azure · Service Bus in depth</footer>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const LOCK_MS = 6000;
+  let st, lockTimer = null, schedTimer = null, slow = null;
+  function reset() {
+    clearInterval(lockTimer); clearTimeout(schedTimer); clearTimeout(slow);
+    st = { status: 'active', dc: 0, max: +$('l-max').value, lockLeft: 0, attempt: 0, seq: 1001 };
+    $('l-log').innerHTML = '';
+    log('t', 'Message 7f3a enqueued (SequenceNumber ' + st.seq + ', DeliveryCount 0)');
+    render();
+  }
+  function log(cls, text) {
+    const d = document.createElement('div'); const t = new Date().toLocaleTimeString();
+    d.innerHTML = '<span class="t">' + t + '</span> <span class="' + cls + '">' + text + '</span>';
+    $('l-log').appendChild(d); $('l-log').scrollTop = $('l-log').scrollHeight;
+  }
+  function note(html) { $('l-note').innerHTML = html; }
+  function render() {
+    document.querySelectorAll('.stt').forEach(e => e.classList.toggle('on', e.dataset.s === st.status));
+    let pips = '<span style="margin-right:6px">DeliveryCount:</span>';
+    for (let i = 1; i <= st.max; i++) pips += '<span class="pip ' + (i <= st.dc ? 'used' : '') + '">' + i + '</span>';
+    if (st.dc > st.max) pips += '<span class="pip over">' + st.dc + '</span>';
+    pips += '<span class="muted" style="margin-left:8px">max ' + st.max + (st.attempt ? ' · app retry-attempt ' + st.attempt : '') + '</span>';
+    $('l-pips').innerHTML = pips;
+    const locked = st.status === 'locked';
+    ['b-complete', 'b-abandon', 'b-renew', 'b-dlq', 'b-defer', 'b-sched', 'b-slow'].forEach(id => $(id).disabled = !locked);
+    $('b-recv').disabled = !(st.status === 'active' || st.status === 'deferred');
+    $('b-recv').textContent = st.status === 'deferred' ? '📥 ReceiveDeferredMessage(seq)' : '📥 Receive (PeekLock)';
+    $('l-bar').style.width = (locked ? st.lockLeft / LOCK_MS * 100 : 0) + '%';
+    $('l-lockt').textContent = locked ? 'lock expires in ' + (st.lockLeft / 1000).toFixed(1) + 's (LockDuration, shortened for the demo)' : 'lock: –';
+  }
+  function startLock() {
+    clearInterval(lockTimer); st.lockLeft = LOCK_MS;
+    lockTimer = setInterval(() => {
+      st.lockLeft -= 100;
+      if (st.lockLeft <= 0) { clearInterval(lockTimer); release('Lock EXPIRED (no settlement, no renewal)', 'y2'); return; }
+      render();
+    }, 100);
+  }
+  function release(reason, cls) {
+    clearInterval(lockTimer); clearTimeout(slow);
+    if (st.dc >= st.max) {
+      st.status = 'dlq';
+      log('r', reason + ' → DeliveryCount ' + st.dc + ' reached MaxDeliveryCount ' + st.max + ' → DEAD-LETTERED (MaxDeliveryCountExceeded)');
+      note('☠ The broker moved the message to <code>payments/$deadletterqueue</code>. It will sit there <b>forever</b> until a DLQ tool or a person handles it. Alert on <code>DeadletteredMessages &gt; 0</code>.');
+    } else {
+      st.status = 'active';
+      log('y2', reason + ' → back to Active, available immediately (no backoff!)');
+      note('🔁 The message is visible again <b>right away</b>. The next receive increments DeliveryCount. With a downstream outage, this burns through MaxDeliveryCount in seconds. Use a scheduled retry or a circuit breaker instead.');
+    }
+    render();
+  }
+  $('b-recv').onclick = () => {
+    if (st.status === 'deferred') log('p', 'ReceiveDeferredMessageAsync(' + st.seq + ') → locked again');
+    st.dc++; st.status = 'locked';
+    log('g', 'Received by pod-2 (DeliveryCount = ' + st.dc + ') → LOCKED');
+    note('🔒 Only this consumer can settle the message now. Other consumers can\'t see it until the lock is settled or expires.');
+    startLock(); render();
+  };
+  $('b-complete').onclick = () => {
+    clearInterval(lockTimer); clearTimeout(slow); st.status = 'completed';
+    log('g', 'CompleteMessageAsync → message deleted ✔');
+    note('✅ Done. Remember that the side effect (DB write, card charge) happened <b>before</b> Complete. If the pod had crashed between the two, the message would be redelivered, which is why handlers must be idempotent.');
+    render();
+  };
+  $('b-abandon').onclick = () => release('AbandonMessageAsync (handler threw)', 'y2');
+  $('b-renew').onclick = () => { startLock(); log('t', 'RenewMessageLockAsync → lock extended (the processor does this automatically up to MaxAutoLockRenewalDuration)'); render(); };
+  $('b-dlq').onclick = () => {
+    clearInterval(lockTimer); clearTimeout(slow); st.status = 'dlq';
+    log('r', 'DeadLetterMessageAsync(reason: "ValidationFailed", description: "amount < 0") → DLQ');
+    note('☠ Explicit dead-letter: the right move for <b>poison</b> messages. Retrying would never succeed. The reason and description stay on the message for investigation.');
+    render();
+  };
+  $('b-defer').onclick = () => {
+    clearInterval(lockTimer); clearTimeout(slow); st.status = 'deferred';
+    log('p', 'DeferMessageAsync → set aside; only receivable by SequenceNumber ' + st.seq);
+    note('⏸ Deferred messages are invisible to normal receives. You <b>must</b> store the sequence number (e.g. in session state) or the message is effectively lost until its TTL.');
+    render();
+  };
+  $('b-sched').onclick = () => {
+    clearInterval(lockTimer); clearTimeout(slow);
+    st.attempt++; const delay = 30 * Math.pow(2, st.attempt - 1);
+    log('t', 'Clone sent with ScheduledEnqueueTime = now + ' + delay + 's, retry-attempt = ' + st.attempt);
+    log('g', 'Original CompleteMessageAsync ✔');
+    st.status = 'scheduled'; st.dc = 0; st.seq++;
+    note('⏰ Backoff the right way: a <b>new</b> message (so the broker\'s DeliveryCount restarts), with <b>your own</b> attempt counter in the application properties. Dead-letter it yourself after N attempts. (The demo compresses ' + delay + 's into 3s.)');
+    render();
+    schedTimer = setTimeout(() => { st.status = 'active'; log('t', 'Scheduled time reached → clone is Active (SequenceNumber ' + st.seq + ')'); render(); }, 3000);
+  };
+  $('b-slow').onclick = () => {
+    log('y2', 'Handler still running… (DB call is slow, and auto lock renewal is off)');
+    note('🐢 Watch the lock bar. When it hits zero the message becomes Active again and <b>another pod can pick it up while this one is still working</b>. That\'s how double processing happens. This pod\'s later Complete fails with <code>MessageLockLost</code>.');
+  };
+  $('l-reset').onclick = reset; $('l-max').onchange = reset;
+  reset();
+})();
+</script>
+</body>
+</html>

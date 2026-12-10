@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Azure SQL vs Cosmos DB: Tiers, Request Units, Partition Keys, Consistency (and RDS / DynamoDB)</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #7c3aed; --c-soft: #ede9fe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #2e1065; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .bars { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+  .bar { display: grid; grid-template-columns: 150px 1fr 110px; gap: 8px; align-items: center; font-size: .84rem; }
+  .bar .track { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; height: 18px; overflow: hidden; }
+  .bar .fill { height: 100%; background: var(--c); }
+  .bar .fill.no { background: repeating-linear-gradient(45deg, var(--border), var(--border) 6px, transparent 6px, transparent 12px); }
+  .bar b { font-family: Consolas, monospace; text-align: right; }
+  .parts { display: flex; gap: 4px; flex-wrap: wrap; margin: 10px 0; }
+  .pp { width: 64px; border: 1px solid var(--border); border-radius: 8px; padding: 4px; font-size: .7rem; text-align: center; background: var(--bg); }
+  .pp .g { height: 60px; display: flex; align-items: flex-end; border-radius: 4px; background: var(--card); overflow: hidden; }
+  .pp .g i { display: block; width: 100%; background: var(--ok); }
+  .pp.hot .g i { background: var(--bad); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } .bar { grid-template-columns: 100px 1fr 90px; } }
+</style>
+</head>
+<body style="--accent:#7c3aed">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure Cloud topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🌌 Azure SQL vs Cosmos DB</h1>
+    <p>Part 5 of the Azure &amp; AWS Cloud series. Choosing a database service, Azure SQL purchasing models and tiers, high availability and failover groups, the Cosmos DB resource model, request units and capacity modes, partition key design, the five consistency levels, change feed patterns, and the RDS / Aurora / DynamoDB equivalents. With a request unit cost simulator and a partition key simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#choose">1. Choosing a database</a>
+    <a href="#sql">2. Azure SQL in practice</a>
+    <a href="#cosmos">3. Cosmos DB resource model</a>
+    <a href="#ru">4. Request units &amp; capacity modes</a>
+    <a href="#rusim">5. RU cost simulator ▶</a>
+    <a href="#pk">6. Partition key design</a>
+    <a href="#pksim">7. Partition key simulator ▶</a>
+    <a href="#consistency">8. Consistency levels</a>
+    <a href="#patterns">9. Change feed &amp; patterns</a>
+    <a href="#aws">10. The AWS side</a>
+    <a href="#qa">11. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="choose">
+    <h2>1. Choosing a database</h2>
+    <p>Start from the data and the queries, not the product. Relational data with joins, constraints and ad-hoc reporting belongs in a relational engine. A very high volume of key-based reads and writes, global distribution or a schema that changes per document points to Cosmos DB. Many systems use both, with the change feed or CDC moving data between them.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Service</th><th>Model</th><th>Good for</th><th>Watch out for</th></tr>
+      <tr><td>Azure SQL Database</td><td>Managed SQL Server engine, single DB or elastic pool</td><td>OLTP with joins, transactions, EF Core, reporting</td><td>Scale-up limits per database; cross-database queries are limited</td></tr>
+      <tr><td>Azure SQL Managed Instance</td><td>Almost full SQL Server instance in your VNet</td><td>Lift-and-shift: SQL Agent, cross-DB queries, CLR, Service Broker</td><td>Slow provisioning, VNet-only, higher cost</td></tr>
+      <tr><td>Azure Database for PostgreSQL (Flexible Server)</td><td>Managed PostgreSQL</td><td>Open-source stack, JSONB, extensions (pgvector, PostGIS)</td><td>Horizontal scale needs elastic clusters (Citus)</td></tr>
+      <tr><td>Cosmos DB (NoSQL API)</td><td>Partitioned JSON documents, single-digit ms, SLA on latency</td><td>Very high throughput key access, global apps, IoT, catalogs, sessions</td><td>Bad partition key, cross-partition queries, RU cost of large documents</td></tr>
+      <tr><td>Cosmos DB for PostgreSQL / MongoDB vCore</td><td>Distributed Postgres / Mongo-compatible</td><td>Existing Postgres or Mongo skills at scale</td><td>Different pricing and limits from the RU-based NoSQL API</td></tr>
+      <tr><td>Azure Cache for Redis / Managed Redis</td><td>In-memory key/value</td><td>Cache, sessions, rate limits, leaderboards</td><td>Not the system of record</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="sql">
+    <h2>2. Azure SQL in practice</h2>
+    <h3>Purchasing models and tiers</h3>
+    <ul>
+      <li><b>DTU</b> (Basic, Standard, Premium) bundles CPU, IO and memory into one number. Simple, but you can’t scale them separately. Fine for small apps.</li>
+      <li><b>vCore</b> lets you choose cores and memory, use Azure Hybrid Benefit for existing licences and reserved capacity. Tiers:
+        <ul>
+          <li><b>General Purpose</b>: compute separate from remote premium storage; failover is a few tens of seconds; the default choice.</li>
+          <li><b>Business Critical</b>: local SSD with an Always On availability group of 4 replicas, low IO latency, a free readable secondary (<code>ApplicationIntent=ReadOnly</code>), fast failover.</li>
+          <li><b>Hyperscale</b>: page servers and log service, up to 128 TB, fast scale-up, named replicas for read scale-out, near-instant backups. Now the usual choice for large or growing databases.</li>
+        </ul></li>
+      <li><b>Serverless</b> compute (General Purpose and Hyperscale): auto-scales vCores between a min and max and can <b>auto-pause</b> when idle. Ideal for dev/test and spiky, idle-most-of-the-day workloads; the first connection after a pause takes a while to resume.</li>
+      <li><b>Elastic pools</b>: many databases share a pool of vCores. The classic answer for database-per-tenant SaaS where each tenant peaks at different times.</li>
+    </ul>
+    <h3>High availability and disaster recovery</h3>
+    <ul>
+      <li>Zone redundancy spreads replicas across availability zones in the region.</li>
+      <li><b>Active geo-replication</b>: up to 4 readable secondaries in other regions, per database.</li>
+      <li><b>Failover groups</b>: replicate a group of databases and give you stable listener endpoints (<code>myapp-fg.database.windows.net</code> for read-write and <code>myapp-fg.secondary.database.windows.net</code> for read-only), so connection strings don’t change after a failover. Asynchronous: expect an RPO of seconds.</li>
+      <li>Automatic backups with point-in-time restore (1–35 days) and long-term retention up to 10 years.</li>
+    </ul>
+<pre><span class="kw">// Passwordless + resilient connection from .NET</span>
+"Server=tcp:myapp-fg.database.windows.net;Database=orders;Authentication=Active Directory Default;Encrypt=True"
+
+services.AddDbContext&lt;OrdersDb&gt;(o =&gt; o.UseSqlServer(cs, sql =&gt;
+    sql.EnableRetryOnFailure(maxRetryCount: 6, maxRetryDelay: TimeSpan.FromSeconds(30), errorNumbersToAdd: null)));</pre>
+    <p>Transient errors (failovers, reconfigurations, throttling: 40613, 40501, 49918…) are a normal part of a cloud database. Retry with backoff, keep transactions short, and use the failover group listener plus Entra authentication with a managed identity instead of SQL logins.</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="cosmos">
+    <h2>3. Cosmos DB resource model</h2>
+    <p>An <b>account</b> (endpoint, regions, consistency default, API) contains <b>databases</b>, which contain <b>containers</b>, which hold <b>items</b> (JSON documents up to 2 MB). Every container has a <b>partition key</b> path, for example <code>/tenantId</code>.</p>
+    <ul>
+      <li>A <b>logical partition</b> is all the items with the same partition key value. It can hold at most <b>20 GB</b>, and a single logical partition is served by one physical partition, so its throughput is capped by that partition.</li>
+      <li>A <b>physical partition</b> is the unit of storage and compute that Cosmos manages for you: up to about <b>10,000 RU/s</b> and <b>50 GB</b>. It holds many logical partitions, and Cosmos splits physical partitions as throughput or storage grows.</li>
+      <li>Provisioned throughput is divided <b>evenly across physical partitions</b>. 30,000 RU/s on 3 partitions means 10,000 RU/s each, no matter how traffic is spread. A hot partition gets 429s while the others sit idle.</li>
+      <li>Transactions (stored procedures, the transactional batch API) only work within one logical partition.</li>
+    </ul>
+<pre>var client = new CosmosClient(endpoint, new DefaultAzureCredential(), new CosmosClientOptions {
+    ApplicationPreferredRegions = new[] { "West Europe", "North Europe" },   <span class="kw">// read from the nearest region</span>
+    AllowBulkExecution = false });                                         <span class="kw">// singleton; reuse it</span>
+var orders = client.GetContainer("shop", "orders");
+
+<span class="kw">// point read: id + partition key, the cheapest operation (1 RU for 1 KB)</span>
+var r = await orders.ReadItemAsync&lt;Order&gt;(orderId, new PartitionKey(tenantId));
+Console.WriteLine(r.RequestCharge);
+
+<span class="kw">// query scoped to a partition: no fan-out</span>
+var q = orders.GetItemQueryIterator&lt;Order&gt;(
+    new QueryDefinition("SELECT * FROM o WHERE o.status = @s").WithParameter("@s", "open"),
+    requestOptions: new QueryRequestOptions { PartitionKey = new PartitionKey(tenantId) });</pre>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="ru">
+    <h2>4. Request units &amp; capacity modes</h2>
+    <p>A <b>request unit (RU)</b> is a normalized cost of CPU, memory and IO. Reading a 1 KB item by id and partition key costs 1 RU. Every response tells you its charge in the <code>x-ms-request-charge</code> header (<code>RequestCharge</code> in the SDK), so measure your real operations rather than guessing.</p>
+    <ul>
+      <li>Writes cost roughly 5× a read of the same size, more with many indexed properties. Exclude paths you never filter on from the indexing policy.</li>
+      <li>Cost grows with item size: keep documents small and don’t embed unbounded arrays.</li>
+      <li>Queries cost more than point reads, and cross-partition queries pay on every partition they visit.</li>
+      <li>Strong and bounded staleness consistency make reads cost <b>twice</b> as much.</li>
+      <li>Throughput above the provisioned RU/s returns <b>429 Too Many Requests</b> with a <code>x-ms-retry-after-ms</code> header. The SDK retries automatically (9 times by default); sustained 429s mean you need more RU/s or a better partition key.</li>
+    </ul>
+    <div class="tablewrap"><table>
+      <tr><th>Mode</th><th>How it bills</th><th>Use when</th></tr>
+      <tr><td>Provisioned (manual)</td><td>Fixed RU/s per hour, minimum 400</td><td>Steady, predictable traffic</td></tr>
+      <tr><td>Autoscale</td><td>Scales between 10% and 100% of a max RU/s; bills the highest RU/s reached each hour at 1.5× the manual rate</td><td>Variable traffic with peaks; most production containers</td></tr>
+      <tr><td>Serverless</td><td>Pay per RU consumed, no provisioning</td><td>Dev/test, low or intermittent traffic; single region, burst-limited</td></tr>
+    </table></div>
+    <p>Throughput can be set on a container or shared at the database level by many small containers. Reserved capacity (1 or 3 years) discounts provisioned throughput substantially.</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="rusim">
+    <h2>5. RU cost simulator ▶</h2>
+    <p class="lead">Describe the workload. The simulator estimates RU per operation, the RU/s you need at average and at peak, and the monthly cost in each capacity mode. Formulas and prices are rough approximations for learning: always confirm with real request charges and the pricing calculator.</p>
+    <div class="form">
+      <label><span>Point reads per second <b id="ru-rv"></b></span><input type="range" id="ru-r" min="0" max="20000" step="50" value="800"></label>
+      <label><span>Writes per second <b id="ru-wv"></b></span><input type="range" id="ru-w" min="0" max="5000" step="10" value="150"></label>
+      <label><span>Queries per second <b id="ru-qv"></b></span><input type="range" id="ru-q" min="0" max="2000" step="5" value="40"></label>
+      <label><span>Item size <b id="ru-sv"></b></span><input type="range" id="ru-s" min="1" max="100" step="1" value="2"></label>
+      <label><span>Peak traffic vs average <b id="ru-pv"></b></span><input type="range" id="ru-p" min="1" max="10" step="0.5" value="3"></label>
+      <label><span>Peak hours per day <b id="ru-hv"></b></span><input type="range" id="ru-h" min="1" max="24" step="1" value="4"></label>
+      <label><span>Indexing</span><select id="ru-i"><option value="all">Index everything (default)</option><option value="selective">Selected paths only</option><option value="none">No indexing (key lookups only)</option></select></label>
+      <label><span>Consistency</span><select id="ru-c"><option value="strong">Strong</option><option value="bounded">Bounded staleness</option><option value="session" selected>Session</option><option value="prefix">Consistent prefix</option><option value="eventual">Eventual</option></select></label>
+      <label><span>Regions</span><select id="ru-g"><option value="1">1 region</option><option value="2">2 regions</option><option value="3">3 regions</option></select></label>
+      <label><span>Writes accepted in</span><select id="ru-m"><option value="single">One region</option><option value="multi">Every region (multi-region writes)</option></select></label>
+      <label><span>Stored data <b id="ru-dv"></b></span><input type="range" id="ru-d" min="1" max="5000" step="1" value="200"></label>
+    </div>
+    <div class="kpis" id="ru-kpis"></div>
+    <div class="bars" id="ru-bars"></div>
+    <div class="callout info" id="ru-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="pk">
+    <h2>6. Partition key design</h2>
+    <p>The partition key is the most important Cosmos DB decision, and you can’t change it on an existing container (you copy the data into a new container, for example with the change feed or container copy jobs). A good key:</p>
+    <ol>
+      <li>Has <b>high cardinality</b>: many distinct values, so data and traffic spread across physical partitions.</li>
+      <li>Spreads <b>requests evenly</b>: no single value takes a large share of reads or writes at any moment.</li>
+      <li>Appears in the <b>filters of your most frequent queries</b>, so they hit one partition.</li>
+      <li>Keeps every logical partition <b>under 20 GB</b>, forever.</li>
+    </ol>
+    <div class="tablewrap"><table>
+      <tr><th>Key</th><th>Typical outcome</th></tr>
+      <tr><td><code>/id</code> or <code>/orderId</code></td><td>Perfect spread, but every query by customer or tenant fans out to all partitions</td></tr>
+      <tr><td><code>/tenantId</code></td><td>Queries are single-partition, but one big tenant becomes a hot partition and may hit the 20 GB limit</td></tr>
+      <tr><td><code>/date</code></td><td>Every write today goes to one partition: a classic hot spot</td></tr>
+      <tr><td>Hierarchical <code>/tenantId/userId</code> (or a synthetic <code>tenantId-bucket</code>)</td><td>Big tenants spread across partitions, tenant queries go only to the partitions that tenant uses</td></tr>
+    </table></div>
+    <p><b>Hierarchical partition keys</b> (up to 3 levels) are the modern answer to the large-tenant problem: the 20 GB limit applies to the full key path, and a query on the first level is routed only to the relevant partitions.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="pksim">
+    <h2>7. Partition key simulator ▶</h2>
+    <p class="lead">A multi-tenant orders container. One tenant is much bigger than the rest. Choose a key and see how throughput, storage and queries land on physical partitions.</p>
+    <div class="form">
+      <label><span>Partition key</span><select id="pk-k"><option value="tenant">/tenantId</option><option value="order">/orderId</option><option value="date">/orderDate (yyyy-MM-dd)</option><option value="hier">/tenantId/orderId (hierarchical)</option></select></label>
+      <label><span>Provisioned RU/s <b id="pk-ruv"></b></span><input type="range" id="pk-ru" min="400" max="100000" step="400" value="40000"></label>
+      <label><span>Stored data <b id="pk-dv"></b></span><input type="range" id="pk-d" min="1" max="2000" step="1" value="120"></label>
+      <label><span>Tenants <b id="pk-tv"></b></span><input type="range" id="pk-t" min="2" max="5000" step="1" value="300"></label>
+      <label><span>Biggest tenant’s share <b id="pk-bv"></b></span><input type="range" id="pk-b" min="0" max="80" step="1" value="30"></label>
+      <label><span>Share of traffic that is writes <b id="pk-wv"></b></span><input type="range" id="pk-w" min="0" max="100" step="5" value="40"></label>
+    </div>
+    <div class="parts" id="pk-parts"></div>
+    <div class="kpis" id="pk-kpis"></div>
+    <div class="callout info" id="pk-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="consistency">
+    <h2>8. Consistency levels</h2>
+    <p>Cosmos DB offers five levels, from strongest to weakest. The account sets the default; a request can only relax it. With one region, only strong vs the rest really matters for latency; the differences grow with distance between regions.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Level</th><th>Guarantee for readers</th><th>Cost</th><th>Typical use</th></tr>
+      <tr><td><b>Strong</b></td><td>Linearizable: always the latest committed write</td><td>2× read RU, write latency includes other regions; not with multi-region writes</td><td>Balances, inventory reservation (in one region or nearby regions)</td></tr>
+      <tr><td><b>Bounded staleness</b></td><td>At most K versions or T seconds behind, in order</td><td>2× read RU</td><td>Global apps needing a known lag bound</td></tr>
+      <tr><td><b>Session</b> (default)</td><td>Read-your-own-writes, monotonic reads within a session token</td><td>1×</td><td>Most apps: a user sees their own changes</td></tr>
+      <tr><td><b>Consistent prefix</b></td><td>Never see writes out of order, may be behind</td><td>1×</td><td>Feeds, social timelines</td></tr>
+      <tr><td><b>Eventual</b></td><td>Converges eventually, reads may go backwards</td><td>1×, lowest latency</td><td>Counters, likes, non-critical reads</td></tr>
+    </table></div>
+    <p>Session consistency works per client: if a request goes through a different <code>CosmosClient</code> (another API instance), pass the <b>session token</b> along, or that instance may not see the write yet.</p>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="patterns">
+    <h2>9. Change feed &amp; patterns</h2>
+    <ul>
+      <li><b>Change feed</b>: an ordered (per logical partition) log of inserts and updates. Consumed by the change feed processor in .NET or an Azure Functions Cosmos DB trigger, with leases in a separate container for checkpointing and scale-out. Use it for materialized views (orders by customer in a second container with a different key), search indexing, cache invalidation, event publishing (as an outbox).</li>
+      <li><b>All versions and deletes</b> mode captures deletes too; in latest-version mode use a soft-delete flag plus <b>TTL</b> to see deletes.</li>
+      <li><b>TTL</b> per container or item expires data automatically, using spare RUs.</li>
+      <li><b>Optimistic concurrency</b>: pass the item’s <code>_etag</code> in <code>IfMatchEtag</code>; a 412 means someone else updated it.</li>
+      <li><b>Patch</b> operations update properties without rewriting the whole document from the client.</li>
+      <li><b>Data modelling</b>: embed what you read together and is bounded (order lines in an order), reference what grows without bound or is shared. Denormalize and duplicate for read paths, then keep copies in sync with the change feed.</li>
+      <li><b>Analytics</b>: Fabric mirroring copies Cosmos data into OneLake for analytics without consuming transactional RUs.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="aws">
+    <h2>10. The AWS side</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Azure</th><th>AWS</th><th>Notes</th></tr>
+      <tr><td>Azure SQL Database / MI</td><td>RDS for SQL Server</td><td>RDS is instance-based, closer to MI or a VM</td></tr>
+      <tr><td>Hyperscale</td><td>Aurora (PostgreSQL / MySQL)</td><td>Both separate compute from a distributed storage layer</td></tr>
+      <tr><td>SQL serverless (auto-pause)</td><td>Aurora Serverless v2</td><td></td></tr>
+      <tr><td>Failover groups / geo-replication</td><td>Aurora Global Database, RDS cross-region read replicas</td><td></td></tr>
+      <tr><td>Cosmos DB NoSQL</td><td>DynamoDB</td><td>Partition key + sort key, on-demand or provisioned RCU/WCU, adaptive capacity for hot keys</td></tr>
+      <tr><td>Request units</td><td>Read and write capacity units</td><td>1 RCU = one strongly consistent read up to 4 KB per second (or two eventual reads); 1 WCU = one 1 KB write</td></tr>
+      <tr><td>Consistency levels</td><td>Eventually or strongly consistent reads (per request)</td><td>DynamoDB has 2 options, Cosmos has 5</td></tr>
+      <tr><td>Multi-region writes</td><td>DynamoDB global tables</td><td>Last writer wins in both by default</td></tr>
+      <tr><td>Change feed</td><td>DynamoDB Streams</td><td>24 h retention; Lambda triggers</td></tr>
+      <tr><td>Cosmos DB for MongoDB</td><td>DocumentDB</td><td></td></tr>
+      <tr><td>Azure Cache for Redis</td><td>ElastiCache / MemoryDB</td><td>DAX is a DynamoDB-specific cache</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="qa">
+    <h2>11. Interview Q&amp;A</h2>
+    <details><summary>Azure SQL or Cosmos DB for a new orders service?</summary>Depends on access patterns. If orders need joins with customers and products, transactions across tables, ad-hoc reports and the team knows EF Core: Azure SQL (Hyperscale if it will grow). If it is a high-throughput, key-based workload (get orders for a tenant, write events), needs multi-region writes or a flexible schema: Cosmos DB with a key like tenantId (hierarchical with orderId if tenants are large). Often both: Cosmos for the hot transactional path, SQL or Fabric for reporting via the change feed.</details>
+    <details><summary>We get 429s on Cosmos DB even though metrics show only 30% of provisioned RU/s used. Why?</summary>A hot partition. RU/s are split evenly across physical partitions, so one partition can be at 100% while the average is 30%. Check normalized RU consumption per partition key range and the top partition keys in diagnostics. Fix the key (hierarchical or synthetic key, spread writes), or as a stopgap use throughput redistribution across partitions or raise RU/s. Also check whether a few queries are cross-partition and expensive.</details>
+    <details><summary>How do you choose a partition key?</summary>High cardinality, even distribution of reads and writes, present in the most frequent query filters, logical partitions under 20 GB forever. Look at the top queries first. For multi-tenant data with very uneven tenants, use a hierarchical key (tenantId, then userId or orderId). Avoid dates and low-cardinality values like status or country.</details>
+    <details><summary>Explain session consistency and when it surprises people.</summary>Within a session (identified by a session token the SDK tracks per client) you read your own writes and reads never go backwards. Surprise: the API writes on instance A and a follow-up request lands on instance B with its own CosmosClient, which may read from a replica that hasn’t applied the write. Pass the session token between instances, or route reads that must see the write to the same client.</details>
+    <details><summary>How do you make an Azure SQL database survive a regional outage?</summary>Zone-redundant configuration for zone failures, plus a failover group to a paired or chosen secondary region. The app connects through the failover group listener, so the name stays the same after failover. Decide on customer-managed vs Microsoft-managed failover policy, test failovers, and accept an RPO of seconds because replication is asynchronous. Keep app tiers in the secondary region too, or failover of the database alone doesn’t help.</details>
+    <details><summary>Autoscale, manual or serverless for Cosmos DB?</summary>Serverless for dev/test and low, spiky usage (pay per RU, single region, burst limits). Autoscale for most production containers with variable load: it bills the hourly peak at 1.5× but never below 10% of max. Manual provisioned plus reserved capacity for steady, high, predictable load, where the 1.5× autoscale premium costs more than headroom. Rule of thumb: if average usage over the month is above about 66% of peak, manual is cheaper.</details>
+    <details><summary>DynamoDB vs Cosmos DB for someone who knows one of them?</summary>Same idea: partitioned key/value-document stores with provisioned or on-demand capacity. DynamoDB uses a partition key plus sort key and designs around single-table patterns and GSIs; Cosmos uses a partition key, rich SQL-like queries with automatic indexing of all properties and five consistency levels. Capacity units: RCU/WCU vs RUs. Change streams: DynamoDB Streams vs change feed. Multi-region: global tables vs multi-region accounts.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const RATE = 0.008 * 730 / 100;          // $ per RU/s-month, manual provisioned (illustrative)
+  const SERVERLESS = 0.25;                 // $ per million RU
+  const STORAGE = 0.25;                    // $ per GB-month per region
+  const IDX = { all: 1, selective: 0.75, none: 0.55 };
+
+  function ru(o) {
+    const strongish = o.consistency === 'strong' || o.consistency === 'bounded';
+    const readRu = (1 + (o.sizeKb - 1) * 9 / 99) * (strongish ? 2 : 1);
+    const writeRu = (5.5 + (o.sizeKb - 1) * 0.45) * IDX[o.index];
+    const queryRu = 3 + 10 * 0.3 * readRu;
+    const avg = o.reads * readRu + o.writes * writeRu + o.queries * queryRu;   // average RU/s in one region
+    const peak = avg * o.peak;
+    const base = o.peak > 1 && o.hours < 24 ? Math.max(0, (avg * 24 - peak * o.hours) / (24 - o.hours)) : avg;
+    const mw = o.multi === 'multi' ? 2 : 1, regions = o.regions;
+    const storage = o.dataGb * STORAGE * regions;
+    const manualRu = Math.max(400, Math.ceil(peak / 100) * 100);
+    const manual = manualRu * RATE * regions * mw + storage;
+    const maxRu = Math.max(1000, Math.ceil(peak / 100) * 100);
+    const billedAvg = (o.hours * Math.max(peak, maxRu * 0.1) + (24 - o.hours) * Math.max(base, maxRu * 0.1)) / 24;
+    const autoscale = billedAvg * RATE * 1.5 * regions * mw + storage;
+    const ruMonth = (o.hours * peak + (24 - o.hours) * base) * 3600 * 30.4;
+    const serverlessBlock = regions > 1 ? 'single region only' : peak > 5000 ? 'peak above ~5,000 RU/s' : o.dataGb > 1000 ? 'storage above 1 TB' : '';
+    const serverless = ruMonth / 1e6 * SERVERLESS + storage;
+    const opts = [{ id: 'manual', cost: manual }, { id: 'autoscale', cost: autoscale }];
+    if (!serverlessBlock) opts.push({ id: 'serverless', cost: serverless });
+    const best = opts.reduce((a, b) => b.cost < a.cost ? b : a).id;
+    return { readRu, writeRu, queryRu, avg, peak, base, manualRu, maxRu, manual, autoscale, serverless, serverlessBlock, best, utilization: avg / manualRu, writeShare: avg ? o.writes * writeRu / avg : 0 };
+  }
+
+  function partition(o) {
+    const P = Math.max(1, Math.ceil(o.ru / 10000), Math.ceil(o.dataGb / 50));
+    const budget = o.ru / P;
+    const top = Math.max(o.topShare, 1 / o.tenants);
+    const load = new Array(P).fill(0), data = new Array(P).fill(0);
+    let largestLogical = 0, fanout = 1, hotIndex = 0;
+    if (o.key === 'tenant') {
+      // the big tenant lives on one partition; other tenants fill the remaining space evenly
+      const share = Math.max(top, 1 / P);
+      for (let i = 0; i < P; i++) { load[i] = i === 0 ? share * o.ru : (1 - share) * o.ru / Math.max(1, P - 1); data[i] = i === 0 ? Math.max(top, 1 / P) * o.dataGb : (1 - share) * o.dataGb / Math.max(1, P - 1); }
+      largestLogical = top * o.dataGb; fanout = 1;
+    } else if (o.key === 'order') {
+      for (let i = 0; i < P; i++) { load[i] = o.ru / P; data[i] = o.dataGb / P; }
+      largestLogical = 0.002; fanout = P;
+    } else if (o.key === 'date') {
+      const w = o.writeShare;
+      load[0] = w * o.ru;                                                // today's writes all go to one partition
+      for (let i = 0; i < P; i++) { load[i] += (1 - w) * o.ru / P; data[i] = o.dataGb / P; }
+      largestLogical = o.dataGb / 365; fanout = P;
+    } else {
+      for (let i = 0; i < P; i++) { load[i] = o.ru / P; data[i] = o.dataGb / P; }
+      largestLogical = 0.002; fanout = Math.min(P, Math.max(1, Math.ceil(top * P)));
+    }
+    const hot = Math.max(...load); hotIndex = load.indexOf(hot);
+    const throttlePct = hot > budget * 1.001 ? 1 - budget / hot : 0;
+    const usable = load.reduce((s, l) => s + Math.min(l, budget), 0) / o.ru;  // fraction of demand served
+    return { P, budget, load, data, hot, hotIndex, throttlePct, usable, largestLogical, over20: largestLogical > 20, fanout };
+  }
+
+  const money = v => v >= 1e4 ? '$' + Math.round(v / 1000).toLocaleString() + 'k' : '$' + Math.round(v).toLocaleString();
+  const num = v => v >= 1e4 ? (v / 1000).toFixed(1) + 'k' : Math.round(v).toLocaleString();
+  const kpi = ([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>';
+
+  function renderRu() {
+    const o = { reads: +$('ru-r').value, writes: +$('ru-w').value, queries: +$('ru-q').value, sizeKb: +$('ru-s').value, peak: +$('ru-p').value, hours: +$('ru-h').value, index: $('ru-i').value, consistency: $('ru-c').value, regions: +$('ru-g').value, multi: $('ru-m').value, dataGb: +$('ru-d').value };
+    $('ru-rv').textContent = num(o.reads) + '/s'; $('ru-wv').textContent = num(o.writes) + '/s'; $('ru-qv').textContent = num(o.queries) + '/s'; $('ru-sv').textContent = o.sizeKb + ' KB';
+    $('ru-pv').textContent = o.peak + '×'; $('ru-hv').textContent = o.hours + ' h'; $('ru-dv').textContent = o.dataGb >= 1000 ? (o.dataGb / 1000).toFixed(1) + ' TB' : o.dataGb + ' GB';
+    const r = ru(o);
+    $('ru-kpis').innerHTML = [
+      ['RU per read / write / query', r.readRu.toFixed(1) + ' / ' + r.writeRu.toFixed(1) + ' / ' + r.queryRu.toFixed(0), '', 'estimated charge per operation'],
+      ['Average RU/s', num(r.avg), '', 'per region'],
+      ['Peak RU/s', num(r.peak), r.peak > 50000 ? 'meh' : '', 'manual must provision ' + num(r.manualRu)],
+      ['Cheapest mode', r.best, 'good', money(Math.min(r.manual, r.autoscale, r.serverlessBlock ? Infinity : r.serverless)) + ' per month']].map(kpi).join('');
+    const rows = [['Manual provisioned', r.manual, ''], ['Autoscale', r.autoscale, ''], ['Serverless', r.serverless, r.serverlessBlock]];
+    const mx = Math.max(...rows.filter(x => !x[2]).map(x => x[1]), 1);
+    $('ru-bars').innerHTML = rows.map(([l, v, blk]) => '<div class="bar"><span>' + l + '</span><div class="track"><div class="fill' + (blk ? ' no' : '') + '" style="width:' + (blk ? 100 : Math.max(2, v / mx * 100)).toFixed(1) + '%"></div></div><b>' + (blk ? 'n/a' : money(v)) + '</b></div>').join('');
+    const notes = [];
+    if (r.serverlessBlock) notes.push('Serverless isn’t an option here: ' + r.serverlessBlock + '.');
+    if (r.best === 'autoscale') notes.push('Traffic is peaky (average is ' + Math.round(r.utilization * 100) + '% of the peak), so paying 1.5× only for the hours you use beats provisioning for the peak around the clock.');
+    if (r.best === 'manual') notes.push('Load is steady enough (average ' + Math.round(r.utilization * 100) + '% of peak) that manual throughput beats the autoscale premium. Add reserved capacity for a further discount.');
+    if (r.best === 'serverless') notes.push('Usage is low: paying per RU consumed is cheapest. Move to autoscale if traffic grows or you need a second region.');
+    if (o.consistency === 'strong' || o.consistency === 'bounded') notes.push('Strong and bounded staleness double the read cost; most apps are fine with session consistency.');
+    if (o.sizeKb >= 20) notes.push('Large items are expensive on every read and write: split rarely used parts into a separate item or Blob storage.');
+    if (r.writeShare > 0.5 && o.index === 'all') notes.push('Writes dominate the bill: exclude paths you never filter on from the indexing policy.');
+    if (o.multi === 'multi') notes.push('Multi-region writes are priced here at 2× per region and need a conflict policy (last writer wins by default).');
+    $('ru-note').innerHTML = notes.join(' ');
+    return r;
+  }
+
+  function renderPk() {
+    const o = { key: $('pk-k').value, ru: +$('pk-ru').value, dataGb: +$('pk-d').value, tenants: +$('pk-t').value, topShare: +$('pk-b').value / 100, writeShare: +$('pk-w').value / 100 };
+    $('pk-ruv').textContent = num(o.ru); $('pk-dv').textContent = o.dataGb + ' GB'; $('pk-tv').textContent = o.tenants; $('pk-bv').textContent = Math.round(o.topShare * 100) + '%'; $('pk-wv').textContent = Math.round(o.writeShare * 100) + '%';
+    const r = partition(o);
+    const shown = Math.min(r.P, 12);
+    $('pk-parts').innerHTML = r.load.slice(0, shown).map((l, i) => { const pct = Math.min(100, l / r.budget * 100); return '<div class="pp' + (l > r.budget * 1.001 ? ' hot' : '') + '"><div class="g"><i style="height:' + pct.toFixed(0) + '%"></i></div>P' + (i + 1) + '<br>' + Math.round(l / r.budget * 100) + '%</div>'; }).join('') + (r.P > shown ? '<div class="pp"><div class="g"></div>+' + (r.P - shown) + ' more</div>' : '');
+    $('pk-kpis').innerHTML = [
+      ['Physical partitions', r.P, '', num(r.budget) + ' RU/s each'],
+      ['Hottest partition', Math.round(r.hot / r.budget * 100) + '%', r.throttlePct > 0 ? 'bad' : 'good', r.throttlePct > 0 ? Math.round(r.throttlePct * 100) + '% of its requests get 429' : 'within its share'],
+      ['Largest logical partition', r.largestLogical < 0.01 ? '&lt; 10 MB' : r.largestLogical.toFixed(1) + ' GB', r.over20 ? 'bad' : r.largestLogical > 10 ? 'meh' : 'good', 'limit 20 GB'],
+      ['Partitions per tenant query', r.fanout, r.fanout > 4 ? 'bad' : r.fanout > 1 ? 'meh' : 'good', r.fanout > 1 ? 'fan-out costs RU on each' : 'single-partition query']].map(kpi).join('');
+    const notes = [];
+    if (o.key === 'tenant') notes.push(r.throttlePct > 0 ? 'The biggest tenant’s logical partition sits on one physical partition, which can only use ' + num(r.budget) + ' RU/s. Adding RU/s just adds partitions; the hot one stays capped.' : 'Tenant queries are single-partition and the biggest tenant still fits within one partition’s budget.');
+    if (r.over20) notes.push('The biggest tenant has ' + r.largestLogical.toFixed(0) + ' GB in one logical partition: writes start failing at 20 GB. Use a hierarchical key.');
+    if (o.key === 'order') notes.push('Load is perfectly even, but “orders for tenant X” must query all ' + r.P + ' partitions. Fine if those queries are rare; otherwise build a second container keyed by tenant from the change feed, or use a hierarchical key.');
+    if (o.key === 'date') notes.push('All of today’s writes land in one logical partition, so one physical partition takes every write. Dates are almost never a good partition key for write-heavy data.');
+    if (o.key === 'hier') notes.push('The hierarchical key spreads the big tenant over several partitions and routes tenant queries only to the ' + r.fanout + ' partition(s) that hold it, while keeping each full key path tiny.');
+    $('pk-note').innerHTML = notes.join(' ');
+    return r;
+  }
+
+  ['ru-r', 'ru-w', 'ru-q', 'ru-s', 'ru-p', 'ru-h', 'ru-d'].forEach(id => { $(id).oninput = renderRu; });
+  ['ru-i', 'ru-c', 'ru-g', 'ru-m'].forEach(id => { $(id).onchange = renderRu; });
+  ['pk-ru', 'pk-d', 'pk-t', 'pk-b', 'pk-w'].forEach(id => { $(id).oninput = renderPk; });
+  $('pk-k').onchange = renderPk;
+  renderRu(); renderPk();
+
+  window.__dbSim = { ru, partition };
+})();
+</script>
+</body>
+</html>

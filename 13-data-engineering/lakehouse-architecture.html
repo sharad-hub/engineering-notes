@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lakehouse Architecture on Azure &amp; AWS: Medallion, Reference Designs, Fabric, Databricks, Glue, Redshift, Security, DR, Cost</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0e7490; --c-soft: #cffafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #083344; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .flow { display: flex; flex-wrap: wrap; gap: 6px; align-items: stretch; margin: 10px 0; }
+  .flow .box { flex: 1 1 120px; border: 1px solid var(--c); border-radius: 10px; padding: 6px 8px; background: var(--c-soft); font-size: .76rem; }
+  .flow .box b { display: block; font-size: .7rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .flow .arr { align-self: center; color: var(--c); font-weight: 700; }
+  table.design td:first-child { font-weight: 600; white-space: nowrap; }
+  table.design td small { color: var(--muted); display: block; }
+  .drill { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; background: var(--bg); }
+  .drill .q { font-weight: 600; margin-bottom: 8px; }
+  .drill .opts { display: flex; flex-wrap: wrap; gap: 6px; }
+  .drill .opts button { font: inherit; font-size: .84rem; padding: 6px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); cursor: pointer; }
+  .drill .res { margin-top: 8px; font-size: .88rem; }
+  .drill .res.ok b { color: var(--ok); } .drill .res.no b { color: var(--bad); }
+  .score { font-size: .82rem; color: var(--muted); margin-top: 6px; }
+  .layer { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 0; font-size: .84rem; }
+  .layer div { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .layer div:nth-child(1) { border-top: 4px solid #b45309; } .layer div:nth-child(2) { border-top: 4px solid #94a3b8; } .layer div:nth-child(3) { border-top: 4px solid #ca8a04; }
+  @media (max-width: 860px) { .layer { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#0e7490">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Data Engineering topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🏛️ Lakehouse architecture on Azure &amp; AWS</h1>
+    <p>Part 16 of the Data Engineering series. Warehouse vs lake vs lakehouse, medallion layers done properly, reference architectures for Azure (Databricks-centric and Fabric-centric) and AWS (native and Databricks), the service map between the two clouds, security and networking, disaster recovery, and cost. With an architecture chooser and a “which layer?” drill</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#styles">1. Warehouse, lake, lakehouse</a>
+    <a href="#medallion">2. Medallion layers</a>
+    <a href="#azure">3. Azure reference designs</a>
+    <a href="#aws">4. AWS reference designs</a>
+    <a href="#map">5. Service map</a>
+    <a href="#sec">6. Security, DR &amp; cost</a>
+    <a href="#sim">7. Architecture chooser ▶</a>
+    <a href="#drill">8. Which layer? ▶</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="styles">
+    <h2>1. Warehouse, lake, lakehouse</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Data warehouse</th><th>Data lake</th><th>Lakehouse</th></tr>
+      <tr><td>Storage</td><td>Proprietary, managed by the engine</td><td>Open files on object storage</td><td>Open files plus a table format (Delta, Iceberg)</td></tr>
+      <tr><td>Data</td><td>Structured, modelled</td><td>Anything, often unmanaged (“swamp”)</td><td>Anything, with ACID tables, schemas and governance</td></tr>
+      <tr><td>Workloads</td><td>SQL / BI</td><td>Data science, batch</td><td>BI, ETL, streaming, ML on one copy</td></tr>
+      <tr><td>Engines</td><td>One</td><td>Many, no transactions</td><td>Many, with transactions</td></tr>
+      <tr><td>Examples</td><td>Redshift, Synapse dedicated, Snowflake (native tables), Fabric Warehouse</td><td>S3 / ADLS with Hive tables</td><td>Databricks, Fabric OneLake, Iceberg on S3 with Athena / EMR / Redshift / Dremio / Snowflake</td></tr>
+    </table></div>
+    <p>The lines blur: warehouses read open tables, and lakehouses provide serverless SQL warehouses. The real decision is about open formats, team skills, workloads and cost model.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="medallion">
+    <h2>2. Medallion layers</h2>
+    <div class="layer">
+      <div><b>Bronze: raw</b><br>As received, append-only, with ingestion metadata (source, file, load time, batch id). Minimal transformation, schema-on-read or rescued columns. Replayable history. Restricted access.</div>
+      <div><b>Silver: cleaned &amp; conformed</b><br>Typed, deduplicated, validated, CDC applied, joined to reference data, conformed keys. Entity-level tables (orders, customers). The reusable foundation.</div>
+      <div><b>Gold: consumption</b><br>Business-level aggregates, star schemas, KPIs, feature tables, data products per use case. Optimized for BI and serving; documented and certified.</div>
+    </div>
+    <ul>
+      <li>Layers are a <b>quality contract</b>, not a fixed number of hops: some data goes bronze → gold directly; complex domains have several silver steps.</li>
+      <li>Anti-patterns: copying data into every layer without changes; business logic hidden in bronze; gold tables that each re-implement the same joins; consumers reading bronze; one giant “silver” table per source system with no conformed entities.</li>
+      <li>Separate by catalog/schema per layer and environment (<code>prod_bronze</code>, <code>prod_silver</code>, <code>prod_gold</code>) with different access groups; consider landing zones per domain in data mesh setups.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="azure">
+    <h2>3. Azure reference designs</h2>
+    <p><b>Databricks-centric</b> (engineering-heavy, multi-cloud skills, ML):</p>
+    <div class="flow"><div class="box"><b>Sources</b>SQL DB, SAP, SaaS, Event Hubs, files</div><span class="arr">→</span><div class="box"><b>Ingest</b>ADF / Lakeflow Connect, Auto Loader, Structured Streaming</div><span class="arr">→</span><div class="box"><b>Store</b>ADLS Gen2, Delta, Unity Catalog</div><span class="arr">→</span><div class="box"><b>Transform</b>Jobs, Lakeflow pipelines, dbt</div><span class="arr">→</span><div class="box"><b>Serve</b>Databricks SQL, Power BI, Model Serving, Delta Sharing</div></div>
+    <p><b>Fabric-centric</b> (Microsoft / Power BI shops, SQL and low-code skills, SaaS simplicity):</p>
+    <div class="flow"><div class="box"><b>Sources</b>Mirroring (Azure SQL, Cosmos DB, Snowflake), shortcuts (ADLS, S3)</div><span class="arr">→</span><div class="box"><b>Ingest</b>Data Factory pipelines, Dataflows Gen2, Eventstreams</div><span class="arr">→</span><div class="box"><b>Store</b>OneLake (Delta), lakehouses and warehouses</div><span class="arr">→</span><div class="box"><b>Transform</b>Spark notebooks, T-SQL, dbt</div><span class="arr">→</span><div class="box"><b>Serve</b>Power BI Direct Lake, SQL endpoint, Real-Time Intelligence</div></div>
+    <ul>
+      <li>Fabric is billed by capacity (CU) shared across workloads; <b>Direct Lake</b> lets Power BI read Delta files in OneLake without import or DirectQuery round trips; <b>shortcuts</b> virtualize data in ADLS, S3 or other workspaces without copying.</li>
+      <li>Both combine: Databricks writes Delta to ADLS, Fabric reads it through shortcuts or Unity Catalog mirroring for Power BI.</li>
+      <li>Synapse Analytics (dedicated SQL pools, Spark pools) still runs in many companies; new designs usually choose Fabric or Databricks instead.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="aws">
+    <h2>4. AWS reference designs</h2>
+    <p><b>AWS-native, Iceberg-based</b>:</p>
+    <div class="flow"><div class="box"><b>Sources</b>RDS / Aurora, SaaS, Kinesis / MSK, files</div><span class="arr">→</span><div class="box"><b>Ingest</b>DMS, zero-ETL, AppFlow, Glue, Firehose</div><span class="arr">→</span><div class="box"><b>Store</b>S3 / S3 Tables, Iceberg, Glue Data Catalog, Lake Formation</div><span class="arr">→</span><div class="box"><b>Transform</b>Glue / EMR Serverless Spark, dbt on Athena or Redshift</div><span class="arr">→</span><div class="box"><b>Serve</b>Athena, Redshift Serverless, QuickSight, SageMaker</div></div>
+    <p><b>Databricks on AWS</b>: S3 plus Delta (or managed Iceberg) with Unity Catalog, Kinesis or MSK with Structured Streaming, Databricks SQL for BI, often with Glue Catalog federation for existing tables.</p>
+    <ul>
+      <li><b>Lake Formation</b> centralizes fine-grained permissions (row, column, cell, tag-based) for Athena, Redshift Spectrum, EMR and Glue on Glue-cataloged tables.</li>
+      <li><b>S3 Tables</b> offer managed Iceberg tables with automatic compaction and snapshot management; <b>SageMaker Unified Studio / Lakehouse</b> unifies S3 and Redshift data under one catalog.</li>
+      <li>Redshift reads lake data with Spectrum and data sharing; zero-ETL integrations replicate Aurora, RDS and DynamoDB into Redshift without pipelines.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="map">
+    <h2>5. Service map</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Concern</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Object storage</td><td>ADLS Gen2 / OneLake</td><td>S3 / S3 Tables</td></tr>
+      <tr><td>Batch ingestion / ELT</td><td>Azure Data Factory, Fabric Data Factory</td><td>Glue, DMS, AppFlow</td></tr>
+      <tr><td>Database CDC / replication</td><td>ADF CDC, Fabric mirroring</td><td>DMS, zero-ETL</td></tr>
+      <tr><td>Event streaming</td><td>Event Hubs, Fabric Eventstreams</td><td>Kinesis Data Streams, MSK, Firehose</td></tr>
+      <tr><td>Stream processing</td><td>Stream Analytics, Databricks, Fabric Real-Time Intelligence</td><td>Managed Service for Apache Flink, Databricks, Glue streaming</td></tr>
+      <tr><td>Spark</td><td>Azure Databricks, Fabric Spark, Synapse Spark</td><td>EMR (EC2, EKS, Serverless), Glue, Databricks</td></tr>
+      <tr><td>Warehouse / SQL</td><td>Fabric Warehouse, Databricks SQL, Synapse</td><td>Redshift (Serverless), Athena, Databricks SQL</td></tr>
+      <tr><td>Orchestration</td><td>ADF, Fabric pipelines, Databricks Jobs, Airflow in Fabric</td><td>MWAA, Step Functions, Databricks Jobs</td></tr>
+      <tr><td>Catalog / governance</td><td>Unity Catalog, OneLake catalog, Purview</td><td>Glue Data Catalog, Lake Formation, DataZone, Unity Catalog</td></tr>
+      <tr><td>BI</td><td>Power BI</td><td>QuickSight (or Power BI / Tableau)</td></tr>
+      <tr><td>ML platform</td><td>Azure ML, Databricks, Fabric Data Science</td><td>SageMaker, Databricks</td></tr>
+      <tr><td>Secrets / identity</td><td>Key Vault, Entra ID, managed identities</td><td>Secrets Manager, IAM roles, IAM Identity Center</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="sec">
+    <h2>6. Security, DR &amp; cost</h2>
+    <ul>
+      <li><b>Network</b>: storage and compute on private endpoints / VPC endpoints, no public storage access, Databricks with secure cluster connectivity and private link, self-hosted or managed VNet integration runtimes for ADF.</li>
+      <li><b>Identity</b>: managed identities / IAM roles for services, no keys in code; groups from Entra ID / IdP; service principals for production jobs.</li>
+      <li><b>Data protection</b>: encryption at rest with customer-managed keys where required, TLS in transit, column masks and row filters, tokenized PII, audit logs to a SIEM.</li>
+      <li><b>Disaster recovery</b>: storage replication (GRS / RA-GRS, S3 Cross-Region Replication) does not by itself give a consistent table state; replicate tables with DEEP CLONE or Iceberg-aware replication, keep infrastructure and jobs as code to redeploy in a second region, and define RPO/RTO per data product (gold dashboards often tolerate hours; operational feeds less).</li>
+      <li><b>Cost</b>: separate compute by workload with auto-stop; serverless for spiky use; spot for Spark workers; lifecycle policies to cool or delete raw files; compaction to avoid small-file overhead; tag everything and review cost per data product.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="sim">
+    <h2>7. Architecture chooser ▶</h2>
+    <p class="lead">Describe the organization and workload; get a component-by-component design with the reasons, plus warnings. It encodes common practice, not the only valid answer.</p>
+    <div class="form">
+      <label><span>Cloud</span><select id="ar-cloud"><option value="azure" selected>Azure</option><option value="aws">AWS</option></select></label>
+      <label><span>Platform preference</span><select id="ar-plat"><option value="databricks" selected>Databricks</option><option value="native">Cloud-native services</option></select></label>
+      <label><span>Main users</span><select id="ar-users"><option value="bi">BI analysts / SQL</option><option value="eng" selected>Data engineers</option><option value="ml">Data scientists / ML</option></select></label>
+      <label><span>Freshness needed</span><select id="ar-lat"><option value="daily">daily</option><option value="hourly" selected>hourly</option><option value="rt">seconds to minutes</option></select></label>
+      <label><span>Data volume</span><select id="ar-vol"><option value="s">under 1 TB</option><option value="m" selected>1–100 TB</option><option value="l">over 100 TB</option></select></label>
+      <label class="ck"><input type="checkbox" id="ar-cdc" checked> Operational databases (CDC)</label>
+      <label class="ck"><input type="checkbox" id="ar-saas"> SaaS applications (Salesforce, SAP, …)</label>
+      <label class="ck"><input type="checkbox" id="ar-ev"> Event streams (apps, IoT)</label>
+      <label class="ck"><input type="checkbox" id="ar-open"> Other engines must read the tables</label>
+      <label class="ck"><input type="checkbox" id="ar-small"> Small team: minimize operations</label>
+    </div>
+    <div class="flow" id="ar-flow"></div>
+    <div class="tablewrap" id="ar-table"></div>
+    <div class="callout info" id="ar-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="drill">
+    <h2>8. Which layer? ▶</h2>
+    <div class="drill">
+      <div class="q" id="ly-q"></div>
+      <div class="opts" id="ly-opts"></div>
+      <div class="res" id="ly-res"></div>
+      <div class="score" id="ly-score"></div>
+    </div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>Design a data platform for a retail company on Azure.</summary>Clarify sources, freshness, users, volumes and compliance first. A typical answer: ADF or Lakeflow Connect for databases and SaaS, Event Hubs for clickstream; ADLS Gen2 with Delta tables governed by Unity Catalog; bronze/silver/gold with Lakeflow pipelines or Jobs; Databricks SQL or Fabric Direct Lake for Power BI; Purview for estate-wide catalog; private endpoints, managed identities, Key Vault; IaC and CI/CD with bundles; monitoring, data quality gates and cost tags. Mention what you would choose differently for a small SQL-heavy team (Fabric).</details>
+    <details><summary>Lakehouse or warehouse?</summary>A warehouse is simplest for mostly structured data, SQL users and moderate volume. A lakehouse wins with mixed workloads (BI, streaming, ML), large or semi-structured data, a need for open formats and multiple engines, and cost control by separating storage and compute. Many organizations run a lakehouse with a serverless SQL layer, which gives warehouse-like BI on lake tables.</details>
+    <details><summary>What goes in bronze, silver and gold?</summary>Bronze: raw data as received, append-only with load metadata, replayable. Silver: cleaned, typed, deduplicated, CDC-applied and conformed entities, the reusable foundation. Gold: consumption-ready aggregates, star schemas, KPIs and feature tables for specific use cases, documented and certified.</details>
+    <details><summary>Fabric or Databricks on Azure?</summary>Fabric suits Power BI-centric organizations with SQL and low-code skills that want a SaaS platform with capacity billing, Direct Lake and mirroring. Databricks suits engineering-heavy teams, complex Spark and streaming workloads, ML and multi-cloud, with deeper control and Unity Catalog. They interoperate through Delta in OneLake / ADLS, shortcuts and mirroring, so many companies use Databricks for engineering and Fabric for BI.</details>
+    <details><summary>How do you design DR for a lakehouse?</summary>Decide RPO/RTO per data product. Replicate tables consistently (DEEP CLONE or incremental clone jobs, Iceberg-aware replication) rather than relying only on storage replication, which can copy partial commits; keep catalogs, jobs, permissions and infrastructure as code so a second region can be deployed; keep bronze replayable so silver and gold can be rebuilt; test failover regularly.</details>
+    <details><summary>What are the main cost drivers and how do you control them?</summary>Compute dominates: idle all-purpose clusters, oversized warehouses, reprocessing full tables instead of incrementally, and small files. Control with job and serverless compute, auto-stop, cluster policies, spot instances, incremental pipelines, compaction, lifecycle rules on raw storage, and tags with budgets per data product.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  function design(o) {
+    const az = o.cloud === 'azure', dbx = o.platform === 'databricks';
+    const rows = [], notes = [];
+    const add = (layer, pick, why) => rows.push({ layer, pick, why });
+    // ingestion
+    const ing = [];
+    if (o.cdc) ing.push(dbx ? 'Lakeflow Connect or ' + (az ? 'ADF' : 'DMS') + ' for database CDC' : az ? 'Fabric mirroring / ADF CDC' : 'DMS or zero-ETL');
+    if (o.saas) ing.push(dbx ? 'Lakeflow Connect (Salesforce, Workday, …) or ' + (az ? 'ADF connectors' : 'AppFlow') : az ? 'Fabric Data Factory / ADF connectors' : 'AppFlow or Glue connectors');
+    ing.push(dbx ? 'Auto Loader for files' : az ? 'Data Factory copy for files' : 'Glue jobs or Firehose for files');
+    add('Ingestion', ing.join('; '), 'Managed connectors first; custom code only where no connector exists.');
+    if (o.ev || o.lat === 'rt') add('Streaming', (az ? 'Event Hubs' : (o.small ? 'Kinesis Data Streams' : 'MSK (Kafka) or Kinesis')) + ' → ' + (dbx ? 'Structured Streaming / Lakeflow pipelines' : az ? 'Fabric Eventstreams / Real-Time Intelligence' : 'Managed Flink or Glue streaming'), o.lat === 'rt' ? 'Seconds-to-minutes freshness needs a streaming path into bronze and silver.' : 'Event sources land continuously; consumers can still read in batches.');
+    add('Storage', az ? (dbx ? 'ADLS Gen2' : 'OneLake') : (o.open || !dbx ? 'S3 (S3 Tables for managed Iceberg)' : 'S3'), 'Object storage separates cheap durable storage from compute.');
+    const fmt = az ? (o.open ? 'Delta with UniForm (Iceberg metadata) ' : 'Delta Lake') : (dbx ? (o.open ? 'Delta with UniForm, or managed Iceberg' : 'Delta Lake') : 'Apache Iceberg');
+    add('Table format', fmt, o.open ? 'Other engines read the same tables through Iceberg metadata or the Iceberg REST catalog.' : az || dbx ? 'Native format of the chosen platform.' : 'Iceberg is the common format across Athena, EMR, Glue, Redshift and S3 Tables.');
+    const small = o.vol === 's';
+    add('Processing', dbx ? (o.small ? 'Serverless jobs and Lakeflow declarative pipelines' : 'Jobs on job compute, Lakeflow pipelines, dbt') : az ? (o.users === 'bi' ? 'Fabric Warehouse T-SQL, dbt, Dataflows Gen2; Spark notebooks where needed' : 'Fabric Spark notebooks and pipelines') : (o.small ? 'Glue (serverless Spark) and dbt on Athena' : 'EMR Serverless / Glue Spark, dbt'), small && o.users === 'bi' ? 'Small, SQL-heavy: SQL transformations are enough; Spark is optional.' : 'Scales with volume; keep logic in versioned code.');
+    add('Orchestration', dbx ? (az ? 'Databricks Jobs (ADF only for ingestion it owns)' : 'Databricks Jobs (MWAA if many non-Databricks systems)') : az ? 'Fabric Data Factory pipelines' : (o.small ? 'Step Functions' : 'MWAA (Airflow)'), 'One orchestrator owns cross-system dependencies.');
+    add('Serving & BI', dbx ? 'Databricks SQL serverless warehouse → ' + (az ? 'Power BI' : 'QuickSight / Power BI / Tableau') : az ? 'Power BI Direct Lake on OneLake, SQL analytics endpoint' : (o.users === 'bi' ? 'Redshift Serverless + QuickSight; Athena for ad hoc' : 'Athena + QuickSight; Redshift for heavy BI'), o.users === 'bi' ? 'Concurrency and low latency for dashboards.' : 'Pay-per-use SQL for occasional analysis.');
+    add('Governance', dbx ? 'Unity Catalog' + (az ? ' + Microsoft Purview for the wider estate' : '') : az ? 'OneLake catalog + Microsoft Purview' : 'Glue Data Catalog + Lake Formation, DataZone for business catalog', 'Fine-grained access, lineage and discovery in one place.');
+    if (o.users === 'ml') add('ML', dbx ? 'MLflow, feature tables in Unity Catalog, Model Serving' : az ? 'Azure ML (or Fabric Data Science) on OneLake data' : 'SageMaker on S3 / Iceberg data', 'Train where the governed data lives; track experiments and models.');
+    add('Security', (az ? 'Private endpoints, managed identities, Key Vault' : 'VPC endpoints, IAM roles, Secrets Manager, KMS') + (dbx ? ', Databricks private link' : ''), 'No public data access, no secrets in code.');
+    if (small && o.users === 'bi' && o.lat === 'daily') notes.push('Under 1 TB with daily SQL reporting: a single warehouse (' + (az ? 'Fabric Warehouse' : 'Redshift Serverless') + ' or Databricks SQL) with dbt may be all you need; avoid building a Spark platform you won’t use.');
+    if (o.lat === 'rt' && !o.ev) notes.push('Real-time freshness from databases means streaming CDC (' + (az ? 'Event Hubs' : 'Kinesis / MSK') + ') rather than scheduled extracts; check the cost of always-on compute against the business value.');
+    if (o.vol === 'l') notes.push('Over 100 TB: invest early in clustering (liquid clustering / Iceberg sort orders), incremental processing and file compaction; full reprocessing becomes the dominant cost.');
+    if (o.open && az && !dbx) notes.push('Fabric stores Delta in OneLake and can expose Iceberg via shortcuts and metadata virtualization; check engine support for your other consumers.');
+    if (o.small) notes.push('Small team: prefer serverless and managed services, fewer tools, and infrastructure as code from day one.');
+    if (!dbx && az && o.users === 'ml') notes.push('Heavy ML on Azure without Databricks: consider Azure ML with OneLake shortcuts; Fabric Data Science covers lighter needs.');
+    return { rows, notes };
+  }
+  const arIds = ['ar-cloud', 'ar-plat', 'ar-users', 'ar-lat', 'ar-vol', 'ar-cdc', 'ar-saas', 'ar-ev', 'ar-open', 'ar-small'];
+  function renderAR() {
+    const o = { cloud: $('ar-cloud').value, platform: $('ar-plat').value, users: $('ar-users').value, lat: $('ar-lat').value, vol: $('ar-vol').value, cdc: $('ar-cdc').checked, saas: $('ar-saas').checked, ev: $('ar-ev').checked, open: $('ar-open').checked, small: $('ar-small').checked };
+    const r = design(o);
+    const pick = l => (r.rows.find(x => x.layer === l) || { pick: '' }).pick;
+    const flow = ['Ingestion', 'Streaming', 'Storage', 'Processing', 'Serving & BI'].filter(l => pick(l));
+    $('ar-flow').innerHTML = flow.map((l, i) => (i ? '<span class="arr">→</span>' : '') + '<div class="box"><b>' + l + '</b>' + pick(l).split(';')[0].split(' → ')[0] + '</div>').join('');
+    $('ar-table').innerHTML = '<table class="design"><tr><th>Layer</th><th>Choice</th></tr>' + r.rows.map(x => '<tr><td>' + x.layer + '</td><td>' + x.pick + '<small>' + x.why + '</small></td></tr>').join('') + '</table>';
+    $('ar-note').innerHTML = r.notes.join(' ') || 'A balanced design for these inputs.';
+    return r;
+  }
+  arIds.forEach(id => { $(id).onchange = renderAR; });
+  renderAR();
+
+  // ---------- drill ----------
+  const ITEMS = [
+    { q: 'JSON files from a partner API, stored exactly as received with file name and load timestamp.', a: 'Bronze', why: 'Raw, as received, with ingestion metadata: replayable history.' },
+    { q: 'Orders with proper types, duplicates removed and CDC changes applied to show current state.', a: 'Silver', why: 'Cleaned, deduplicated, current-state entity table: the reusable foundation.' },
+    { q: 'Daily revenue by region and product category for the executive dashboard.', a: 'Gold', why: 'A business aggregate built for one consumption need.' },
+    { q: 'Debezium change events appended as they arrive from Kafka.', a: 'Bronze', why: 'The raw change log is kept as received so silver can be rebuilt.' },
+    { q: 'A star schema (fact_sales, dim_customer SCD2) used by the Power BI semantic model.', a: 'Gold', why: 'Dimensional models for BI are consumption-layer products.' },
+    { q: 'Customers from CRM and web shop matched to one conformed customer_id with validated emails.', a: 'Silver', why: 'Conformed, validated entities shared across use cases belong in silver.' },
+    { q: 'A churn feature table with 90-day aggregates per customer for a machine learning model.', a: 'Gold', why: 'Features are built for a specific consumer (the model) from silver data.' },
+    { q: 'Exchange rates parsed from the central bank feed, typed and checked for gaps.', a: 'Silver', why: 'Reference data, cleaned and validated, reused by many gold tables.' }
+  ];
+  let qi = 0, right = 0, tried = 0, answered = false;
+  function drawQ() {
+    const it = ITEMS[qi % ITEMS.length];
+    $('ly-q').textContent = (qi % ITEMS.length + 1) + '. ' + it.q;
+    $('ly-res').innerHTML = ''; answered = false;
+    $('ly-opts').innerHTML = ['Bronze', 'Silver', 'Gold'].map(t => '<button data-t="' + t + '">' + t + '</button>').join('') + '<button data-t="next" style="margin-left:auto">Next →</button>';
+    $('ly-opts').querySelectorAll('button').forEach(b => b.onclick = () => {
+      if (b.dataset.t === 'next') { qi++; drawQ(); return; }
+      if (answered) return; answered = true; tried++;
+      const ok = b.dataset.t === it.a; if (ok) right++;
+      $('ly-res').className = 'res ' + (ok ? 'ok' : 'no');
+      $('ly-res').innerHTML = '<b>' + (ok ? '✓ Correct.' : '✗ ' + it.a + '.') + '</b> ' + it.why;
+      $('ly-score').textContent = 'Score: ' + right + ' of ' + tried;
+    });
+  }
+  drawQ();
+
+  window.__archSim = { design, ITEMS };
+})();
+</script>
+</body>
+</html>

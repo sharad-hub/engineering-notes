@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Design a Video Streaming Platform</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #c026d3; --c-soft: #fae8ff; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #4a044e; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .chart { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .path { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; font-size: .84rem; }
+  .path span { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); text-align: center; }
+  .path span small { display: block; color: var(--muted); font-size: .72rem; }
+  .path i { color: var(--muted); font-style: normal; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#c026d3">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🎬 Design a video streaming platform</h1>
+    <p>Part 20 of the System Design series. YouTube / Netflix-style video on demand, plus what changes for live: the upload and transcoding pipeline, encoding ladders and codecs, HLS / DASH segments, adaptive bitrate streaming in the player, CDN delivery at terabits per second, DRM, metadata and the cost model that dominates every decision. With an adaptive-bitrate player simulator and a storage, transcoding and egress cost model</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#req">1. Requirements &amp; estimates</a>
+    <a href="#upload">2. Upload and transcoding pipeline</a>
+    <a href="#ladder">3. Encoding ladders and codecs</a>
+    <a href="#protocols">4. HLS, DASH and CMAF</a>
+    <a href="#abr">5. Adaptive bitrate player ▶</a>
+    <a href="#cdn">6. Delivery: CDNs at scale</a>
+    <a href="#cost">7. Cost model ▶</a>
+    <a href="#live">8. Live streaming</a>
+    <a href="#meta">9. Metadata, DRM &amp; QoE analytics</a>
+    <a href="#clouds">10. Azure &amp; AWS reference</a>
+    <a href="#incidents">11. Real-world incidents</a>
+    <a href="#qa">12. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="req">
+    <h2>1. Requirements &amp; estimates</h2>
+    <div class="two">
+      <div>
+        <h3>Functional</h3>
+        <ul>
+          <li>Creators upload videos (up to hours, many GB); viewers watch on phones, TVs, browsers.</li>
+          <li>Playback starts fast, adapts to the network, seeks instantly; resumes where you left off.</li>
+          <li>Search, recommendations, comments, view counts.</li>
+          <li>Premium content protected with DRM; geo restrictions.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Numbers (YouTube-like)</h3>
+        <ul>
+          <li>500 hours uploaded per minute → 720k hours/day to transcode.</li>
+          <li>1B+ hours watched per day = ~42M concurrent viewers on average; at 3 Mbit/s that is ~125 Tbit/s average, with peaks well above that.</li>
+          <li>Startup time &lt; 2 s, rebuffering &lt; 0.5% of watch time.</li>
+          <li><b>Egress dominates cost</b>; storage grows forever; transcoding is a huge batch workload.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="upload">
+    <h2>2. Upload and transcoding pipeline</h2>
+    <div class="path">
+      <span>Creator</span><i>→ resumable upload →</i>
+      <span>Raw bucket<small>original kept</small></span><i>→ event →</i>
+      <span>Workflow (DAG)<small>orchestrator</small></span><i>→</i>
+      <span>Split into chunks<small>e.g. 10 s at keyframes</small></span><i>→ parallel →</i>
+      <span>Encode chunk × rendition × codec</span><i>→</i>
+      <span>Package<small>HLS / DASH, DRM</small></span><i>→</i>
+      <span>Output bucket → CDN</span>
+    </div>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Upload</b>: multipart / resumable uploads directly to object storage with pre-signed URLs (blob storage lesson); metadata row status UPLOADING → PROCESSING.</li>
+          <li><b>Validate</b> (container, codecs, duration), scan, extract metadata, generate thumbnails and preview sprites.</li>
+          <li><b>Split and parallelise</b>: a 2-hour film split into 10-second chunks becomes ~720 independent jobs per rendition; thousands of workers finish in minutes instead of hours. Stitching is cheap because chunks start at keyframes.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Workflow engine</b> (Temporal, Step Functions, Durable Functions, Conductor) tracks the DAG: retries per task, idempotent outputs keyed by (video, chunk, rendition), resume after worker loss.</li>
+          <li><b>Priorities</b>: publish the low resolutions first so the video is watchable within minutes; encode expensive codecs (AV1) later, and only for videos that get views.</li>
+          <li><b>Compute</b>: spot / preemptible instances (chunks are short and retryable), GPUs or dedicated encoding hardware (YouTube's VCU ASICs) for scale.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="ladder">
+    <h2>3. Encoding ladders and codecs</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Rendition</th><th>Resolution</th><th>H.264 bitrate (typical)</th><th>Same quality in AV1</th></tr>
+      <tr><td>240p</td><td>426×240</td><td>0.3 Mbit/s</td><td>~0.15</td></tr>
+      <tr><td>360p</td><td>640×360</td><td>0.7</td><td>~0.35</td></tr>
+      <tr><td>480p</td><td>854×480</td><td>1.2</td><td>~0.6</td></tr>
+      <tr><td>720p</td><td>1280×720</td><td>2.5</td><td>~1.3</td></tr>
+      <tr><td>1080p</td><td>1920×1080</td><td>5</td><td>~2.5</td></tr>
+      <tr><td>4K</td><td>3840×2160</td><td>15–20</td><td>~8</td></tr>
+    </table></div>
+    <ul>
+      <li><b>Codecs</b>: H.264 / AVC plays everywhere; HEVC ~40% smaller but patent-encumbered; VP9 and AV1 ~30–50% smaller than H.264, royalty-free, more expensive to encode (AV1 several times slower). Store several, serve the best the device supports.</li>
+      <li><b>Per-title / per-shot encoding</b>: a cartoon needs far fewer bits than a football match at the same quality; choose the ladder per video (or per scene) by measuring quality (VMAF). Netflix reported ~20% savings.</li>
+      <li><b>Encode once, serve millions</b>: spending 10× more CPU on encoding a popular video pays back in egress within hours. Spend little on the long tail nobody watches.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="protocols">
+    <h2>4. HLS, DASH and CMAF</h2>
+<pre><span class="kw"># HLS master playlist: one entry per rendition; the player picks</span>
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.4d401e,mp4a.40.2"
+360p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+720p/index.m3u8
+
+<span class="kw"># 720p/index.m3u8: the media playlist lists ~4-second segments</span>
+#EXT-X-TARGETDURATION:4
+#EXTINF:4.000,
+seg_00001.m4s
+#EXTINF:4.000,
+seg_00002.m4s</pre>
+    <ul>
+      <li><b>Segmented HTTP streaming</b>: video is cut into 2–6 s segments, each available in every rendition, served as ordinary cacheable files over HTTP. No special streaming servers; any CDN works.</li>
+      <li><b>HLS</b> (Apple, required on iOS Safari) and <b>MPEG-DASH</b> (everyone else) describe the same idea; <b>CMAF</b> (fragmented MP4) lets one set of segments serve both, halving storage and CDN cache footprint.</li>
+      <li>Segments at all renditions start at the same keyframes, so the player can switch rendition at any segment boundary.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="abr">
+    <h2>5. Adaptive bitrate player ▶</h2>
+    <p class="lead">The player, not the server, picks the bitrate of each 4-second segment. Too high and the buffer drains and playback stalls; too low and the picture looks bad. Watch 5 minutes of playback on different networks with different algorithms.</p>
+    <div class="form">
+      <label><span>Network</span><select id="ab-n"><option value="stable">Stable home Wi-Fi (~6 Mbit/s)</option><option value="mobile" selected>Mobile, fluctuating (1–8 Mbit/s)</option><option value="drop">Sudden drop to 1.2 Mbit/s for a minute</option><option value="tunnel">Train with tunnels (dead spots)</option></select></label>
+      <label><span>Algorithm</span><select id="ab-a"><option value="fixed">Always 1080p (no adaptation)</option><option value="tput" selected>Throughput-based</option><option value="buffer">Buffer-based (BBA)</option><option value="hybrid">Hybrid (throughput × buffer safety)</option></select></label>
+      <label><span>Maximum buffer <b id="ab-bv"></b></span><input type="range" id="ab-b" min="8" max="60" step="4" value="30"></label>
+    </div>
+    <div class="kpis" id="ab-kpis"></div>
+    <svg id="ab-svg" class="chart" viewBox="0 0 760 270"></svg>
+    <div class="tablewrap"><table id="ab-table"></table></div>
+    <div class="callout info" id="ab-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="cdn">
+    <h2>6. Delivery: CDNs at scale</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Popularity is extremely skewed</b>: a small catalogue share serves most views. The CDN edge holds the head; regional mid-tier caches and an origin shield hold the torso; the long tail comes from origin storage.</li>
+          <li><b>Own CDN appliances inside ISPs</b> (Netflix Open Connect, Google Global Cache): servers placed in ISP networks, <b>pre-filled overnight</b> with what each region is predicted to watch tomorrow. Most bytes never cross the internet backbone.</li>
+          <li><b>Multi-CDN</b> with real-user measurements steering each session to the best-performing CDN; failover when one degrades.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Steering at session start</b>: the playback API returns manifest URLs pointing at the chosen CDN / appliance, signed and expiring.</li>
+          <li><b>Range requests and byte-range segments</b> reduce object counts; HTTP/2 or HTTP/3 to cut latency on lossy mobile networks.</li>
+          <li><b>Prefetch</b> the first segments of what the user is likely to click next (thumbnails, autoplay previews) for instant start.</li>
+          <li><b>Origin protection</b>: a viral video must hit the origin once per region, not once per viewer (request coalescing at the shield).</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="cost">
+    <h2>7. Cost model ▶</h2>
+    <p class="lead">Three big lines: storing every rendition forever, transcoding new uploads, and delivering bytes to viewers. Play with the numbers to see which one dominates and what an efficient codec saves.</p>
+    <div class="form">
+      <label><span>Hours uploaded per day <b id="co-uv"></b></span><input type="range" id="co-u" min="2" max="6" step="0.1" value="4"></label>
+      <label><span>Hours watched per day <b id="co-wv"></b></span><input type="range" id="co-w" min="5" max="9" step="0.1" value="7"></label>
+      <label><span>Average delivered bitrate (H.264) <b id="co-bv"></b></span><input type="range" id="co-b" min="0.5" max="10" step="0.5" value="3"></label>
+      <label><span>Codecs</span><select id="co-c"><option value="h264">H.264 only</option><option value="av1" selected>H.264 + AV1 for capable devices</option></select></label>
+      <label><span>Share of views on AV1-capable devices <b id="co-av"></b></span><input type="range" id="co-a" min="0" max="100" step="5" value="60"></label>
+      <label><span>CDN egress price per GB <b id="co-pv"></b></span><input type="range" id="co-p" min="0.002" max="0.08" step="0.002" value="0.02"></label>
+    </div>
+    <div class="tablewrap"><table id="co-table"></table></div>
+    <div class="callout info" id="co-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="live">
+    <h2>8. Live streaming</h2>
+    <div class="path">
+      <span>Broadcaster<small>RTMP / SRT / WebRTC (WHIP)</small></span><i>→</i>
+      <span>Ingest edge</span><i>→</i>
+      <span>Live transcoder<small>real-time ladder</small></span><i>→</i>
+      <span>Packager<small>LL-HLS / LL-DASH, CMAF chunks</small></span><i>→</i>
+      <span>CDN</span><i>→</i>
+      <span>Viewers</span>
+    </div>
+    <div class="tablewrap"><table>
+      <tr><th>Latency class</th><th>Glass-to-glass</th><th>Technique</th><th>Use</th></tr>
+      <tr><td>Standard HLS / DASH</td><td>15–30 s</td><td>6 s segments, 3-segment buffer</td><td>Broadcast TV, most events</td></tr>
+      <tr><td>Low-latency HLS / DASH</td><td>2–5 s</td><td>Partial segments (CMAF chunks) delivered while being encoded, blocking playlist reloads</td><td>Sports, live shopping, Q&amp;A</td></tr>
+      <tr><td>Real-time</td><td>&lt; 500 ms</td><td>WebRTC via SFUs (selective forwarding units)</td><td>Calls, auctions, betting, interactive streams; costlier to scale</td></tr>
+    </table></div>
+    <p>Live differs from VOD: transcoding must keep up in real time (no second chance), redundancy means duplicate ingest and encoders, the CDN sees millions of viewers requesting the <i>same</i> newest segment at once (request coalescing is essential), and DVR / replay turns the live stream into VOD afterwards.</p>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="meta">
+    <h2>9. Metadata, DRM &amp; QoE analytics</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Metadata</b> (title, owner, renditions, status, captions) in a sharded relational or document store, cached heavily; search in a search engine; recommendations in a separate ML system.</li>
+          <li><b>View counts</b> via event streams and aggregation (approximate, deduplicated by session), never a row increment per view.</li>
+          <li><b>Watch progress</b> written every ~10 s per session to a key-value store, for resume across devices.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>DRM</b>: segments encrypted (CENC / CBCS) at packaging; the player gets a licence from Widevine (Android, Chrome), FairPlay (Apple) or PlayReady (Windows, Xbox, TVs) after an entitlement check. Signed, expiring URLs for non-DRM content.</li>
+          <li><b>QoE metrics</b> from players: startup time, rebuffering ratio, average bitrate, rendition switches, errors, per CDN, ISP, device and region; they drive CDN steering and ladder tuning.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="clouds">
+    <h2>10. Azure &amp; AWS reference</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Component</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Storage</td><td>Blob Storage (hot / cool tiers)</td><td>S3 (Intelligent-Tiering)</td></tr>
+      <tr><td>Transcoding</td><td>Azure Media Services was retired in June 2024: use FFmpeg on AKS / Batch (GPU or spot VMs) or a partner encoding service</td><td>Elemental MediaConvert (VOD), MediaLive (live)</td></tr>
+      <tr><td>Packaging, DRM</td><td>Partner packagers / Shaka Packager on AKS; Microsoft PlayReady</td><td>Elemental MediaPackage, SPEKE key exchange</td></tr>
+      <tr><td>CDN</td><td>Azure Front Door, partner CDNs</td><td>CloudFront</td></tr>
+      <tr><td>Live, low latency</td><td>Partner services; Azure Communication Services for real-time calls</td><td>Amazon IVS (low-latency and real-time streaming)</td></tr>
+      <tr><td>Workflow</td><td>Durable Functions / Logic Apps</td><td>Step Functions</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="incidents">
+    <h2>11. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>Origin overloaded when a live match started</td><td>Millions of players requested the same new segment; CDN misses all went to origin</td><td>Origin shield with request coalescing, pre-warmed edges, segment pre-push</td></tr>
+      <tr><td>Rebuffering spiked on one ISP every evening</td><td>CDN peering link saturated at prime time</td><td>Multi-CDN steering on real-user metrics, ISP-embedded caches</td></tr>
+      <tr><td>New uploads stuck in "processing" for hours</td><td>Transcoding queue shared with a bulk re-encode of the catalogue</td><td>Priority lanes: new uploads first, backfills on spare capacity</td></tr>
+      <tr><td>Players picked the top rendition and stalled on mobile</td><td>Throughput estimate taken from the first fast segment (from cache)</td><td>Conservative estimates (harmonic mean, safety factor), buffer-aware ABR</td></tr>
+      <tr><td>Egress bill doubled after a redesign</td><td>Autoplay previews at full resolution on the home page</td><td>Low-bitrate preview renditions, autoplay only when visible and on Wi-Fi</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="qa">
+    <h2>12. Interview Q&amp;A</h2>
+    <details><summary>Walk me through what happens when a video is uploaded.</summary>Resumable multipart upload directly to object storage via pre-signed URLs; a storage event starts a workflow: validate and scan, extract metadata and thumbnails, split into keyframe-aligned chunks, encode each chunk into every rendition and codec in parallel on a worker fleet, stitch and package into CMAF segments with HLS and DASH manifests (encrypting for DRM), write outputs to the origin bucket, update metadata to READY, warm the CDN if the channel is popular. Low renditions are published first.</details>
+    <details><summary>How does adaptive bitrate streaming work?</summary>The video exists at several bitrates, each cut into aligned segments of a few seconds. The player downloads a manifest listing them, measures throughput and watches its buffer, and for each next segment picks the highest bitrate it can sustain. Throughput-based algorithms react to measured bandwidth; buffer-based ones choose by buffer level; production players combine both. Switching happens at segment boundaries, so it is seamless.</details>
+    <details><summary>Why HTTP segments instead of a streaming protocol?</summary>Segments are plain files: they are cached by any CDN, scale with existing HTTP infrastructure, traverse firewalls and NATs, and enable adaptive bitrate switching per segment. Stateful streaming servers (RTMP, RTSP) don't scale cheaply to millions of viewers. The cost is latency, mitigated by low-latency HLS / DASH or WebRTC where needed.</details>
+    <details><summary>How do you reduce delivery cost?</summary>Better compression where it pays (AV1 / HEVC, per-title encoding) for popular content; high CDN hit ratios via origin shields and tiered caches; ISP-embedded caches pre-filled off-peak; sensible default bitrates on mobile; low-bitrate autoplay previews; and negotiated commit pricing with multiple CDNs.</details>
+    <details><summary>How would you support 10 million concurrent viewers of a live event?</summary>Redundant ingest and real-time transcoding into a ladder; CMAF packaging; a multi-CDN with origin shields and request coalescing so each new segment is fetched from origin once per shield; pre-scaled edges; low-latency HLS if interactivity matters; players with conservative ABR and jittered startup; a fallback lower-quality ladder if capacity runs short. Real-time WebRTC only for the small interactive subset.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+  /* ---------- 5. ABR player ---------- */
+  const LADDER = [{ k: 300, n: '240p' }, { k: 700, n: '360p' }, { k: 1200, n: '480p' }, { k: 2500, n: '720p' }, { k: 5000, n: '1080p' }];
+  const SEG = 4, T = 300;
+  function trace(kind) {
+    const r = rng(kind.length * 7 + 3), bw = [];
+    let level = 4500;
+    for (let t = 0; t < T + 120; t++) {
+      let v;
+      if (kind === 'stable') v = 6000 * (0.9 + r() * 0.2);
+      else if (kind === 'mobile') { level = Math.max(900, Math.min(8000, level + (r() - 0.5) * 1400)); v = level * (0.75 + r() * 0.5); }
+      else if (kind === 'drop') v = (t >= 90 && t < 150 ? 1200 : 7000) * (0.9 + r() * 0.2);
+      else v = ((t % 70) >= 52 ? 150 : 5500) * (0.85 + r() * 0.3);
+      bw.push(v);
+    }
+    return bw;
+  }
+  function chooseBitrate(alg, hist, buffer, maxBuf) {
+    const top = LADDER.length - 1;
+    if (alg === 'fixed') return 4;
+    const recent = hist.slice(-3);
+    const est = recent.length ? recent.length / recent.reduce((a, b) => a + 1 / b, 0) : 1000;   // harmonic mean (kbit/s)
+    const byTput = f => { let i = 0; LADDER.forEach((l, j) => { if (l.k <= est * f) i = j; }); return i; };
+    if (alg === 'tput') return byTput(0.85);
+    const reservoir = Math.min(8, maxBuf * 0.25), cushion = Math.max(reservoir + 4, maxBuf * 0.8);
+    const byBuf = buffer <= reservoir ? 0 : buffer >= cushion ? top : Math.floor((buffer - reservoir) / (cushion - reservoir) * top);
+    if (alg === 'buffer') return byBuf;
+    const f = 0.5 + 0.5 * Math.min(1, buffer / (maxBuf * 0.6));
+    return Math.min(byTput(f), buffer < reservoir ? Math.max(0, byBuf) : top);
+  }
+  function play(netKind, alg, maxBuf) {
+    const bw = trace(netKind), dt = 0.05;
+    let t = 0, buffer = 0, playing = false, started = null, stall = 0, stalls = 0, dl = null, hist = [], segs = [], switches = 0, last = null;
+    const series = [];
+    while (t < T) {
+      const b = bw[Math.floor(t)];
+      if (dl) { dl.left -= b * dt; if (dl.left <= 0) { buffer += SEG; hist.push(dl.size / (t + dt - dl.start)); segs.push(dl.i); dl = null; } }
+      if (!dl && buffer + SEG <= maxBuf) {
+        const i = chooseBitrate(alg, hist, buffer, maxBuf);
+        if (last !== null && i !== last) switches++;
+        last = i; dl = { i, size: LADDER[i].k * SEG, left: LADDER[i].k * SEG, start: t };
+      }
+      if (playing) { buffer -= dt; if (buffer <= 0) { buffer = 0; playing = false; stalls++; } }
+      else if (buffer >= SEG) { playing = true; if (started === null) started = t; }
+      else if (started !== null) stall += dt;
+      if (Math.abs(t - Math.round(t)) < dt / 2) series.push({ t: Math.round(t), bw: b, br: last === null ? 0 : LADDER[last].k, buf: buffer });
+      t += dt;
+    }
+    const avg = segs.length ? segs.reduce((a, i) => a + LADDER[i].k, 0) / segs.length : 0;
+    const watch = T - (started || T);
+    return { series, startup: started, stall, stalls, avg, switches, segs: segs.length, rebufRatio: watch > 0 ? stall / (watch + stall) : 1, qoe: avg / 1000 - 3 * stall / 10 - 0.05 * switches };
+  }
+  const ALGS = [['fixed', 'Always 1080p'], ['tput', 'Throughput-based'], ['buffer', 'Buffer-based'], ['hybrid', 'Hybrid']];
+  function renderAb() {
+    const net = $('ab-n').value, alg = $('ab-a').value, maxBuf = +$('ab-b').value;
+    $('ab-bv').textContent = maxBuf + ' s';
+    const r = play(net, alg, maxBuf);
+    $('ab-kpis').innerHTML = [
+      ['Startup time', r.startup === null ? 'never' : r.startup.toFixed(1) + ' s', r.startup > 3 ? 'bad' : r.startup > 1.5 ? 'meh' : 'good', 'until the first segment is buffered'],
+      ['Rebuffering', r.stall.toFixed(1) + ' s (' + r.stalls + '×)', r.stall > 5 ? 'bad' : r.stall > 0 ? 'meh' : 'good', (r.rebufRatio * 100).toFixed(1) + '% of watch time'],
+      ['Average bitrate', (r.avg / 1000).toFixed(2) + ' Mbit/s', r.avg > 3000 ? 'good' : r.avg > 1500 ? 'meh' : 'bad', r.segs + ' segments downloaded'],
+      ['Quality switches', r.switches, r.switches > 25 ? 'meh' : 'good', 'frequent switches are noticeable']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const W = 760, H = 270, X0 = 50, Y0 = 14, PW = W - X0 - 44, PH = H - Y0 - 40, maxK = 9000;
+    const x = t => X0 + t / T * PW, y = k => Y0 + PH - Math.min(1, k / maxK) * PH, yb = s => Y0 + PH - Math.min(1, s / 60) * PH;
+    let s = '';
+    [0, 2000, 4000, 6000, 8000].forEach(k => s += '<line x1="' + X0 + '" x2="' + (X0 + PW) + '" y1="' + y(k) + '" y2="' + y(k) + '" stroke="var(--border)"/><text x="' + (X0 - 6) + '" y="' + (y(k) + 4) + '" font-size="10" text-anchor="end" fill="var(--muted)">' + k / 1000 + ' Mb</text>');
+    [0, 20, 40, 60].forEach(b => s += '<text x="' + (X0 + PW + 6) + '" y="' + (yb(b) + 4) + '" font-size="10" fill="var(--warn)">' + b + ' s</text>');
+    for (let t = 0; t <= T; t += 60) s += '<text x="' + x(t) + '" y="' + (H - 22) + '" font-size="10" text-anchor="middle" fill="var(--muted)">' + t / 60 + ' min</text>';
+    s += '<text x="' + (X0 + PW) + '" y="' + (H - 4) + '" font-size="10" text-anchor="end" fill="var(--muted)">grey: network bandwidth · purple: bitrate chosen · orange: buffer (right axis) · red: stalls</text>';
+    s += '<polygon fill="var(--muted)" opacity=".18" points="' + x(0) + ',' + y(0) + ' ' + r.series.map(p => x(p.t).toFixed(1) + ',' + y(p.bw).toFixed(1)).join(' ') + ' ' + x(r.series[r.series.length - 1].t) + ',' + y(0) + '"/>';
+    s += '<polyline fill="none" stroke="var(--c)" stroke-width="2.4" points="' + r.series.map((p, i) => (i ? x(p.t).toFixed(1) + ',' + y(r.series[i - 1].br).toFixed(1) + ' ' : '') + x(p.t).toFixed(1) + ',' + y(p.br).toFixed(1)).join(' ') + '"/>';
+    s += '<polyline fill="none" stroke="var(--warn)" stroke-width="1.6" points="' + r.series.map(p => x(p.t).toFixed(1) + ',' + yb(p.buf).toFixed(1)).join(' ') + '"/>';
+    r.series.forEach((p, i) => { if (i && p.buf === 0 && r.startup !== null && p.t > r.startup) s += '<rect x="' + x(p.t) + '" y="' + (Y0 + PH - 6) + '" width="' + (PW / T + 0.5) + '" height="6" fill="#dc2626"/>'; });
+    $('ab-svg').innerHTML = s;
+    const all = ALGS.map(([id, name]) => ({ id, name, r: play(net, id, maxBuf) }));
+    const best = Math.max(...all.map(a => a.r.qoe));
+    $('ab-table').innerHTML = '<tr><th>Algorithm (same network)</th><th>Stall time</th><th>Average bitrate</th><th>Switches</th><th>Simple QoE score</th></tr>' + all.map(a => '<tr' + (a.id === alg ? ' style="font-weight:700"' : '') + '><td>' + a.name + '</td><td class="' + (a.r.stall > 5 ? 'bad' : a.r.stall > 0 ? 'meh' : 'good') + '">' + a.r.stall.toFixed(1) + ' s</td><td>' + (a.r.avg / 1000).toFixed(2) + ' Mbit/s</td><td>' + a.r.switches + '</td><td class="' + (a.r.qoe >= best - 0.05 ? 'good' : '') + '">' + a.r.qoe.toFixed(2) + '</td></tr>').join('');
+    $('ab-note').innerHTML = alg === 'fixed' ? 'Without adaptation the player requests 5 Mbit/s segments whatever the network does: every dip below that drains the buffer and the video freezes. Viewers hate stalls far more than lower resolution.' :
+      alg === 'tput' ? 'Throughput-based ABR follows measured bandwidth (harmonic mean of the last 3 segments × 0.85). It adapts quickly but is easily fooled by noisy estimates and switches often; it ignores how much buffer it has to spare.' :
+      alg === 'buffer' ? 'Buffer-based ABR (BBA) picks quality from the buffer level alone: lowest when the buffer is below the reservoir, highest when it is nearly full. Stable and stall-resistant, but slow to start (low quality until the buffer fills) and it needs a large buffer, which live streaming doesn’t have.' :
+      'The hybrid uses throughput with a safety factor that relaxes as the buffer grows: cautious at startup and after drops, ambitious when well buffered. Production players (dash.js BOLA / dynamic, Shaka, ExoPlayer, Netflix and YouTube players) all combine both signals.';
+    return { r, all };
+  }
+  ['ab-n', 'ab-a', 'ab-b'].forEach(id => { $(id).onchange = renderAb; });
+  $('ab-b').oninput = () => { $('ab-bv').textContent = $('ab-b').value + ' s'; };
+  renderAb();
+
+  /* ---------- 7. Cost model ---------- */
+  function cost(o) {
+    const ladderMbps = 0.3 + 0.7 + 1.2 + 2.5 + 5;                       // H.264 ladder sum, 1080p max
+    const gbPerHourH264 = ladderMbps * 3600 / 8 / 1000, gbPerHourAv1 = gbPerHourH264 * 0.5, originalGb = 6;
+    const perHourStored = gbPerHourH264 + (o.av1 ? gbPerHourAv1 : 0) + originalGb;
+    const storageMonthTB = o.up * 30 * perHourStored / 1000;
+    const encodeMinutes = o.up * 60 * (5 + (o.av1 ? 5 * 4 : 0));            // output minutes; AV1 ~4× the cost of an H.264 rendition
+    const encodeCost = encodeMinutes * 30 * 0.0075;
+    const av1Share = o.av1 ? o.av1Share : 0;
+    const effMbps = o.mbps * (1 - av1Share) + o.mbps * 0.5 * av1Share;
+    const egressPBday = o.watch * 3600 * effMbps / 8 / 1e9;               // PB per day
+    const egressCost = egressPBday * 1e6 * 30 * o.price;
+    return { perHourStored, storageMonthTB, storageCostMonth: storageMonthTB * 1000 * 0.015 * 12, encodeCost, egressPBday, egressCost, effMbps, peakTbps: o.watch * effMbps / 1e6 / 24 * 2.5 };
+  }
+  const usd = v => v >= 1e9 ? '$' + (v / 1e9).toFixed(2) + 'B' : v >= 1e6 ? '$' + (v / 1e6).toFixed(2) + 'M' : v >= 1e3 ? '$' + (v / 1e3).toFixed(0) + 'k' : '$' + v.toFixed(0);
+  const big = v => v >= 1e9 ? (v / 1e9).toFixed(1) + 'B' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(0) + 'k' : v.toFixed(0);
+  function renderCo() {
+    const o = { up: Math.round(Math.pow(10, +$('co-u').value)), watch: Math.round(Math.pow(10, +$('co-w').value)), mbps: +$('co-b').value, av1: $('co-c').value === 'av1', av1Share: +$('co-a').value / 100, price: +$('co-p').value };
+    $('co-uv').textContent = big(o.up) + ' h'; $('co-wv').textContent = big(o.watch) + ' h'; $('co-bv').textContent = o.mbps + ' Mbit/s'; $('co-av').textContent = Math.round(o.av1Share * 100) + '%'; $('co-pv').textContent = '$' + o.price.toFixed(3);
+    const r = cost(o), h264 = cost({ ...o, av1: false });
+    const total = r.storageCostMonth + r.encodeCost + r.egressCost;
+    $('co-table').innerHTML = '<tr><th>Cost line</th><th>Volume</th><th>Monthly cost (illustrative)</th><th>Share</th></tr>' +
+      '<tr><td><b>Storage</b> (grows every month)</td><td>+' + r.storageMonthTB.toFixed(0) + ' TB/month (' + r.perHourStored.toFixed(1) + ' GB per hour of video)</td><td>' + usd(r.storageCostMonth) + ' <small>(month 12)</small></td><td>' + Math.round(r.storageCostMonth / total * 100) + '%</td></tr>' +
+      '<tr><td><b>Transcoding</b></td><td>' + big(o.up) + ' h/day × ' + (o.av1 ? '5 H.264 + 5 AV1' : '5 H.264') + ' renditions</td><td>' + usd(r.encodeCost) + '</td><td>' + Math.round(r.encodeCost / total * 100) + '%</td></tr>' +
+      '<tr><td><b>Delivery (CDN egress)</b></td><td>' + (r.egressPBday >= 1 ? r.egressPBday.toFixed(1) + ' PB' : (r.egressPBday * 1000).toFixed(0) + ' TB') + '/day, ~' + r.peakTbps.toFixed(1) + ' Tbit/s peak</td><td class="bad">' + usd(r.egressCost) + '</td><td>' + Math.round(r.egressCost / total * 100) + '%</td></tr>' +
+      '<tr><td><b>Total</b></td><td></td><td><b>' + usd(total) + '</b></td><td></td></tr>';
+    $('co-note').innerHTML = 'Delivery is ' + Math.round(r.egressCost / total * 100) + '% of the bill. ' + (o.av1 ? 'Adding AV1 costs ' + usd(r.encodeCost - h264.encodeCost + r.storageCostMonth - h264.storageCostMonth) + '/month more in encoding and extra storage (by month 12), and saves ' + usd(h264.egressCost - r.egressCost) + '/month in egress (' + Math.round((1 - r.effMbps / o.mbps) * 100) + '% fewer bytes): an easy trade for watched content. Encode AV1 only for videos with real viewership.' : 'Try adding AV1: it roughly halves the bytes delivered to capable devices.') + ' Big platforms cut egress further with ISP-embedded caches and committed CDN pricing; prices here are illustrative.';
+    return r;
+  }
+  ['co-u', 'co-w', 'co-b', 'co-c', 'co-a', 'co-p'].forEach(id => { $(id).oninput = renderCo; $(id).onchange = renderCo; });
+  renderCo();
+
+  window.__videoSim = { trace, play, chooseBitrate, cost, LADDER };
+})();
+</script>
+</body>
+</html>

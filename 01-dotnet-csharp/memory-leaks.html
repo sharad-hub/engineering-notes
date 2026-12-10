@@ -1,0 +1,786 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>.NET Memory Leaks</title>
+<link rel="stylesheet" href="../style.css">
+<style>
+  :root {
+    --c: #7c3aed; --c-soft: #ede9fe; --ok: #16a34a; --ok-soft: #dcfce7; --bad: #dc2626; --bad-soft: #fee2e2;
+    --warn: #d97706; --warn-soft: #fef3c7; --info: #0284c7; --info-soft: #e0f2fe; --idle: #cbd5e1;
+    --code-bg: #0f172a; --code-text: #e2e8f0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --c-soft: #2e1065; --ok-soft: #052e16; --bad-soft: #450a0a; --warn-soft: #451a03; --info-soft: #082f49; --idle: #475569; --code-bg: #020617; }
+  }
+  .layout { display: grid; grid-template-columns: 220px 1fr; gap: 28px; align-items: start; }
+  .layout > div { min-width: 0; }
+  nav.toc { position: sticky; top: 16px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; font-size: .9rem; max-height: calc(100vh - 32px); overflow-y: auto; }
+  nav.toc b { display: block; margin-bottom: 6px; color: var(--c); }
+  nav.toc a { display: block; padding: 3px 0; text-decoration: none; color: var(--muted); }
+  nav.toc a:hover { color: var(--c); }
+  section { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 22px 24px; margin-bottom: 22px; }
+  section > h2 { margin: 0 0 4px; color: var(--c); font-size: 1.45rem; }
+  section > .lead { margin: 0 0 14px; color: var(--muted); }
+  h3 { margin: 22px 0 6px; font-size: 1.12rem; }
+  pre { background: var(--code-bg); color: var(--code-text); border-radius: 10px; padding: 14px 16px; overflow-x: auto; font: 13.5px/1.55 Consolas, "Cascadia Code", monospace; margin: 10px 0; }
+  code { font-family: Consolas, "Cascadia Code", monospace; font-size: .92em; }
+  p code, li code, td code, h3 code, .callout code { background: var(--c-soft); padding: 1px 5px; border-radius: 5px; }
+  .kw { color: #c4b5fd; } .ty { color: #5eead4; } .cm { color: #94a3b8; font-style: italic; } .st { color: #fcd34d; }
+  .sh-p { color: #4ade80; } .sh-o { color: #94a3b8; } .sh-hot { color: #f87171; font-weight: 700; }
+  .callout { border-left: 5px solid var(--info); background: var(--info-soft); padding: 10px 14px; border-radius: 8px; margin: 12px 0; }
+  .callout.ok { border-color: var(--ok); background: var(--ok-soft); }
+  .callout.bad { border-color: var(--bad); background: var(--bad-soft); }
+  .callout.warn { border-color: var(--warn); background: var(--warn-soft); }
+  .callout ul, .callout ol { margin: 4px 0 0; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .two > * { min-width: 0; }
+  .tablewrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: .92rem; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { background: var(--c-soft); }
+  svg text { fill: var(--text); font-family: "Segoe UI", system-ui, sans-serif; }
+  .fig { background: var(--bg); border: 1px dashed var(--border); border-radius: 12px; padding: 12px; margin: 12px 0; }
+  .fig figcaption { font-size: .85rem; color: var(--muted); margin-top: 6px; text-align: center; }
+  details { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; margin: 8px 0; background: var(--bg); }
+  details summary { cursor: pointer; font-weight: 600; }
+  details[open] summary { color: var(--c); margin-bottom: 6px; }
+  .bn { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: .74rem; font-weight: 700; color: #fff; vertical-align: middle; }
+  .b-bad { background: var(--bad); } .b-ok { background: var(--ok); } .b-warn { background: var(--warn); } .b-info { background: var(--info); }
+
+  /* leak cards */
+  .leak { border: 1px solid var(--border); border-left: 5px solid var(--bad); border-radius: 12px; padding: 4px 16px 10px; margin: 14px 0; background: var(--bg); }
+  .leak h3 { margin-top: 12px; }
+  .leak .why { color: var(--muted); font-size: .93rem; margin: 2px 0 6px; }
+
+  /* step timeline */
+  .steps { position: relative; margin: 10px 0 0 6px; padding-left: 34px; border-left: 3px solid var(--c-soft); }
+  .step { position: relative; margin-bottom: 26px; }
+  .step::before { content: attr(data-n); position: absolute; left: -53px; top: -2px; width: 34px; height: 34px; border-radius: 50%; background: var(--c); color: #fff; font-weight: 800; display: grid; place-items: center; box-shadow: 0 0 0 5px var(--card); }
+  .step h3 { margin: 0 0 4px; }
+  .step .goal { color: var(--muted); font-size: .93rem; margin: 0 0 6px; }
+
+  /* terminal */
+  .term { background: #0b1020; border-radius: 12px; overflow: hidden; border: 1px solid #1e293b; }
+  .term .bar { display: flex; align-items: center; gap: 6px; padding: 8px 12px; background: #111827; }
+  .term .bar i { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
+  .term .bar span { color: #94a3b8; font-size: .8rem; margin-left: 8px; font-family: Consolas, monospace; }
+  .term .bar button { margin-left: auto; font: inherit; font-size: .8rem; background: #7c3aed; color: #fff; border: none; border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+  .term pre { margin: 0; border-radius: 0; min-height: 360px; max-height: 460px; overflow-y: auto; background: transparent; }
+  .term .note { display: block; color: #fbbf24; font-style: italic; }
+  .cursor { display: inline-block; width: 8px; background: #4ade80; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  /* GC animation */
+  .gc .obj { animation: gcfade 10s infinite; }
+  .gc .mark { animation: gcmark 10s infinite; }
+  .gc .phase1 { animation: ph1 10s infinite; } .gc .phase2 { animation: ph2 10s infinite; } .gc .phase3 { animation: ph3 10s infinite; }
+  @keyframes gcmark { 0%, 20% { stroke: #94a3b8; stroke-width: 1.5; } 30%, 100% { stroke: #16a34a; stroke-width: 3.5; } }
+  @keyframes gcfade { 0%, 50% { opacity: 1; } 62%, 92% { opacity: .08; } 100% { opacity: 1; } }
+  @keyframes ph1 { 0%, 18% { opacity: 1; } 22%, 100% { opacity: 0; } }
+  @keyframes ph2 { 0%, 20% { opacity: 0; } 24%, 48% { opacity: 1; } 52%, 100% { opacity: 0; } }
+  @keyframes ph3 { 0%, 50% { opacity: 0; } 55%, 95% { opacity: 1; } 100% { opacity: 0; } }
+
+  /* memory charts */
+  .draw { stroke-dasharray: 1400; stroke-dashoffset: 1400; animation: draw 7s ease-in-out infinite; }
+  @keyframes draw { 0% { stroke-dashoffset: 1400; } 70%, 100% { stroke-dashoffset: 0; } }
+  .paused * { animation-play-state: paused !important; }
+  .anim-btn { font: inherit; font-size: .85rem; border: 1px solid var(--c); background: transparent; color: var(--c); border-radius: 8px; padding: 4px 12px; cursor: pointer; }
+
+  @media (max-width: 860px) {
+    .layout { grid-template-columns: 1fr; }
+    nav.toc { position: static; max-height: none; }
+    .two { grid-template-columns: 1fr; }
+    section { padding: 18px 16px; }
+    .steps { padding-left: 26px; }
+    .step::before { left: -45px; width: 30px; height: 30px; }
+  }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0s !important; animation-iteration-count: 1 !important; } }
+</style>
+</head>
+<body style="--accent:#7c3aed">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← .NET / C# topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🧠 .NET memory leaks: cause, find, fix</h1>
+    <p>Part 9 of the .NET / C# series. How the GC decides what lives, the 12 most common leaks with code, and a step-by-step investigation that starts from an OOMKilled AKS pod</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#what">1. What a "leak" means in .NET</a>
+    <a href="#gc">2. GC in 5 minutes</a>
+    <a href="#shapes">3. Leak or not? Read the graph</a>
+    <a href="#containers">4. .NET in containers</a>
+    <a href="#causes">5. 12 common leaks + fixes</a>
+    <a href="#aks">6. Step by step from an AKS pod 🔎</a>
+    <a href="#sos">7. Dump analysis walkthrough ▶</a>
+    <a href="#native">8. Native / unmanaged leaks</a>
+    <a href="#prevent">9. Prevention &amp; monitoring</a>
+    <a href="#avoid">10. Things to avoid checklist</a>
+    <a href="#tools">11. Tools cheat sheet</a>
+    <a href="#qa">12. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="what">
+    <h2>1. What a "memory leak" means in .NET</h2>
+    <p class="lead">The GC frees every object that nothing can reach. So in .NET, a leak almost always means <b>something is still holding a reference you forgot about</b>.</p>
+    <div class="two">
+      <div class="callout bad" style="margin:0"><b>Managed leak</b> (about 90% of cases)<br>Objects stay <b>reachable from a GC root</b>: a static field, an event subscription, a cache, a timer, or the DI container. The GC is working correctly. It just isn't allowed to free them.</div>
+      <div class="callout warn" style="margin:0"><b>Unmanaged / native leak</b><br>Memory the GC doesn't track: native handles, <code>Marshal.AllocHGlobal</code>, native libraries (image processing, DB drivers), undisposed <code>SafeHandle</code>s, thread stacks. The GC heap looks fine, but the process keeps growing.</div>
+    </div>
+    <p>Things that <b>look like</b> leaks but aren't: a cache warming up to its limit, Server GC holding more memory than Workstation GC by design, LOH fragmentation, or load growing over time. That's why diagnosis starts by <b>reading the shape of the memory graph</b> (section 3).</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="gc">
+    <h2>2. The GC in 5 minutes</h2>
+    <p class="lead">The GC starts from the <b>roots</b> and marks everything it can reach. Anything unmarked is garbage and gets freed.</p>
+    <figure class="fig gc" id="fig-gc">
+      <svg viewBox="0 0 700 260" width="100%" role="img" aria-label="Animated mark and sweep: reachable objects stay, unreachable ones are collected, a leaked object stays because a static event holds it">
+        <g font-size="11.5">
+          <text x="10" y="18" font-weight="700" font-size="13">GC roots</text>
+          <rect x="10" y="30" width="120" height="32" rx="6" fill="#7c3aed"/><text x="70" y="50" text-anchor="middle" style="fill:#fff">Stack locals</text>
+          <rect x="10" y="90" width="120" height="32" rx="6" fill="#7c3aed"/><text x="70" y="110" text-anchor="middle" style="fill:#fff">Static fields</text>
+          <rect x="10" y="150" width="120" height="32" rx="6" fill="#7c3aed"/><text x="70" y="170" text-anchor="middle" style="fill:#fff">GC handles / timers</text>
+          <rect x="10" y="210" width="120" height="32" rx="6" fill="#7c3aed"/><text x="70" y="230" text-anchor="middle" style="fill:#fff">Finalizer queue</text>
+
+          <g stroke="#94a3b8" stroke-width="1.5" fill="none">
+            <path d="M130 46 H200"/><path d="M290 46 H350"/><path d="M130 106 H200"/><path d="M290 106 C330 106 330 170 360 170"/>
+          </g>
+          <rect class="mark" x="200" y="30" width="90" height="32" rx="6" fill="#dcfce7" stroke="#94a3b8"/><text x="245" y="50" text-anchor="middle" style="fill:#1e293b">Request</text>
+          <rect class="mark" x="350" y="30" width="90" height="32" rx="6" fill="#dcfce7" stroke="#94a3b8"/><text x="395" y="50" text-anchor="middle" style="fill:#1e293b">Order</text>
+          <rect class="mark" x="200" y="90" width="90" height="32" rx="6" fill="#fee2e2" stroke="#94a3b8"/><text x="245" y="105" text-anchor="middle" style="fill:#1e293b">static event</text><text x="245" y="117" text-anchor="middle" font-size="9.5" style="fill:#7f1d1d">PriceChanged</text>
+          <rect class="mark" x="360" y="154" width="130" height="32" rx="6" fill="#fee2e2" stroke="#94a3b8"/><text x="425" y="169" text-anchor="middle" style="fill:#1e293b">OldViewModel 🧟</text><text x="425" y="181" text-anchor="middle" font-size="9.5" style="fill:#7f1d1d">forgot to unsubscribe</text>
+
+          <g class="obj">
+            <rect x="540" y="30" width="110" height="32" rx="6" fill="#e2e8f0" stroke="#94a3b8"/><text x="595" y="50" text-anchor="middle" style="fill:#1e293b">temp string</text>
+            <rect x="540" y="90" width="110" height="32" rx="6" fill="#e2e8f0" stroke="#94a3b8"/><text x="595" y="110" text-anchor="middle" style="fill:#1e293b">old DTO</text>
+            <path d="M595 62 V90" stroke="#94a3b8" stroke-width="1.5"/>
+            <rect x="540" y="210" width="110" height="32" rx="6" fill="#e2e8f0" stroke="#94a3b8"/><text x="595" y="230" text-anchor="middle" style="fill:#1e293b">byte[] buffer</text>
+          </g>
+          <text class="phase1" x="300" y="245" font-size="13" font-weight="700" style="fill:#64748b">① Heap before GC</text>
+          <text class="phase2" x="300" y="245" font-size="13" font-weight="700" style="fill:#16a34a">② MARK: walk from roots (green = reachable)</text>
+          <text class="phase3" x="300" y="245" font-size="13" font-weight="700" style="fill:#dc2626">③ SWEEP: unreachable objects freed… but the 🧟 survives</text>
+        </g>
+      </svg>
+      <figcaption>The zombie view model is "garbage" to you, but it's reachable from a static event, so the GC must keep it. That's a leak.
+        <button class="anim-btn" data-toggle="fig-gc">⏯ Pause / play</button></figcaption>
+    </figure>
+    <h3>Generations &amp; heaps</h3>
+    <div class="tablewrap"><table>
+      <tr><th>Area</th><th>What lives there</th><th>Collected</th><th>Leak signal</th></tr>
+      <tr><td><b>Gen 0</b></td><td>New, short-lived objects</td><td>Very often, cheap</td><td>A high gen0 rate is normal</td></tr>
+      <tr><td><b>Gen 1</b></td><td>Buffer between gen0 and gen2</td><td>Often</td><td>—</td></tr>
+      <tr><td><b>Gen 2</b></td><td>Long-lived objects (caches, singletons)</td><td>Rarely; a full GC is expensive</td><td><b>Gen 2 size climbing after every full GC = classic leak</b></td></tr>
+      <tr><td><b>LOH</b> (Large Object Heap)</td><td>Objects ≥ <b>85,000 bytes</b> (big arrays and strings)</td><td>Only with gen2; <b>not compacted</b> by default</td><td>LOH growth or fragmentation from big buffers or JSON strings</td></tr>
+      <tr><td><b>POH</b> (Pinned Object Heap, .NET 5+)</td><td>Objects allocated as pinned</td><td>With gen2</td><td>Rarely an issue</td></tr>
+    </table></div>
+    <div class="two">
+      <div class="callout"><b>Workstation GC:</b> one heap, lower memory use. It's the default for console apps and desktop apps.</div>
+      <div class="callout"><b>Server GC:</b> one heap per core, higher throughput, <b>more memory</b>. It's the default for ASP.NET Core. In .NET 9, <b>DATAS</b> (on by default with Server GC) adapts the heap count to the load, so the footprint stays much lower.</div>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="shapes">
+    <h2>3. Leak or not? Read the memory graph first</h2>
+    <p class="lead">Before you take any dump, look at memory over <b>hours or days</b> in Grafana or Azure Monitor. The shape tells you most of the story.</p>
+    <figure class="fig" id="fig-shapes">
+      <svg viewBox="0 0 700 250" width="100%" role="img" aria-label="Three memory graph shapes: healthy sawtooth, cache plateau, and leak staircase until OOMKilled">
+        <g font-size="12">
+          <g transform="translate(0,0)">
+            <text x="10" y="18" font-weight="700" style="fill:#16a34a">✅ Healthy sawtooth</text>
+            <rect x="10" y="28" width="210" height="160" rx="6" fill="none" stroke="currentColor" opacity=".15"/>
+            <line x1="10" y1="50" x2="220" y2="50" stroke="#dc2626" stroke-dasharray="4 4"/><text x="150" y="45" font-size="10" style="fill:#dc2626">pod limit</text>
+            <polyline class="draw" fill="none" stroke="#16a34a" stroke-width="2.5" points="10,170 30,130 32,165 52,128 54,166 74,127 76,165 96,129 98,166 118,128 120,165 140,127 142,166 162,130 164,165 184,128 186,166 206,129 208,165 220,150"/>
+            <text x="10" y="210" font-size="11" style="fill:#64748b">Allocations rise, GC drops them</text>
+            <text x="10" y="225" font-size="11" style="fill:#64748b">back to the same floor. Fine.</text>
+          </g>
+          <g transform="translate(240,0)">
+            <text x="10" y="18" font-weight="700" style="fill:#d97706">⚠️ Plateau (cache warm-up)</text>
+            <rect x="10" y="28" width="210" height="160" rx="6" fill="none" stroke="currentColor" opacity=".15"/>
+            <line x1="10" y1="50" x2="220" y2="50" stroke="#dc2626" stroke-dasharray="4 4"/>
+            <polyline class="draw" fill="none" stroke="#d97706" stroke-width="2.5" points="10,175 30,150 32,160 52,128 54,140 74,112 76,122 96,100 98,108 118,96 120,104 140,94 142,102 162,95 164,102 184,94 186,101 206,95 208,101 220,96"/>
+            <text x="10" y="210" font-size="11" style="fill:#64748b">Grows, then levels off below the</text>
+            <text x="10" y="225" font-size="11" style="fill:#64748b">limit. Bounded cache: not a leak.</text>
+          </g>
+          <g transform="translate(480,0)">
+            <text x="10" y="18" font-weight="700" style="fill:#dc2626">❌ Leak staircase</text>
+            <rect x="10" y="28" width="210" height="160" rx="6" fill="none" stroke="currentColor" opacity=".15"/>
+            <line x1="10" y1="50" x2="220" y2="50" stroke="#dc2626" stroke-dasharray="4 4"/>
+            <polyline class="draw" fill="none" stroke="#dc2626" stroke-width="2.5" points="10,175 28,155 30,165 48,142 50,152 68,128 70,138 88,114 90,124 108,100 110,110 128,86 130,96 148,72 150,82 168,58 172,50 174,178 192,160 194,168 212,148 220,140"/>
+            <text x="170" y="44" font-size="10" font-weight="700" style="fill:#dc2626">💥 OOMKilled</text>
+            <text x="10" y="210" font-size="11" style="fill:#64748b">The floor after each GC keeps rising,</text>
+            <text x="10" y="225" font-size="11" style="fill:#64748b">hits the limit, restarts, repeats.</text>
+          </g>
+        </g>
+      </svg>
+      <figcaption>Watch the <b>floor after each GC</b>, not the peaks. <button class="anim-btn" data-toggle="fig-shapes">⏯ Pause / play</button></figcaption>
+    </figure>
+    <div class="tablewrap"><table>
+      <tr><th>What you see</th><th>Most likely</th></tr>
+      <tr><td>Floor rises steadily with <b>traffic</b>, and stays high when traffic drops</td><td>Managed leak (per-request objects retained)</td></tr>
+      <tr><td>Floor rises steadily with <b>time</b>, even with no traffic</td><td>Timer, background job, or polling loop leak</td></tr>
+      <tr><td>Process working set grows while <b>GC heap size stays flat</b></td><td>Native / unmanaged leak, or fragmentation</td></tr>
+      <tr><td>Memory spikes only during specific operations, then recovers</td><td>Large allocations (exports, big JSON). This is an <b>allocation</b> problem, not a leak.</td></tr>
+      <tr><td>High but stable, near the limit</td><td>Pod limit too low for Server GC or cache size. Tune it; it's not a leak.</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="containers">
+    <h2>4. .NET in containers: know these before blaming the code</h2>
+    <ul>
+      <li><b>.NET respects cgroup limits.</b> With a memory limit set, the GC heap hard limit defaults to <b>75% of the container limit</b>. The other 25% is for native memory, thread stacks, and so on.</li>
+      <li><b>No limit set means no GC heap limit.</b> The GC sizes itself against the node's memory, so the pod can grow until it's evicted or OOM-killed. <b>Always set <code>resources.limits.memory</code>.</b></li>
+      <li><b>OOMKilled = exit code 137</b> (SIGKILL from the kernel). The process is killed instantly: no exception, no logs, no crash dump. You have to catch it <i>before</i> it dies (step 4).</li>
+      <li><b>Server GC in small pods</b> (e.g. 512 Mi) can look "leaky" because it keeps bigger heaps. Consider <code>DOTNET_gcServer=0</code>, <code>DOTNET_GCConserveMemory</code> (0–9), or upgrading to .NET 9 for DATAS.</li>
+      <li>Kubernetes watches the <b>working set</b> (<code>container_memory_working_set_bytes</code>), not the GC heap size. Compare both.</li>
+    </ul>
+<pre class="hl"># deployment.yaml: settings that matter for memory
+resources:
+  requests: { memory: "512Mi", cpu: "250m" }
+  limits:   { memory: "1Gi" }            # GC heap limit ≈ 768Mi by default
+env:
+  - name: DOTNET_GCHeapHardLimitPercent  # optional: override the 75% default
+    value: "0x46"                         # HEX! 0x46 = 70%
+  - name: DOTNET_gcServer                # optional: Workstation GC for tiny pods
+    value: "0"</pre>
+    <div class="callout warn"><b>Gotcha:</b> the <code>DOTNET_GC*</code> numeric env vars are read as <b>hexadecimal</b>. <code>"70"</code> means 112%. If you set them in <code>runtimeconfig.json</code> (<code>System.GC.HeapHardLimitPercent</code>), they're decimal.</div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="causes">
+    <h2>5. The 12 most common .NET leaks, with fixes</h2>
+    <p class="lead">For each: the bug, why the GC can't free it, and the fix. These come up again and again in real code reviews and in interviews.</p>
+
+    <div class="leak">
+      <h3>1. Unbounded static collection / "cache" <span class="bn b-bad">most common</span></h3>
+      <p class="why">A static field is a GC root forever, so everything in that dictionary lives until the process dies.</p>
+<pre class="hl">// ❌ Grows with every unique key, never evicts
+public static class ReportCache
+{
+    private static readonly Dictionary&lt;string, Report&gt; _cache = new();
+    public static Report Get(string key) =&gt; _cache.TryGetValue(key, out var r) ? r : _cache[key] = Build(key);
+}
+
+// ✅ Bounded cache with expiry
+services.AddMemoryCache(o =&gt; o.SizeLimit = 10_000);   // units are yours to define
+var report = cache.GetOrCreate(key, e =&gt;
+{
+    e.SetSize(1);                                        // REQUIRED when SizeLimit is set
+    e.SetSlidingExpiration(TimeSpan.FromMinutes(10));
+    e.SetAbsoluteExpiration(TimeSpan.FromHours(1));
+    return Build(key);
+});</pre>
+    </div>
+
+    <div class="leak">
+      <h3>2. Event handlers never unsubscribed</h3>
+      <p class="why">The publisher's delegate holds a reference to the subscriber. A long-lived publisher keeps short-lived subscribers alive.</p>
+<pre class="hl">// ❌ Every new OrderViewModel subscribes to a singleton/static event and never leaves
+public OrderViewModel(PriceFeed feed) { feed.PriceChanged += OnPriceChanged; }
+
+// ✅ Unsubscribe in Dispose
+public sealed class OrderViewModel : IDisposable
+{
+    private readonly PriceFeed _feed;
+    public OrderViewModel(PriceFeed feed) { _feed = feed; _feed.PriceChanged += OnPriceChanged; }
+    public void Dispose() =&gt; _feed.PriceChanged -= OnPriceChanged;
+}
+// Rule: short-lived subscriber + long-lived publisher = you MUST unsubscribe.
+// Alternatives: weak event pattern, IObservable with a disposable subscription.</pre>
+    </div>
+
+    <div class="leak">
+      <h3>3. Captive / disposable transients in the DI container <span class="bn b-warn">ASP.NET Core</span></h3>
+      <p class="why">The container tracks every <code>IDisposable</code> it creates so it can dispose it later. Resolving transients from the <b>root</b> provider means they're tracked until app shutdown.</p>
+<pre class="hl">// ❌ Singleton resolves a disposable transient from the ROOT provider on every call
+public class Worker(IServiceProvider sp) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            var handler = sp.GetRequiredService&lt;IOrderHandler&gt;();   // transient + IDisposable
+            await handler.RunAsync(ct);                             // tracked by root scope forever!
+        }
+    }
+}
+
+// ✅ Create a scope per unit of work; disposing the scope releases everything
+using var scope = sp.CreateScope();
+var handler = scope.ServiceProvider.GetRequiredService&lt;IOrderHandler&gt;();
+await handler.RunAsync(ct);
+
+// Also: a singleton that injects a scoped DbContext = captive dependency.
+// Turn on scope validation: builder.Host.UseDefaultServiceProvider(o =&gt; { o.ValidateScopes = true; o.ValidateOnBuild = true; });</pre>
+    </div>
+
+    <div class="leak">
+      <h3>4. Long-lived <code>DbContext</code> (EF Core)</h3>
+      <p class="why">The change tracker keeps a reference to every entity the context has loaded. A singleton or static DbContext grows forever, and isn't thread-safe either.</p>
+<pre class="hl">// ❌ services.AddSingleton&lt;AppDbContext&gt;();
+// ✅ services.AddDbContext&lt;AppDbContext&gt;();   (scoped per request)
+//    or AddDbContextFactory + 'using var db = factory.CreateDbContext();' in background jobs
+
+// ✅ For read-only queries, don't track at all
+var orders = await db.Orders.AsNoTracking().Where(o =&gt; o.Day == today).ToListAsync(ct);
+
+// ✅ Big batch imports: clear the tracker every N rows
+db.ChangeTracker.Clear();</pre>
+    </div>
+
+    <div class="leak">
+      <h3>5. Timers that are never disposed</h3>
+      <p class="why">An active <code>System.Threading.Timer</code> is rooted by the runtime's timer queue, and so is everything its callback captures.</p>
+<pre class="hl">// ❌ A new timer per object, never disposed: each one keeps 'this' alive
+public Poller() { _timer = new Timer(_ =&gt; Poll(), null, 0, 5000); }
+
+// ✅ Dispose it (or use PeriodicTimer in a BackgroundService)
+public void Dispose() =&gt; _timer.Dispose();
+
+using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+while (await timer.WaitForNextTickAsync(ct)) await PollAsync(ct);</pre>
+    </div>
+
+    <div class="leak">
+      <h3>6. Not disposing <code>IDisposable</code> (streams, responses, CancellationTokenSource)</h3>
+      <p class="why">The managed wrapper is eventually finalized, but native buffers and handles stay alive until then, and the finalizer may never catch up under load.</p>
+<pre class="hl">// ❌
+var stream = File.OpenRead(path);
+var response = await http.GetAsync(url);
+var cts = CancellationTokenSource.CreateLinkedTokenSource(appToken);   // registers on appToken!
+
+// ✅ using declarations
+using var stream = File.OpenRead(path);
+using var response = await http.GetAsync(url);
+using var cts = CancellationTokenSource.CreateLinkedTokenSource(appToken);
+// A linked CTS that's never disposed leaves a callback registered on the long-lived
+// appToken, so every request adds one more registration that is never removed.</pre>
+    </div>
+
+    <div class="leak">
+      <h3>7. <code>new HttpClient()</code> per request</h3>
+      <p class="why">Each instance owns a connection pool. Sockets linger in TIME_WAIT, so you get socket exhaustion and memory growth.</p>
+<pre class="hl">// ❌ using var client = new HttpClient();  (inside every call)
+// ✅ IHttpClientFactory (pooled handlers, DNS refresh)
+services.AddHttpClient&lt;PaymentsClient&gt;(c =&gt; c.BaseAddress = new Uri("https://payments/"));
+// ✅ or one static/singleton HttpClient with SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) }</pre>
+    </div>
+
+    <div class="leak">
+      <h3>8. Closures capturing more than you think</h3>
+      <p class="why">A lambda stored somewhere long-lived captures its variables, which can include <code>this</code> and big objects.</p>
+<pre class="hl">// ❌ The callback registered on a singleton keeps the whole 'bigPayload' (and 'this') alive
+var bigPayload = LoadHugeReport();
+_notifier.OnCompleted(() =&gt; Log($"done {bigPayload.Id}"));
+
+// ✅ Capture only what you need
+var id = bigPayload.Id;
+_notifier.OnCompleted(() =&gt; Log($"done {id}"));</pre>
+    </div>
+
+    <div class="leak">
+      <h3>9. <code>XmlSerializer</code> with non-default constructors</h3>
+      <p class="why">Most constructors generate a <b>new dynamic assembly every time</b>, and assemblies are never unloaded.</p>
+<pre class="hl">// ❌ new XmlSerializer(typeof(Order), new XmlRootAttribute("order"));  // per call = leak
+// ✅ Cache the serializer in a static readonly field
+private static readonly XmlSerializer OrderSerializer = new(typeof(Order), new XmlRootAttribute("order"));
+// (Only new XmlSerializer(Type) and XmlSerializer(Type, string) cache internally.)</pre>
+    </div>
+
+    <div class="leak">
+      <h3>10. Large Object Heap churn &amp; fragmentation</h3>
+      <p class="why">Buffers ≥ 85 KB go to the LOH, which is only collected in gen2 and not compacted, so the heap ends up full of holes.</p>
+<pre class="hl">// ❌ var buffer = new byte[1_000_000];   per request
+// ✅ Rent and return
+var buffer = ArrayPool&lt;byte&gt;.Shared.Rent(1_000_000);
+try { /* use buffer */ }
+finally { ArrayPool&lt;byte&gt;.Shared.Return(buffer); }   // forgetting Return = pool misses (not a leak, but lost benefit)
+
+// ✅ Stream instead of building giant strings
+await JsonSerializer.SerializeAsync(response.Body, data, ct);   // not JsonSerializer.Serialize(data) → huge string
+// ✅ RecyclableMemoryStream (Microsoft.IO) instead of MemoryStream for large or frequent streams</pre>
+    </div>
+
+    <div class="leak">
+      <h3>11. <code>AsyncLocal</code> / <code>ThreadStatic</code> / logging scopes holding big objects</h3>
+      <p class="why">Values flow with the ExecutionContext into every async continuation and work item started from there, including long-running background tasks.</p>
+<pre class="hl">// ❌ Storing a whole request body or DbContext in AsyncLocal "for convenience"
+// ✅ Store small, immutable values (correlation id, tenant id). Pass big data explicitly.
+// ✅ Fire-and-forget work started inside a request captures that context: use
+//    ExecutionContext.SuppressFlow() or a queue + BackgroundService instead.</pre>
+    </div>
+
+    <div class="leak">
+      <h3>12. Blocked finalizer thread</h3>
+      <p class="why">One finalizer that blocks (on a lock, I/O, or a UI thread) stops <b>all</b> finalization, and the finalizer queue grows forever.</p>
+<pre class="hl">// ❌ ~MyResource() { _connection.Close(); /* network I/O in a finalizer */ }
+// ✅ Implement IDisposable properly; finalizers only for raw native handles, and keep them trivial.
+//    Better: wrap native handles in SafeHandle and don't write a finalizer at all.
+// Diagnose: SOS 'finalizequeue' shows a huge number of objects "ready for finalization".</pre>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="aks">
+    <h2>6. Investigating step by step, starting from an AKS pod 🔎</h2>
+    <p class="lead">Scenario: an order API on AKS restarts every 6–8 hours. Here's the investigation in order, with the commands.</p>
+
+    <div class="steps">
+      <div class="step" data-n="1">
+        <h3>Confirm what's actually happening</h3>
+        <p class="goal">Goal: prove the restarts are OOM kills, not crashes or failed health checks.</p>
+<pre class="sh">$ kubectl get pods -n orders
+NAME                         READY   STATUS    RESTARTS        AGE
+orders-api-7d9f6c8b4-xk2lp   1/1     Running   <span class="sh-hot">7 (42m ago)</span>      2d
+
+$ kubectl describe pod orders-api-7d9f6c8b4-xk2lp -n orders
+    Last State:     Terminated
+      Reason:       <span class="sh-hot">OOMKilled</span>
+      Exit Code:    <span class="sh-hot">137</span>
+    Limits:
+      memory:  1Gi
+
+$ kubectl top pod -n orders --containers        # current usage (needs metrics-server, on by default in AKS)
+$ kubectl get events -n orders --sort-by=.lastTimestamp | grep -i -E "oom|evict|kill"</pre>
+        <div class="callout"><b>Exit code 137 + OOMKilled</b> = the container hit its memory limit. <b>Evicted</b> = the node itself ran low on memory, which is a different problem (requests too low, or a noisy neighbour).</div>
+      </div>
+
+      <div class="step" data-n="2">
+        <h3>Look at the trend: is it really a leak?</h3>
+        <p class="goal">Goal: match the graph to the shapes in section 3 and correlate it with traffic and deployments.</p>
+<pre class="sh"># Azure Monitor / Container Insights (Log Analytics, KQL)
+<span class="sh-o">Perf
+| where ObjectName == "K8SContainer" and CounterName == "memoryWorkingSetBytes"
+| where InstanceName has "orders-api"
+| summarize avg(CounterValue) by bin(TimeGenerated, 5m), InstanceName
+| render timechart</span>
+
+# Prometheus / Grafana
+<span class="sh-o">container_memory_working_set_bytes{namespace="orders", container="orders-api"}</span></pre>
+        <p>Overlay <b>requests/sec</b> and <b>deployment times</b>. Did it start after a specific release? Then <code>git diff</code> that release first. That's often faster than any dump.</p>
+      </div>
+
+      <div class="step" data-n="3">
+        <h3>Check the .NET runtime counters live</h3>
+        <p class="goal">Goal: managed vs native. Is the <b>GC heap</b> growing, or only the process?</p>
+<pre class="sh"># Option A: tools already in the image (common for a "debug" image variant)
+$ kubectl exec -it orders-api-7d9f6c8b4-xk2lp -n orders -- /bin/bash
+
+# Option B: download the single-file tools into the container (needs curl + writable /tmp)
+$ cd /tmp &amp;&amp; curl -sSL -o dotnet-counters https://aka.ms/dotnet-counters/linux-x64 &amp;&amp; chmod +x dotnet-counters
+#   (use linux-musl-x64 for Alpine images; same pattern for dotnet-dump and dotnet-gcdump)
+
+$ ./dotnet-counters ps
+         1 dotnet     /usr/bin/dotnet /app/Orders.Api.dll
+
+$ ./dotnet-counters monitor -p 1 --counters System.Runtime
+    GC Heap Size (MB)                          <span class="sh-hot">612</span>   ← rising every refresh?
+    Gen 2 Size (B)                       <span class="sh-hot">540,112,384</span>
+    LOH Size (B)                          38,201,344
+    Working Set (MB)                             845
+    Allocation Rate (B / 1 sec)           12,483,920
+    Gen 0/1/2 GC Count                      410/52/9
+    Number of Assemblies Loaded                  186   ← should be flat (dynamic assembly leak?)
+    ThreadPool Thread Count                       14</pre>
+        <div class="two">
+          <div class="callout bad" style="margin:0"><b>GC heap / Gen 2 growing</b> → managed leak → step 4 (gcdump or full dump)</div>
+          <div class="callout warn" style="margin:0"><b>Working set growing, GC heap flat</b> → native leak → section 8</div>
+        </div>
+        <p class="muted">Counter names differ a little between .NET versions (.NET 9+ also publishes <code>dotnet.gc.*</code> metrics), but you're always looking for the same trend. Also export these continuously via OpenTelemetry so you have history.</p>
+      </div>
+
+      <div class="step" data-n="4">
+        <h3>Capture memory snapshots before the pod dies</h3>
+        <p class="goal">Goal: two or more snapshots taken some minutes apart, so you can see what grew.</p>
+<pre class="sh"># Lightweight: heap GRAPH only (types, counts, references). Small file, but triggers a full GC (brief pause)
+$ ./dotnet-gcdump collect -p 1 -o /tmp/snap1.gcdump
+#   ... wait 15–30 min under normal traffic ...
+$ ./dotnet-gcdump collect -p 1 -o /tmp/snap2.gcdump
+
+# Heavyweight: full process dump (all memory, threads, native). File ≈ process size!
+$ ./dotnet-dump collect -p 1 --type Full -o /tmp/orders-full.dmp</pre>
+        <div class="callout warn"><b>Before dumping in production:</b>
+          <ul>
+            <li>A full dump <b>freezes the process</b> for seconds or minutes. Take the pod <b>out of the load balancer</b> first, for example by changing a label so the Service stops selecting it, and relax its <b>liveness probe</b> so Kubernetes doesn't kill it mid-dump.</li>
+            <li>Make sure <code>/tmp</code> is writable with enough space: mount an <code>emptyDir</code> (with <code>sizeLimit</code>) if the root filesystem is read-only.</li>
+            <li>Dumps contain <b>secrets and customer data</b> (connection strings, tokens, PII). Handle them like production data.</li>
+          </ul></div>
+        <details><summary>Can't change the image? Use an ephemeral debug container</summary>
+<pre class="sh">$ kubectl debug -it orders-api-7d9f6c8b4-xk2lp -n orders \
+    --image=mcr.microsoft.com/dotnet/sdk:8.0 --target=orders-api -- bash
+# Shares the process namespace with the app container. The diagnostic tools talk to the app
+# through a socket in the APP container's /tmp, so you may need to point at it, e.g.:
+$ export TMPDIR=/proc/&lt;app-pid&gt;/root/tmp
+# and run as the same user ID as the app. If that's painful, dotnet-monitor (below) is easier.</pre></details>
+        <details><summary>Production-grade: dotnet-monitor sidecar with automatic triggers</summary>
+          <p>Run <code>mcr.microsoft.com/dotnet/monitor</code> as a sidecar that shares a <code>/diag</code> emptyDir with the app. The app sets <code>DOTNET_DiagnosticPorts=/diag/dotnet-monitor.sock</code>. You then get an HTTP API (<code>/gcdump</code>, <code>/dump</code>, <code>/trace</code>) and <b>collection rules</b>, such as "when GC heap size &gt; 700 MB for 2 minutes, capture a gcdump and upload it to Blob storage". <b>This is the only reliable way to catch a leak right before an OOM kill</b>, because the kill itself leaves nothing behind.</p></details>
+      </div>
+
+      <div class="step" data-n="5">
+        <h3>Copy the files out of the pod</h3>
+<pre class="sh">$ kubectl cp orders/orders-api-7d9f6c8b4-xk2lp:/tmp/snap1.gcdump ./snap1.gcdump -c orders-api
+$ kubectl cp orders/orders-api-7d9f6c8b4-xk2lp:/tmp/snap2.gcdump ./snap2.gcdump -c orders-api
+$ kubectl cp orders/orders-api-7d9f6c8b4-xk2lp:/tmp/orders-full.dmp ./orders-full.dmp -c orders-api
+# Multi-GB dumps: kubectl cp can be flaky. Compress first, or upload straight to Blob storage with azcopy.
+# Note: dotnet-dump asks the RUNTIME to write the file, so it lands in the app container's filesystem.</pre>
+      </div>
+
+      <div class="step" data-n="6">
+        <h3>Analyze: find what's growing and who holds it</h3>
+        <ul>
+          <li><b>gcdump:</b> open both files in <b>Visual Studio</b> (Debug → Open → Managed Memory, then "Compare with baseline") or <b>PerfView</b>. Sort by <b>size diff</b>. Or run <code>dotnet-gcdump report snap2.gcdump</code> for a text summary.</li>
+          <li><b>Full dump:</b> <code>dotnet-dump analyze orders-full.dmp</code> (runs anywhere, including on Linux dumps from Windows), or Visual Studio, WinDbg + SOS, or dotMemory.</li>
+          <li>The essential question has two parts: <b>which type is growing</b> (<code>dumpheap -stat</code>), then <b>what root keeps it alive</b> (<code>gcroot</code>). See the walkthrough in section 7.</li>
+        </ul>
+      </div>
+
+      <div class="step" data-n="7">
+        <h3>Fix, prove it, and guard against regressions</h3>
+        <ul>
+          <li>Fix the root cause in code (section 5). Don't just raise the memory limit.</li>
+          <li>Reproduce locally: run a load test (k6, JMeter, NBomber) for 30–60 minutes with <code>dotnet-counters</code> open. The gen2 floor must stay flat.</li>
+          <li>Canary deploy and compare the memory graph against the old version for 24 hours.</li>
+          <li>Add an <b>alert</b> at, say, 80% of the limit for 15 minutes, and a <b>dotnet-monitor collection rule</b> so the next leak captures its own evidence.</li>
+          <li>Write it up: root cause, detection gap, fix, and the guardrail you added.</li>
+        </ul>
+      </div>
+
+      <div class="step" data-n="🛟">
+        <h3>Meanwhile: mitigate production</h3>
+        <p>While investigating, buy time: temporarily raise the memory limit, add replicas so a restart doesn't hurt, or do a scheduled rolling restart. Say clearly that it's a <b>mitigation, not a fix</b>. Interviewers listen for that distinction.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="sos">
+    <h2>7. Dump analysis walkthrough ▶</h2>
+    <p class="lead">Press <b>Play</b> to watch a typical <code>dotnet-dump analyze</code> session that finds the leak. The output is shortened and illustrative.</p>
+    <div class="term">
+      <div class="bar"><i style="background:#ef4444"></i><i style="background:#f59e0b"></i><i style="background:#22c55e"></i><span>dotnet-dump analyze orders-full.dmp</span><button id="t-play">▶ Play</button></div>
+      <pre id="t-out"></pre>
+    </div>
+    <h3>SOS commands you should know</h3>
+    <div class="tablewrap"><table>
+      <tr><th>Command</th><th>Answers</th></tr>
+      <tr><td><code>eeheap -gc</code></td><td>How big each generation, the LOH and the POH are</td></tr>
+      <tr><td><code>dumpheap -stat</code></td><td>Which types use the most memory (count + total size). <b>Start here.</b></td></tr>
+      <tr><td><code>dumpheap -mt &lt;MT&gt;</code></td><td>List the instances of one type (MT = method table, from -stat)</td></tr>
+      <tr><td><code>dumpheap -type Order -min 85000</code></td><td>Filter by type-name substring and minimum size (for example, LOH objects)</td></tr>
+      <tr><td><code>dumpobj &lt;addr&gt;</code> (<code>do</code>)</td><td>Fields of one object</td></tr>
+      <tr><td><code>gcroot &lt;addr&gt;</code></td><td><b>Why is this alive?</b> The chain from a root to the object.</td></tr>
+      <tr><td><code>finalizequeue</code></td><td>Objects waiting for finalization (blocked finalizer?)</td></tr>
+      <tr><td><code>gchandles</code></td><td>Strong and pinned handles (pinning leaks, GCHandle.Alloc without Free)</td></tr>
+      <tr><td><code>dumpasync</code></td><td>Async state machines on the heap: thousands of stuck awaits = a leak</td></tr>
+      <tr><td><code>clrthreads</code>, <code>clrstack -all</code></td><td>Thread states and stacks (blocked finalizer, deadlocks)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="native">
+    <h2>8. Native / unmanaged leaks</h2>
+    <p class="lead">Symptom: the process working set climbs while the GC heap stays flat. The GC can't help here.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Likely cause</th><th>Check / fix</th></tr>
+      <tr><td>Undisposed native wrappers (image libraries, <code>System.Drawing</code>, crypto, compression streams)</td><td>Always <code>using</code>. Prefer managed libraries such as ImageSharp on Linux.</td></tr>
+      <tr><td><code>Marshal.AllocHGlobal</code> without <code>FreeHGlobal</code>; <code>GCHandle.Alloc</code> without <code>Free</code></td><td>Wrap in <code>SafeHandle</code>; use <code>try/finally</code>. Check <code>gchandles</code>.</td></tr>
+      <tr><td>Thread leak (each thread has a ~1 MB+ stack)</td><td>The ThreadPool thread count keeps climbing → sync-over-async starvation, or <code>new Thread</code> in a loop</td></tr>
+      <tr><td>Dynamic assemblies (XmlSerializer, Reflection.Emit, plugin loads)</td><td>The "Number of Assemblies Loaded" counter keeps rising. Cache serializers; use a collectible <code>AssemblyLoadContext</code>.</td></tr>
+      <tr><td>glibc malloc arenas on many-core Linux nodes</td><td>Fragmentation in native allocations. Setting <code>MALLOC_ARENA_MAX=2</code> sometimes helps. Measure before and after.</td></tr>
+    </table></div>
+    <p>Tools: a full dump (not a gcdump) with <code>dotnet-dump</code> or WinDbg, <code>/proc/&lt;pid&gt;/smaps</code> to see where memory is mapped, and <code>dotnet-trace</code> for allocation events.</p>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="prevent">
+    <h2>9. Prevention &amp; monitoring</h2>
+    <div class="two">
+      <div>
+        <h3>In the pipeline</h3>
+        <ul>
+          <li>Analyzers: <b>CA2000</b> (dispose objects before losing scope), <b>CA1001</b> (types owning disposable fields should be disposable), <b>CA2213</b>, and <b>IDisposableAnalyzers</b>.</li>
+          <li>DI <code>ValidateScopes</code> and <code>ValidateOnBuild</code> turned on in all environments.</li>
+          <li>Soak or load test before major releases (1–4 hours, with a flat gen2 floor as the pass criterion).</li>
+          <li>Memory tests in code: <code>WeakReference</code> + <code>GC.Collect()</code> to check that an object is collectable after dispose, or dotMemory Unit.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>In production</h3>
+        <ul>
+          <li>Always set memory <b>requests and limits</b>.</li>
+          <li>Export runtime metrics (OpenTelemetry → Azure Monitor / Prometheus): GC heap size, gen2 size, LOH, working set, allocation rate.</li>
+          <li>Alerts on the <b>trend</b> (memory &gt; 80% of the limit for 15 minutes), plus an alert on OOMKilled restarts.</li>
+          <li>dotnet-monitor collection rules for automatic gcdumps, uploaded to Blob storage.</li>
+          <li>Keep the version and deploy annotations on dashboards so you can correlate quickly.</li>
+        </ul>
+      </div>
+    </div>
+<pre class="hl">// Quick "is it collectable?" unit test
+[Fact]
+public void ViewModel_is_collected_after_dispose()
+{
+    WeakReference weak = CreateAndDispose();     // separate method so no local keeps it alive
+    GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+    Assert.False(weak.IsAlive);                  // fails if something (e.g. an event) still holds it
+}
+static WeakReference CreateAndDispose()
+{
+    var vm = new OrderViewModel(SharedFeed);
+    vm.Dispose();
+    return new WeakReference(vm);
+}</pre>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="avoid">
+    <h2>10. Things to avoid: checklist</h2>
+    <div class="tablewrap"><table>
+      <tr><th>❌ Avoid</th><th>✅ Instead</th></tr>
+      <tr><td>Static <code>Dictionary</code>/<code>List</code> used as a cache</td><td><code>IMemoryCache</code> with <code>SizeLimit</code> + expiry, or Redis</td></tr>
+      <tr><td>Subscribing to long-lived events without unsubscribing</td><td>Unsubscribe in <code>Dispose</code>; weak events; disposable subscriptions</td></tr>
+      <tr><td>Resolving services from the root <code>IServiceProvider</code> in singletons or background services</td><td><code>CreateScope()</code> per unit of work</td></tr>
+      <tr><td>Singleton or long-lived <code>DbContext</code></td><td>Scoped <code>AddDbContext</code>, <code>IDbContextFactory</code>, <code>AsNoTracking</code></td></tr>
+      <tr><td>Forgetting <code>using</code> on streams, responses, CTS, timers</td><td><code>using</code> declarations; enable CA2000</td></tr>
+      <tr><td><code>new HttpClient()</code> per call</td><td><code>IHttpClientFactory</code> / typed clients</td></tr>
+      <tr><td>Big <code>byte[]</code> or <code>string</code> allocations per request</td><td><code>ArrayPool</code>, streaming serialization, <code>RecyclableMemoryStream</code></td></tr>
+      <tr><td>Creating <code>XmlSerializer</code> with extra arguments per call</td><td>Cache it in a static field</td></tr>
+      <tr><td>Lambdas capturing big objects or <code>this</code> stored on singletons</td><td>Capture only the small values you need</td></tr>
+      <tr><td>Finalizers that do real work</td><td><code>IDisposable</code> + <code>SafeHandle</code></td></tr>
+      <tr><td><code>string.Intern</code> on unbounded input</td><td>Never intern user data. Interned strings live forever.</td></tr>
+      <tr><td>Blocking (<code>.Result</code>/<code>.Wait()</code>) → thread growth</td><td>async all the way</td></tr>
+      <tr><td>Pods with no memory limit</td><td>Requests + limits; tune the GC for container size</td></tr>
+      <tr><td>Calling <code>GC.Collect()</code> to "fix" memory</td><td>Find the root. Forcing GC hides the symptom and hurts performance.</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="tools">
+    <h2>11. Tools cheat sheet</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Tool</th><th>Use for</th><th>Prod-safe?</th></tr>
+      <tr><td><code>dotnet-counters</code></td><td>Live runtime metrics: heap, GC, threads, assemblies</td><td><span class="bn b-ok">Yes</span> very low overhead</td></tr>
+      <tr><td><code>dotnet-gcdump</code></td><td>Heap graph snapshots; diff two of them</td><td><span class="bn b-warn">Mostly</span> forces a gen2 GC</td></tr>
+      <tr><td><code>dotnet-dump</code> + SOS</td><td>Full dump: heap, roots, threads, native</td><td><span class="bn b-bad">Careful</span> freezes the process; large file</td></tr>
+      <tr><td><code>dotnet-trace</code></td><td>Allocation sampling, GC events, CPU</td><td><span class="bn b-ok">Yes</span> with the right profile</td></tr>
+      <tr><td><code>dotnet-monitor</code></td><td>Sidecar HTTP API + automatic triggers</td><td><span class="bn b-ok">Yes</span> designed for it</td></tr>
+      <tr><td>Visual Studio Diagnostic Tools</td><td>Local snapshots and diffs; opens .gcdump and .dmp files</td><td>Dev</td></tr>
+      <tr><td>dotMemory / PerfView / WinDbg</td><td>Deep analysis, retention paths, native heaps</td><td>Offline analysis</td></tr>
+      <tr><td>Azure Monitor / App Insights / Grafana</td><td>Trends, correlation with deploys and traffic</td><td><span class="bn b-ok">Yes</span></td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="qa">
+    <h2>12. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>Can you have a memory leak in a garbage-collected language?</summary>Yes. The GC only frees <i>unreachable</i> objects. If something long-lived, like a static field, an event, a cache, a timer, or the DI root scope, still references objects you no longer need, they're reachable and never collected. There are also unmanaged leaks from native resources the GC doesn't track.</details>
+    <details><summary>Your pod on AKS restarts every few hours. Walk me through it.</summary>1) <code>kubectl describe</code> to confirm OOMKilled / exit 137. 2) Check the memory trend in Container Insights or Grafana and correlate it with traffic and deploys, and mitigate meanwhile (raise the limit or add replicas). 3) Run <code>dotnet-counters</code> to see whether the GC heap or gen2 is growing (managed) or only the working set (native). 4) Capture two gcdumps some time apart, or a full dump, with the pod out of rotation and probes relaxed. 5) Diff them, or use <code>dumpheap -stat</code> + <code>gcroot</code> to find the growing type and what roots it. 6) Fix, soak test, canary, then add alerts and dotnet-monitor triggers.</details>
+    <details><summary>gcdump vs full dump?</summary>A gcdump contains only the managed heap graph (types, counts, references). It's small and fairly safe, which makes it great for diffing, but it has no field values, threads, or native memory. A full dump has the whole process memory: you can inspect object values, threads, and native memory, but it's large, it freezes the process, and it contains sensitive data.</details>
+    <details><summary>Why don't you get a crash dump when a pod is OOMKilled?</summary>The kernel's OOM killer sends SIGKILL, which can't be caught, so the runtime never gets a chance to write a dump or log anything. To capture evidence, collect proactively with dotnet-monitor triggers on memory thresholds, or snapshot manually while memory is climbing.</details>
+    <details><summary>What is the LOH and why does it matter?</summary>Objects of 85,000 bytes or more are allocated on the Large Object Heap. It's collected only during gen2 GCs and isn't compacted by default, so frequent large allocations cause expensive gen2 GCs and fragmentation. Mitigate with <code>ArrayPool</code>, streaming, <code>RecyclableMemoryStream</code>, and avoiding huge strings.</details>
+    <details><summary>Server GC vs Workstation GC: which in containers?</summary>Server GC (the ASP.NET Core default) uses a heap per core for throughput, but it uses more memory. In small pods, Workstation GC or <code>GCConserveMemory</code> can be better. .NET 9's DATAS (default with Server GC) adapts the number of heaps dynamically, which fixes most of this. The GC also respects the container memory limit: the default heap hard limit is 75% of it.</details>
+    <details><summary>How can DI cause a memory leak?</summary>The container keeps track of disposable services so it can dispose them later. Transient <code>IDisposable</code> services resolved from the root provider are held until the app shuts down, so they accumulate. A singleton capturing a scoped service (a captive dependency, such as a DbContext) keeps that service, and its change tracker, alive forever. Fixes: create a scope per unit of work, and turn on <code>ValidateScopes</code>.</details>
+    <details><summary>Does calling GC.Collect() fix a leak?</summary>No. A leaked object is reachable, so a collection can't free it. Forcing GCs only hides allocation spikes and hurts performance. The fix is removing the reference that keeps the object alive.</details>
+    <details><summary>Memory grows but the GC heap is flat. What now?</summary>It's likely native memory: undisposed native wrappers, <code>AllocHGlobal</code>, thread growth, dynamic assemblies, or native allocator fragmentation. Check the thread and assembly counters, take a full dump (not a gcdump), and look at the native heaps and <code>/proc/pid/smaps</code>. Make sure everything disposable is disposed.</details>
+    <details><summary>How do you prevent leaks from reaching production?</summary>Analyzers (CA2000, CA1001, IDisposableAnalyzers), DI scope validation, code-review checklists (events, statics, caches, timers), soak tests with a flat gen2 floor as the pass criterion, <code>WeakReference</code>-based unit tests for components with lifecycles, memory limits on every pod, and trend alerts plus automatic dump triggers.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · .NET / C# · Memory leaks deep dive</footer>
+
+<script>
+/* ---------- syntax highlight for pre.hl (C# and YAML-ish) ---------- */
+document.querySelectorAll('pre.hl').forEach(pre => {
+  const KW = /\b(async|await|var|void|return|new|public|private|static|readonly|sealed|using|foreach|while|if|try|finally|out|bool|int|string|override|null|true|false|class|protected)\b/g;
+  const TY = /\b(Dictionary|Task|IServiceProvider|CancellationToken|CancellationTokenSource|TimeSpan|Timer|PeriodicTimer|ArrayPool|XmlSerializer|XmlRootAttribute|JsonSerializer|File|WeakReference|GC|Assert|Uri|IDisposable|BackgroundService|Report)\b/g;
+  pre.innerHTML = pre.innerHTML.split('\n').map(line => {
+    let i = line.search(/(?<!:)\/\//);
+    if (i < 0 && line.trimStart().startsWith('#')) i = line.indexOf('#');
+    let code = i >= 0 ? line.slice(0, i) : line, cm = i >= 0 ? line.slice(i) : '';
+    code = code.replace(/("[^"]*")/g, '\u0001$1\u0002')
+               .replace(KW, '\u0003$1\u0004').replace(TY, '\u0005$1\u0004')
+               .replace(/\u0001/g, '<span class="st">').replace(/\u0002/g, '</span>')
+               .replace(/\u0003/g, '<span class="kw">').replace(/\u0005/g, '<span class="ty">').replace(/\u0004/g, '</span>');
+    return code + (cm ? '<span class="cm">' + cm + '</span>' : '');
+  }).join('\n');
+});
+document.querySelectorAll('pre.sh').forEach(pre => {
+  pre.innerHTML = pre.innerHTML.split('\n').map(l =>
+    l.startsWith('$ ') ? '<span class="sh-p">$</span>' + l.slice(1) : (l.trimStart().startsWith('#') ? '<span class="cm">' + l + '</span>' : l)).join('\n');
+});
+
+/* ---------- pause / play ---------- */
+document.querySelectorAll('[data-toggle]').forEach(b =>
+  b.addEventListener('click', () => document.getElementById(b.dataset.toggle).classList.toggle('paused')));
+
+/* ---------- animated SOS terminal ---------- */
+const script = [
+  ['note', '# 1. How big is each generation?'],
+  ['cmd', '> eeheap -gc'],
+  ['out', 'GC Heap Size:            Size: 0x2a4c1000 (709,627,904) bytes.\n  gen0:   12,582,912\n  gen1:    4,194,304\n  gen2: <hot>651,820,032</hot>   ← almost everything is in gen2\n  LOH:    38,201,344\n  POH:     2,829,312'],
+  ['note', '# 2. Which types use the most memory?'],
+  ['cmd', '> dumpheap -stat'],
+  ['out', 'Statistics:\n          MT      Count     TotalSize Class Name\n7f3a1c2e5f10     18,204       873,792 System.Collections.Generic.List`1[[Orders.Api.LineItem]]\n7f3a1c2e1a88    412,331    13,194,592 Orders.Api.LineItem\n7f3a1c2d9b20    <hot>205,118</hot>    <hot>24,614,160</hot> <hot>Orders.Api.Models.OrderReport</hot>\n7f3a1bf81230  1,844,902   <hot>398,512,640</hot> System.String\n7f3a1bf8c7a0     21,377   <hot>201,334,120</hot> System.Byte[]\nTotal 2,614,203 objects, 690,124,888 bytes'],
+  ['note', '# Strings and byte[] are always near the top. Look for YOUR types with suspicious counts:'],
+  ['note', '# 205k OrderReport objects in an API that handles ~50 requests/sec? Suspicious.'],
+  ['cmd', '> dumpheap -mt 7f3a1c2d9b20 -short'],
+  ['out', '7f39f4012a38\n7f39f4013b10\n7f39f40159c8\n... (205,118 more)'],
+  ['note', '# 3. Why is this one still alive? Ask gcroot.'],
+  ['cmd', '> gcroot 7f39f4012a38'],
+  ['out', 'HandleTable:\n    7f3a28a113f8 (strong handle)\n    -> 7f39e8001018  System.Object[]\n    -> 7f39e8a40c30  <hot>Dictionary<String, OrderReport></hot>       ← static field\n    -> 7f39e9b22000  Entry<String, OrderReport>[]\n    -> 7f39f4012a38  Orders.Api.Models.OrderReport\n\nFound 1 unique root.'],
+  ['cmd', '> dumpobj 7f39e8a40c30'],
+  ['out', 'Name:        System.Collections.Generic.Dictionary`2[[System.String],[Orders.Api.Models.OrderReport]]\nFields:\n  ...  _count   <hot>205118</hot>\n  ...  _buckets ...\nStatic field owner: <hot>Orders.Api.Services.ReportCache._cache</hot>'],
+  ['note', '# ✅ Root cause: static ReportCache._cache keyed by "customerId:date:filters"'],
+  ['note', '#    → every unique filter combination adds an entry that is never evicted.'],
+  ['note', '#    Fix: IMemoryCache with SizeLimit + expiry (leak #1 in section 5).'],
+  ['note', '# Bonus checks:'],
+  ['cmd', '> finalizequeue'],
+  ['out', 'Ready for finalization 12 objects   ← small number = finalizer thread is healthy'],
+];
+const out = document.getElementById('t-out'), playBtn = document.getElementById('t-play');
+let tTimer = null;
+const escH = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function fmt(kind, text) {
+  let h = escH(text).replace(/&lt;hot&gt;/g, '<span class="sh-hot">').replace(/&lt;\/hot&gt;/g, '</span>');
+  if (kind === 'cmd') return '<span class="sh-p">' + h + '</span>\n';
+  if (kind === 'note') return '<span class="note">' + h + '</span>';
+  return '<span class="sh-o">' + h + '</span>\n\n';
+}
+function playTerm() {
+  clearTimeout(tTimer); out.innerHTML = ''; let i = 0; playBtn.textContent = '↺ Replay';
+  const next = () => {
+    const old = out.querySelector('.cursor'); if (old) old.remove();
+    if (i >= script.length) return;
+    const [k, t] = script[i++];
+    if (k === 'cmd') {
+      let c = 0; const span = document.createElement('span'); span.className = 'sh-p'; out.appendChild(span);
+      const cur = document.createElement('span'); cur.className = 'cursor'; cur.innerHTML = '&nbsp;';
+      const type = () => {
+        span.textContent = t.slice(0, ++c); out.appendChild(cur); out.scrollTop = out.scrollHeight;
+        if (c < t.length) tTimer = setTimeout(type, 35); else { span.insertAdjacentText('beforeend', '\n'); tTimer = setTimeout(next, 450); }
+      };
+      type();
+    } else {
+      out.insertAdjacentHTML('beforeend', fmt(k, t) + (k === 'note' ? '\n' : ''));
+      out.scrollTop = out.scrollHeight;
+      tTimer = setTimeout(next, k === 'note' ? 900 : 1500);
+    }
+  };
+  next();
+}
+playBtn.onclick = playTerm;
+out.innerHTML = script.map(([k, t]) => fmt(k, t) + (k === 'note' ? '\n' : '')).join('');
+</script>
+</body>
+</html>

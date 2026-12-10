@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scaling the Data Tier</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0891b2; --c-soft: #cffafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #164e63; } }
+  .ctl { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; margin: 10px 0; font-size: .9rem; }
+  .ctl label { display: inline-flex; gap: 6px; align-items: center; }
+  .ladder { display: flex; flex-direction: column-reverse; gap: 6px; }
+  .rung { display: grid; grid-template-columns: 34px 1fr auto; gap: 10px; align-items: center; padding: 8px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); }
+  .rung b.n { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; color: #fff; background: var(--c); font-size: .85rem; }
+  .rung small { color: var(--muted); }
+  .rung .cost { font-size: .75rem; font-weight: 700; padding: 2px 8px; border-radius: 99px; white-space: nowrap; }
+  .shards { display: grid; grid-template-columns: repeat(auto-fill, minmax(70px, 1fr)); gap: 6px; margin: 10px 0; }
+  .shard { border: 1px solid var(--border); border-radius: 8px; padding: 6px; background: var(--bg); font-size: .72rem; text-align: center; }
+  .shard .cols { display: flex; gap: 4px; align-items: flex-end; height: 70px; justify-content: center; margin-bottom: 4px; }
+  .shard .cols div { width: 16px; border-radius: 3px 3px 0 0; transition: height .35s; }
+  .shard.hot { border-color: var(--bad); background: var(--bad-soft); }
+  .qtab td:nth-child(2) { font-weight: 700; font-family: Consolas, monospace; }
+  .score { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .ring { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .meter { height: 16px; border-radius: 99px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; }
+  .meter div { height: 100%; transition: width .35s; }
+  .tl text { font-size: 11px; }
+  @media (max-width: 860px) { .score { grid-template-columns: repeat(2, 1fr); } .ring { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#0891b2">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Microservices topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🗄️ Scaling the data tier</h1>
+    <p>Part 5 of the Scaling &amp; Production series. The data-scaling ladder, read replicas and replication lag, choosing a shard or partition key, consistent hashing, CQRS read models, database-per-service and how to split a shared database without downtime</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#ladder">1. The data-scaling ladder</a>
+    <a href="#replicas">2. Read replicas &amp; lag ▶</a>
+    <a href="#shard">3. Choosing a shard key ▶</a>
+    <a href="#hashing">4. Consistent hashing ▶</a>
+    <a href="#cosmos">5. Cosmos DB &amp; managed options</a>
+    <a href="#cqrs">6. CQRS &amp; read models</a>
+    <a href="#dbps">7. Database per service</a>
+    <a href="#split">8. Splitting a shared DB</a>
+    <a href="#tenancy">9. Multi-tenant data models</a>
+    <a href="#incidents">10. Real-world incidents</a>
+    <a href="#qa">11. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="ladder">
+    <h2>1. The data-scaling ladder: climb in order</h2>
+    <p class="lead">The database is usually the hardest thing to scale because it holds <b>state</b>. Take the cheap steps first; every step up adds permanent complexity.</p>
+    <div class="ladder">
+      <div class="rung"><b class="n">1</b><div><b>Fix the queries</b><br><small>Missing indexes, N+1 queries, SELECT *, unbounded lists, chatty round-trips, bad query plans (parameter sniffing). Often a 10–100× win.</small></div><span class="cost" style="background:var(--ok-soft);color:var(--ok)">cheap</span></div>
+      <div class="rung"><b class="n">2</b><div><b>Scale up</b><br><small>More vCores, memory and IO (Azure SQL Hyperscale goes up to 128 vCores and 100 TB). Boring, fast, and underrated.</small></div><span class="cost" style="background:var(--ok-soft);color:var(--ok)">cheap</span></div>
+      <div class="rung"><b class="n">3</b><div><b>Cache hot reads</b><br><small>Redis and HybridCache (part 4). Takes read load off the database entirely.</small></div><span class="cost" style="background:var(--ok-soft);color:var(--ok)">low</span></div>
+      <div class="rung"><b class="n">4</b><div><b>Read replicas</b><br><small>Send reporting and heavy reads to replicas. Costs: replication lag, and the app must route reads.</small></div><span class="cost" style="background:var(--warn-soft);color:var(--warn)">medium</span></div>
+      <div class="rung"><b class="n">5</b><div><b>CQRS read models</b><br><small>Denormalized views built for specific queries (SQL, Cosmos, search index). Costs: eventual consistency and projection code.</small></div><span class="cost" style="background:var(--warn-soft);color:var(--warn)">medium</span></div>
+      <div class="rung"><b class="n">6</b><div><b>Functional partitioning (DB per service)</b><br><small>Split by bounded context so each service scales and evolves on its own. Costs: no cross-DB joins or transactions.</small></div><span class="cost" style="background:var(--bad-soft);color:var(--bad)">high</span></div>
+      <div class="rung"><b class="n">7</b><div><b>Horizontal sharding</b><br><small>Split one dataset across many databases by key. Costs: routing, cross-shard queries, rebalancing, operations.</small></div><span class="cost" style="background:var(--bad-soft);color:var(--bad)">highest</span></div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="replicas">
+    <h2>2. Read replicas &amp; replication lag ▶</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Azure SQL</b>: read scale-out (Business Critical / Premium / Hyperscale) via <code>ApplicationIntent=ReadOnly</code>; Hyperscale named replicas; geo-replicas for DR and regional reads.</li>
+          <li><b>PostgreSQL Flexible Server</b>: up to 5 asynchronous read replicas, with virtual endpoints.</li>
+          <li>Replication is <b>asynchronous</b>: replicas are behind by milliseconds normally, and seconds to minutes under heavy writes, long transactions or index rebuilds.</li>
+          <li>The classic bug: a user saves, the page reloads from a replica, and the change "disappeared". Users then click Save again.</li>
+        </ul>
+<pre class="hl">// EF Core: separate contexts (or connection strings) for writes and reads
+builder.Services.AddDbContext&lt;OrdersDb&gt;(o =&gt; o.UseSqlServer(cfg["Sql:Primary"]));
+builder.Services.AddDbContext&lt;OrdersReadDb&gt;(o =&gt; o
+    .UseSqlServer(cfg["Sql:Primary"] + ";ApplicationIntent=ReadOnly")   // routed to a replica
+    .UseQueryTrackingBehavior(QueryTrackingBehavior.NoTracking));</pre>
+      </div>
+      <div>
+        <div class="ctl">
+          <label>Replication lag: <input type="range" id="r-lag" min="0" max="5000" step="100" value="1500"> <b id="r-lagv"></b></label>
+          <label>User reads after: <input type="range" id="r-after" min="0" max="5000" step="100" value="400"> <b id="r-afterv"></b></label>
+          <label>Strategy: <select id="r-str">
+            <option value="replica">Always read from the replica</option>
+            <option value="sticky">Primary for 5 s after the user's own write</option>
+            <option value="token">Wait until the replica reaches the write's LSN / session token</option>
+            <option value="primary">Always read from the primary</option>
+          </select></label>
+        </div>
+        <figure class="fig tl" style="margin:0"><svg id="r-svg" viewBox="0 0 360 150" width="100%" role="img" aria-label="Timeline of write on primary, replication to replica, and the read"></svg></figure>
+        <div class="callout" id="r-out" style="margin-top:8px"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="shard">
+    <h2>3. Choosing a shard / partition key ▶</h2>
+    <p class="lead">A multi-tenant order system: 30,000 orders, 40 tenants (one "whale" tenant holds ~30% of the data), one year of history. Pick a partition key and watch <b>storage</b>, <b>write load</b> (last 7 days) and <b>query fan-out</b>.</p>
+    <div class="ctl">
+      <label>Partition key: <select id="k-key">
+        <option value="tenant">TenantId</option>
+        <option value="customer">CustomerId (hashed)</option>
+        <option value="order">OrderId (hashed)</option>
+        <option value="date">CreatedDate (range by month)</option>
+        <option value="hier">TenantId → CustomerId (hierarchical)</option>
+      </select></label>
+      <label>Shards: <select id="k-n"><option>4</option><option selected>8</option><option>16</option></select></label>
+    </div>
+    <div class="legend" style="font-size:.82rem;display:flex;gap:14px"><span><span style="display:inline-block;width:10px;height:10px;background:#0891b2;border-radius:2px"></span> storage</span><span><span style="display:inline-block;width:10px;height:10px;background:#f59e0b;border-radius:2px"></span> writes (last 7 days)</span><span style="color:var(--bad)">red = hot shard (&gt; 1.5× average)</span></div>
+    <div class="shards" id="k-shards"></div>
+    <div class="score" id="k-score"></div>
+    <div class="tablewrap"><table class="qtab" id="k-q"></table></div>
+    <div class="callout info" id="k-note"></div>
+    <div class="callout"><b>A good key:</b> high cardinality; spreads <b>both</b> storage and current writes evenly; is present in your most frequent queries (so they hit one partition); keeps data that changes together in one partition (transactions); and never needs to change. <b>Avoid:</b> monotonic keys (dates, identity columns) for hash partitioning of writes, low-cardinality keys (status, country), and keys with one giant value (the whale).</div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="hashing">
+    <h2>4. Consistent hashing: adding a shard without moving everything ▶</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><code>shard = hash(key) % N</code> is simple, but changing N to N+1 remaps <b>almost every key</b>: a full data migration and a cold cache.</li>
+          <li><b>Consistent hashing</b> places nodes on a ring; a key belongs to the next node clockwise. Adding a node only takes keys from its neighbours: about <b>1/(N+1)</b> of the keys move.</li>
+          <li><b>Virtual nodes</b> (many points per node) even out the distribution and let bigger machines take more points.</li>
+          <li>Used by Redis Cluster (16,384 fixed hash slots, a variation), Cassandra, DynamoDB and many cache clients. Cosmos DB splits partitions for you.</li>
+          <li>Alternative: a <b>directory / shard map</b> (lookup table key → shard), which allows moving individual tenants. Used by Elastic Database tools and Citus.</li>
+        </ul>
+      </div>
+      <div>
+        <div class="ctl"><label>Current shards N: <input type="range" id="h-n" min="2" max="12" value="4"> <b id="h-nv"></b></label> <span>→ add one shard</span></div>
+        <div class="ring">
+          <div><b>hash % N</b><div class="meter"><div id="h-mod" style="background:var(--bad)"></div></div><small id="h-modv"></small></div>
+          <div><b>Consistent hashing (100 vnodes)</b><div class="meter"><div id="h-con" style="background:var(--ok)"></div></div><small id="h-conv"></small></div>
+        </div>
+        <p style="font-size:.85rem;color:var(--muted)">10,000 keys, FNV-1a hash: the percentage of keys that must move to a different shard.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="cosmos">
+    <h2>5. Cosmos DB &amp; managed scale-out options</h2>
+    <div class="two">
+      <div>
+        <h3>Cosmos DB partitioning essentials</h3>
+        <ul>
+          <li><b>Logical partition</b> = all items with the same partition key value; <b>max 20 GB</b>.</li>
+          <li><b>Physical partitions</b> host many logical ones; each serves up to <b>10,000 RU/s</b> and 50 GB. Throughput is split evenly across physical partitions, so one hot key can be throttled (429) while the total RU/s looks unused.</li>
+          <li>Queries with the partition key are cheap single-partition queries; without it they fan out to all partitions (RU × partitions).</li>
+          <li><b>Hierarchical partition keys</b> (e.g. /tenantId, /userId) remove the 20 GB limit for whale tenants while keeping tenant queries targeted.</li>
+          <li><b>Synthetic keys</b> (<code>deviceId-yyyyMMdd</code>, or <code>key-{random 0..9}</code>) spread hot writes.</li>
+          <li>The partition key <b>can't be changed</b> without migrating to a new container (change feed or a copy job). Choose carefully.</li>
+          <li>Consistency levels: Strong → Bounded staleness → <b>Session</b> (the default: read-your-writes per session token) → Consistent prefix → Eventual.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Relational scale-out on Azure</h3>
+        <div class="tablewrap"><table>
+          <tr><th>Option</th><th>Scales how</th></tr>
+          <tr><td>Azure SQL Hyperscale</td><td>Up to 100 TB, fast scale-up, up to 4 HA plus named read replicas; compute and storage separated</td></tr>
+          <tr><td>Elastic pools</td><td>Many tenant databases sharing a resource pool: the database-per-tenant model</td></tr>
+          <tr><td>Elastic Database tools</td><td>Shard map manager plus data-dependent routing for custom SQL sharding</td></tr>
+          <tr><td>Azure Cosmos DB for PostgreSQL (Citus)</td><td>Distributed Postgres: distributed tables by key, co-location, reference tables</td></tr>
+          <tr><td>Cosmos DB (NoSQL)</td><td>Automatic partitioning by key; global distribution; multi-region writes</td></tr>
+        </table></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="cqrs">
+    <h2>6. CQRS &amp; read models</h2>
+    <figure class="fig">
+      <svg viewBox="0 0 740 180" width="100%" role="img" aria-label="Commands go to the write model; events update read models; queries hit read models">
+        <defs><marker id="q1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>
+        <g font-size="11" text-anchor="middle">
+          <rect x="0" y="20" width="110" height="44" rx="10" fill="#e0f2fe" stroke="#0284c7"/><text x="55" y="46" font-weight="700" style="fill:#1e293b">Commands</text>
+          <rect x="150" y="20" width="150" height="44" rx="10" fill="#cffafe" stroke="#0891b2"/><text x="225" y="40" font-weight="700" style="fill:#1e293b">Write model</text><text x="225" y="55" font-size="9.5" style="fill:#475569">normalized SQL + outbox</text>
+          <rect x="340" y="20" width="120" height="44" rx="10" fill="#fef3c7" stroke="#d97706"/><text x="400" y="40" font-weight="700" style="fill:#1e293b">Events</text><text x="400" y="55" font-size="9.5" style="fill:#475569">Service Bus / change feed</text>
+          <rect x="500" y="0" width="230" height="36" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="615" y="23" style="fill:#1e293b">OrderSummary (Cosmos, by customer)</text>
+          <rect x="500" y="44" width="230" height="36" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="615" y="67" style="fill:#1e293b">Search index (Azure AI Search)</text>
+          <rect x="500" y="88" width="230" height="36" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="615" y="111" style="fill:#1e293b">Daily sales (reporting table)</text>
+          <rect x="0" y="130" width="110" height="44" rx="10" fill="#e0f2fe" stroke="#0284c7"/><text x="55" y="156" font-weight="700" style="fill:#1e293b">Queries</text>
+        </g>
+        <g stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#q1)"><path class="dash" d="M110 42 H148"/><path class="dash" d="M300 42 H338"/><path class="dash" d="M460 36 L498 18"/><path class="dash" d="M460 42 L498 62"/><path class="dash" d="M460 50 L498 104"/><path class="dash" d="M110 152 C300 152 420 150 498 112"/></g>
+        <text x="150" y="100" font-size="10.5" style="fill:#64748b">projections: idempotent, ordered per aggregate,</text>
+        <text x="150" y="114" font-size="10.5" style="fill:#64748b">rebuildable by replaying events</text>
+      </svg>
+    </figure>
+    <div class="two">
+<pre class="hl">// Projection: idempotent and order-safe via the aggregate version
+public async Task Handle(OrderStatusChanged e, CancellationToken ct)
+{
+    var doc = await summaries.ReadAsync(e.OrderId, e.CustomerId, ct)
+              ?? OrderSummary.Empty(e.OrderId, e.CustomerId);
+
+    if (e.Version &lt;= doc.Version) return;          // duplicate or out-of-order → ignore
+
+    doc = doc with { Status = e.Status, Version = e.Version, UpdatedAt = e.OccurredAt };
+    await summaries.UpsertAsync(doc, ct);            // partitioned by CustomerId: the query key
+}</pre>
+      <div>
+        <ul>
+          <li><b>Use when</b> read and write shapes differ a lot, reads vastly outnumber writes, or a query needs data from several services (a read model fed by their events, instead of a runtime join).</li>
+          <li><b>Costs:</b> eventual consistency (show "processing"), projection code, monitoring the lag, and a rebuild strategy.</li>
+          <li>CQRS ≠ event sourcing: you can project from outbox events or CDC without storing events as the source of truth.</li>
+          <li><b>Alert on projection lag</b> (now − last processed event time) and DLQ depth.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="dbps">
+    <h2>7. Database per service</h2>
+    <div class="two">
+      <div class="callout ok" style="margin:0"><b>Why</b>
+        <ul style="margin:.4em 0 0">
+          <li>Independent schema changes and deployments: no "who else reads this column?"</li>
+          <li>Independent scaling and technology choice (SQL for orders, Cosmos for the catalog, Redis for carts)</li>
+          <li>Fault isolation: one service's runaway query can't lock another's tables</li>
+          <li>Clear ownership: one writer per piece of data</li>
+        </ul></div>
+      <div class="callout warn" style="margin:0"><b>What you give up, and the replacement</b>
+        <ul style="margin:.4em 0 0">
+          <li>Cross-service JOINs → API composition, or a <b>replicated read model</b> fed by events</li>
+          <li>ACID transactions across services → <a href="saga-outbox.html">sagas + outbox</a></li>
+          <li>Foreign keys across services → store IDs; handle "not found" and deletions with events</li>
+          <li>Ad-hoc reporting → CDC into a lakehouse or warehouse (Fabric, Databricks, Synapse)</li>
+        </ul></div>
+    </div>
+    <p style="margin-top:12px">"Separate database" can mean a separate server, a separate database on a shared server, or a <b>separate schema with exclusive access</b>. The logical boundary (no other service touches your tables) matters more than the physical one. Start logical, and separate physically when scale or isolation demands it.</p>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="split">
+    <h2>8. Splitting a shared database, step by step</h2>
+    <p class="lead">The scenario: the Orders and Customers services both read and write <code>dbo.Customers</code>, and reports JOIN everything. The goal is to give Customers its own database, without a big-bang outage.</p>
+    <div class="steps">
+      <div class="step"><b>1. Map ownership</b><br>Inventory every table: which service <b>writes</b> it, which ones read it, which reports and jobs touch it (query store, extended events, a code search for table names). Assign exactly one owner per table, following bounded contexts.</div>
+      <div class="step"><b>2. Single writer</b><br>Route all writes to <code>Customers</code> through the Customers service API or commands. Other services stop writing directly. This is often the hardest step: find hidden writers (jobs, triggers, other apps).</div>
+      <div class="step"><b>3. Break the joins</b><br>Orders stops JOINing to Customers: it keeps a <b>local read copy</b> of the fields it needs (name, tier), updated from <code>CustomerChanged</code> events, or calls the API for rare lookups. Reports move to a CDC feed into the analytics store.</div>
+      <div class="step"><b>4. Separate logically</b><br>Move the tables into a <code>customers</code> schema with permissions only for the Customers service identity. Anything that breaks reveals a missed dependency, which is cheap to roll back (grant temporarily).</div>
+      <div class="step"><b>5. Sync and migrate</b><br>Create the new database; copy the data and keep it in sync (CDC, or dual writes through the outbox from the single writer); verify with row counts and checksums. Reads switch first (behind a feature flag), then writes switch at a short cutover.</div>
+      <div class="step"><b>6. Cut over and clean up</b><br>Switch the Customers service's connection string, keep a sync back to the old tables for a rollback window, then drop the old tables and the compatibility views. Remove cross-database access from monitoring.</div>
+    </div>
+    <div class="callout"><b>Same principles as an expand/contract migration</b> (see <a href="../04-azure-cloud/zero-downtime-deployments.html">zero-downtime deployments</a>): each step is backward compatible and reversible, and measured before the next.</div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="tenancy">
+    <h2>9. Multi-tenant data models</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Model</th><th>Isolation</th><th>Cost per tenant</th><th>Ops at 1,000 tenants</th><th>Good for</th></tr>
+      <tr><td><b>Shared tables + TenantId</b> (row-level security, EF global query filter)</td><td>Logical only: one missing filter leaks data</td><td class="y">Lowest</td><td class="y">One schema to migrate</td><td>Many small tenants (B2C-like SaaS)</td></tr>
+      <tr><td><b>Schema per tenant</b></td><td>Medium</td><td>Low</td><td>1,000 schemas to migrate</td><td>Rarely the best choice</td></tr>
+      <tr><td><b>Database per tenant</b> (elastic pool)</td><td class="y">Strong: per-tenant backup, restore and move</td><td>Medium</td><td class="n">1,000 DBs: needs automation, a shard map and migration tooling</td><td>B2B, regulated or large tenants</td></tr>
+      <tr><td><b>Hybrid</b></td><td>Shared for small tenants, dedicated for whales or premium</td><td>Balanced</td><td>A catalog to route tenants</td><td>Most mature SaaS platforms</td></tr>
+    </table></div>
+<pre class="hl">// Shared-table safety net: a global query filter in EF Core (plus SQL row-level security as defence in depth)
+protected override void OnModelCreating(ModelBuilder b) =&gt;
+    b.Entity&lt;Order&gt;().HasQueryFilter(o =&gt; o.TenantId == _tenant.Id);   // _tenant resolved per request (scoped)</pre>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="incidents">
+    <h2>10. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>"My changes disappear for a few seconds after saving"</td><td>Reads went to a read replica lagging 2–3 s</td><td>Read your own writes from the primary (sticky window or session token)</td></tr>
+      <tr><td>Reports on the replica got slower and slower, and so did failover</td><td>Long-running report queries on the replica delayed redo; lag reached 15 min</td><td>Move reporting to CDC plus an analytics store; alert on replica lag</td></tr>
+      <tr><td>Cosmos 429s while the total RU/s shows only 30% used</td><td>Partition key <code>/tenantId</code>; the whale tenant pinned one physical partition</td><td>Hierarchical partition key /tenantId/customerId; or a synthetic key</td></tr>
+      <tr><td>Hot shard: every insert lands on one database</td><td>Range sharding by date: all new writes go to the latest range</td><td>Hash the key, or use a composite (tenant + date bucket)</td></tr>
+      <tr><td>Adding a 5th shard caused a 2-day migration</td><td><code>hash % N</code> placement: almost every key moved</td><td>Consistent hashing or a shard map; plan the shard count ahead (many logical shards on few servers)</td></tr>
+      <tr><td>Tenant A saw tenant B's invoices</td><td>A raw SQL query bypassed the EF global query filter</td><td>Row-level security in the DB as defence in depth; tests for tenant isolation</td></tr>
+      <tr><td>A "simple" DB split took 9 months</td><td>Undocumented writers: a nightly SSIS package and triggers wrote to "owned" tables</td><td>Step 1 inventory with query telemetry; schema permissions to catch hidden access early</td></tr>
+      <tr><td>Read model shows orders as "Pending" for hours</td><td>A projection consumer crashed on a poison event; no lag alert</td><td>DLQ the poison event, alert on projection lag, idempotent replay</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="qa">
+    <h2>11. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>Your database is the bottleneck. What do you do, in order?</summary>Measure first: top queries by CPU, IO and duration, wait stats, locks. Fix queries and indexes. Scale up. Cache hot reads. Move heavy reads and reporting to replicas or an analytics store. Build CQRS read models for read shapes that are expensive to compute. Split by service if several domains share the DB. Shard horizontally only when a single dataset outgrows one database. Each step adds complexity, so stop as soon as the SLO and growth projections are met.</details>
+    <details><summary>How do you handle replication lag?</summary>Decide per read whether stale data is acceptable. For read-your-writes: route the user's reads to the primary for a short window after they write, or carry a session token or LSN and read from the replica only once it has caught up (Cosmos session consistency does this). Alternatively, return the updated entity from the write API. Always read from the primary for critical decisions. Monitor and alert on lag; keep long queries off replicas that serve user traffic.</details>
+    <details><summary>How do you choose a partition/shard key?</summary>High cardinality; even distribution of storage and of current writes (no monotonic hot spots); present in the most frequent queries so they hit one partition; groups data that must be updated transactionally; immutable. Validate against real data distribution: whales, skew, growth. Use composite or hierarchical keys for whale tenants and synthetic suffixes for hot keys. Accept that some queries (admin, analytics) will fan out or move to a separate read store.</details>
+    <details><summary>What is consistent hashing and why does it matter?</summary>Keys and nodes are hashed onto a ring, and each key belongs to the next node clockwise. Adding or removing a node only remaps the keys in its arc, about 1/N, instead of nearly all keys with modulo hashing. Virtual nodes balance the load. It makes adding capacity incremental for caches and distributed databases. Alternatives are fixed hash slots (Redis Cluster) or a shard map directory.</details>
+    <details><summary>Explain CQRS. When is it worth it?</summary>Separate the write model (commands, invariants, normalized) from one or more read models (denormalized for specific queries), updated asynchronously from events or CDC. Worth it when read and write shapes differ a lot, read volume dominates, queries span multiple services, or you need search or analytics shapes. Costs: eventual consistency, projection code, lag monitoring and rebuilds. Don't use it for simple CRUD.</details>
+    <details><summary>How do you split a shared database between services?</summary>Incrementally. Map table ownership and all readers and writers. Make one service the single writer per table. Replace cross-service joins with API calls or event-fed local read copies, and move reporting to CDC. Separate logically with schema permissions. Then create the new DB, sync it with CDC or outbox events, verify, switch reads and then writes behind flags, keep a rollback sync, and finally remove the old tables. Each step is reversible.</details>
+    <details><summary>Shared tables vs database-per-tenant?</summary>Shared tables with a TenantId are cheapest and simplest to operate, but isolation is only logical (use global filters plus row-level security), and noisy neighbours and whales affect everyone. Database-per-tenant gives strong isolation, per-tenant restore and moves, and per-tenant scaling, but costs more and needs automation for migrations and routing. Many SaaS platforms go hybrid: shared for small tenants, dedicated for large or regulated ones, with a tenant catalog for routing.</details>
+    <details><summary>What breaks when you shard?</summary>Cross-shard joins and transactions (you need sagas or co-location), global unique constraints (use GUIDs or a central allocator), global sorting and pagination (scatter-gather), aggregates (pre-compute them), rebalancing and moving tenants, schema migrations across N databases, backups and restore consistency, and operational tooling. That's why sharding is the last rung on the ladder.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · Microservices · Scaling series part 5: Scaling the data tier</footer>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const fnv = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; };
+
+  /* ================= replication lag ================= */
+  function lag() {
+    const L = +$('r-lag').value, A = +$('r-after').value, st = $('r-str').value;
+    $('r-lagv').textContent = L + ' ms'; $('r-afterv').textContent = A + ' ms';
+    const X = ms => 50 + Math.min(ms, 6000) / 6000 * 300;
+    let readOn = 'replica', readAt = A, stale = A < L, wait = 0;
+    if (st === 'primary') { readOn = 'primary'; stale = false; }
+    if (st === 'sticky') { if (A < 5000) { readOn = 'primary'; stale = false; } }
+    if (st === 'token') { if (A < L) { wait = L - A; readAt = L; } stale = false; }
+    const ry = readOn === 'primary' ? 45 : 110;
+    let g = '<text x="4" y="49" style="fill:#475569">Primary</text><text x="4" y="114" style="fill:#475569">Replica</text>' +
+      '<line x1="50" x2="350" y1="45" y2="45" stroke="#94a3b8"/><line x1="50" x2="350" y1="110" y2="110" stroke="#94a3b8"/>' +
+      '<circle cx="' + X(0) + '" cy="45" r="6" fill="#0891b2"/><text x="' + X(0) + '" y="30" text-anchor="middle" style="fill:#0891b2">write</text>' +
+      '<line x1="' + X(0) + '" y1="45" x2="' + X(L) + '" y2="110" stroke="#0891b2" stroke-dasharray="4 3"/>' +
+      '<circle cx="' + X(L) + '" cy="110" r="6" fill="#0891b2"/><text x="' + X(L) + '" y="132" text-anchor="middle" style="fill:#0891b2">applied +' + L + 'ms</text>';
+    if (wait) g += '<line x1="' + X(A) + '" x2="' + X(readAt) + '" y1="' + (ry - 10) + '" y2="' + (ry - 10) + '" stroke="#f59e0b" stroke-width="3"/><text x="' + X(A) + '" y="' + (ry - 16) + '" style="fill:#d97706">waits ' + wait + ' ms</text>';
+    g += '<rect x="' + (X(readAt) - 6) + '" y="' + (ry - 6) + '" width="12" height="12" fill="' + (stale ? '#dc2626' : '#16a34a') + '"/><text x="' + X(readAt) + '" y="' + (ry + 22) + '" text-anchor="middle" style="fill:' + (stale ? '#dc2626' : '#16a34a') + '">read ' + (stale ? '(stale!)' : '✓') + '</text>';
+    $('r-svg').innerHTML = g;
+    const notes = {
+      replica: stale ? '❌ <b>Stale read:</b> the user sees their old data and thinks the save failed. Fine for anonymous catalog browsing; bad for "my profile".' : '✅ The replica had caught up in time, this time. Under heavy write load, lag spikes and this breaks.',
+      sticky: A < 5000 ? '✅ Within 5 s of their own write, this user reads from the <b>primary</b>. Simple (a cookie or a claim with the last-write time), but the window is a guess, and primary load rises with write-heavy users.' : '✅ Outside the window, so read from the replica, which has caught up by now.',
+      token: wait ? '✅ Read-your-writes guaranteed: the read carries the write\'s LSN or session token and <b>waits ' + wait + ' ms</b> for the replica (or falls back to the primary). That\'s how Cosmos DB session consistency works.' : '✅ The replica is already past the write\'s LSN, so the read is served immediately and correctly.',
+      primary: '✅ Always correct, but you gain nothing from the replicas. Use it for critical reads (checkout, balances), not for everything.'
+    };
+    $('r-out').innerHTML = notes[st];
+  }
+  ['r-lag', 'r-after'].forEach(id => $(id).oninput = lag); $('r-str').onchange = lag; lag();
+
+  /* ================= shard key simulator ================= */
+  let seed = 2024; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const TENANTS = 40, ORDERS = 30000;
+  const tw = []; let H = 0; for (let i = 1; i <= TENANTS; i++) { tw.push(1 / Math.pow(i, 1.2)); H += 1 / Math.pow(i, 1.2); }
+  const tShare = tw.map(w => w / H);
+  const tCum = []; tShare.reduce((a, v, i) => (tCum[i] = a + v), 0);
+  const custCount = tShare.map(s => Math.max(5, Math.round(s * 3000)));
+  const WHALES = new Set(tShare.map((s, i) => [s, i]).filter(([s]) => s > 0.05).map(([, i]) => i));
+  const orders = [];
+  for (let i = 0; i < ORDERS; i++) {
+    const r = rnd(); let t = tCum.findIndex(c => r <= c); if (t < 0) t = TENANTS - 1;
+    orders.push({ id: 'o' + i, tenant: t, customer: t + ':' + Math.floor(rnd() * custCount[t]), day: Math.floor(rnd() * 365) });
+  }
+  function shardOf(o, key, N) {
+    switch (key) {
+      case 'tenant': return fnv('t' + o.tenant) % N;
+      case 'customer': return fnv('c' + o.customer) % N;
+      case 'order': return fnv(o.id) % N;
+      case 'date': return Math.min(N - 1, Math.floor(o.day / (365 / N)));
+      case 'hier': {
+        const base = fnv('t' + o.tenant) % N;
+        if (!WHALES.has(o.tenant)) return base;
+        return (base + fnv('c' + o.customer) % Math.max(2, N / 2)) % N;   // whales spread over N/2 shards
+      }
+    }
+  }
+  function shardSim() {
+    const key = $('k-key').value, N = +$('k-n').value;
+    const st = new Array(N).fill(0), wr = new Array(N).fill(0);
+    orders.forEach(o => { const s = shardOf(o, key, N); st[s]++; if (o.day >= 358) wr[s]++; });
+    const avg = a => a.reduce((x, y) => x + y, 0) / a.length;
+    const sAvg = avg(st), wAvg = avg(wr), sMax = Math.max(...st), wMax = Math.max(...wr);
+    const sSkew = sMax / sAvg, wSkew = wMax / wAvg;
+    $('k-shards').innerHTML = st.map((v, i) => {
+      const hot = v / sAvg > 1.5 || wr[i] / wAvg > 1.5;
+      return '<div class="shard' + (hot ? ' hot' : '') + '"><div class="cols"><div style="height:' + (v / sMax * 68).toFixed(0) + 'px;background:#0891b2"></div><div style="height:' + (wMax ? wr[i] / wMax * 68 : 0).toFixed(0) + 'px;background:#f59e0b"></div></div>S' + i + '<br>' + Math.round(v / ORDERS * 100) + '% · ' + Math.round(wr[i] / (wAvg * N) * 100) + '%w</div>';
+    }).join('');
+    // query fan-out
+    const whaleShare = [...WHALES].reduce((a, t) => a + tShare[t], 0), whaleK = Math.max(2, N / 2);
+    const fan = {
+      tenant:   { q1: 1, q2: 1, q3: N, q4: 1 },
+      customer: { q1: 1, q2: N, q3: N, q4: N },
+      order:    { q1: N, q2: N, q3: N, q4: 1 },
+      date:     { q1: N, q2: N, q3: 1, q4: N },
+      hier:     { q1: 1, q2: +(whaleShare * whaleK + (1 - whaleShare)).toFixed(1), q3: N, q4: +(whaleShare * whaleK + (1 - whaleShare)).toFixed(1) }
+    }[key];
+    const Q = [
+      ['q1', 'Customer\'s order history', '55% of traffic', 0.55],
+      ['q4', 'Get order by id (tenant from token)', '30%', 0.30],
+      ['q2', 'Tenant dashboard', '14%', 0.14],
+      ['q3', 'Ops: all orders created today', '1%', 0.01]
+    ];
+    const weighted = Q.reduce((a, [k, , , w]) => a + fan[k] * w, 0);
+    $('k-q').innerHTML = '<tr><th>Query</th><th>Partitions touched</th><th>Share of traffic</th><th></th></tr>' + Q.map(([k, name, share]) =>
+      '<tr><td>' + name + '</td><td>' + fan[k] + ' / ' + N + '</td><td>' + share + '</td><td>' + (fan[k] <= 1 ? '✅ single-partition' : fan[k] < N ? '🟡 targeted subset' : '❌ fan-out to all') + '</td></tr>').join('');
+    const c = (v, g, b) => v <= g ? 'good' : v >= b ? 'bad' : 'meh';
+    $('k-score').innerHTML = [
+      ['Storage skew (max/avg)', sSkew.toFixed(2) + '×', c(sSkew, 1.3, 1.8)],
+      ['Write skew (max/avg)', wSkew.toFixed(2) + '×', c(wSkew, 1.3, 1.8)],
+      ['Avg partitions per query', weighted.toFixed(2), c(weighted, 1.5, N / 2)],
+      ['Largest partition', Math.round(sMax / ORDERS * 100) + '% of data', c(sMax / ORDERS, 1.6 / N, 3 / N)]
+    ].map(([l, v, cl]) => '<div class="kpi ' + cl + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+    $('k-note').innerHTML = {
+      tenant: '<b>TenantId:</b> almost every query is single-partition (great), but the whale tenant makes one shard several times bigger and busier than the rest. In Cosmos DB it would also hit the 20 GB logical-partition limit. Fine for many equal tenants; dangerous with whales.',
+      customer: '<b>CustomerId:</b> very even storage and writes, and the hottest query (customer history) is single-partition. But tenant dashboards and order lookups fan out to every shard. Fix those with a CQRS read model per tenant, or embed the customer in the order id.',
+      order: '<b>OrderId hash:</b> perfectly even, but only point lookups are efficient; everything else scatter-gathers across all shards. A typical choice made for "balance" that hurts every real query.',
+      date: '<b>Date ranges:</b> "today" queries are single-partition, but <b>100% of new writes go to the newest shard</b> while the old ones sit idle. A classic hot spot. Good for time-series archives or as a secondary partitioning level, bad as the write key.',
+      hier: '<b>Hierarchical TenantId → CustomerId:</b> small tenants stay on one partition (tenant queries stay cheap); whale tenants are spread over several shards by customer, so the largest partition roughly halves compared with plain TenantId. Some skew remains where whales overlap, but most queries stay targeted. This is what Cosmos DB hierarchical partition keys give you (and Cosmos splits the physical partitions for you).'
+    }[key];
+  }
+  $('k-key').onchange = shardSim; $('k-n').onchange = shardSim; shardSim();
+
+  /* ================= consistent hashing ================= */
+  const KEYS = Array.from({ length: 10000 }, (_, i) => fnv('key-' + i));
+  function ringOwner(nodes, h) {
+    // nodes: sorted array of {pos, node}
+    let lo = 0, hi = nodes.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (nodes[m].pos < h) lo = m + 1; else hi = m; }
+    return nodes[lo % nodes.length].node;
+  }
+  const buildRing = n => { const r = []; for (let i = 0; i < n; i++) for (let v = 0; v < 100; v++) r.push({ pos: fnv('node-' + i + '-vn-' + v), node: i }); return r.sort((a, b) => a.pos - b.pos); };
+  function hashing() {
+    const n = +$('h-n').value; $('h-nv').textContent = n + ' → ' + (n + 1);
+    let modMoved = 0; KEYS.forEach(h => { if (h % n !== h % (n + 1)) modMoved++; });
+    const r1 = buildRing(n), r2 = buildRing(n + 1);
+    let conMoved = 0; KEYS.forEach(h => { if (ringOwner(r1, h) !== ringOwner(r2, h)) conMoved++; });
+    const m = modMoved / KEYS.length * 100, c = conMoved / KEYS.length * 100;
+    $('h-mod').style.width = m + '%'; $('h-con').style.width = c + '%';
+    $('h-modv').textContent = m.toFixed(1) + '% of keys move';
+    $('h-conv').textContent = c.toFixed(1) + '% of keys move (ideal 1/' + (n + 1) + ' = ' + (100 / (n + 1)).toFixed(1) + '%)';
+  }
+  $('h-n').oninput = hashing; hashing();
+
+  window.__dataSim = { shardOf, orders, WHALES, tShare };
+})();
+</script>
+</body>
+</html>

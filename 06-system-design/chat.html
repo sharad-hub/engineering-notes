@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Design a Chat Application</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0891b2; --c-soft: #cffafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #164e63; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .path { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; font-size: .84rem; }
+  .path span { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); text-align: center; }
+  .path span small { display: block; color: var(--muted); font-size: .72rem; }
+  .path i { color: var(--muted); font-style: normal; }
+  .flow { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin: 12px 0; }
+  .comp { border: 2px solid var(--border); border-radius: 12px; padding: 8px; background: var(--card); font-size: .8rem; min-height: 64px; transition: all .2s; }
+  .comp h4 { margin: 0 0 4px; font-size: .85rem; }
+  .comp.on { border-color: var(--c); background: var(--c-soft); box-shadow: 0 0 0 3px var(--c-soft); }
+  .comp.off { opacity: .45; border-style: dashed; }
+  .comp .msgs { display: flex; flex-direction: column; gap: 3px; margin-top: 4px; }
+  .comp .msgs span { font: .74rem Consolas, monospace; border-radius: 6px; padding: 2px 6px; background: var(--bg); border: 1px solid var(--border); }
+  .comp .msgs span.me { align-self: flex-end; background: var(--c-soft); border-color: var(--c); }
+  .tick { font-weight: 700; }
+  .tick.read { color: #2563eb; }
+  .steplog { font-size: .85rem; border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; background: var(--bg); max-height: 240px; overflow: auto; }
+  .steplog div { padding: 3px 0; border-bottom: 1px dashed var(--border); }
+  .steplog div:last-child { font-weight: 700; border-bottom: 0; }
+  .row .btn { margin: 2px 4px 2px 0; }
+  .opts { display: flex; gap: 14px; flex-wrap: wrap; font-size: .86rem; margin: 6px 0; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } .flow { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#0891b2">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>💬 Design a chat application</h1>
+    <p>Part 18 of the System Design series. A WhatsApp / Messenger / Slack-style chat: requirements and estimates, the connection gateway and message pipeline, per-conversation sequence numbers, delivery and read receipts, offline push and multi-device sync, message storage at scale, group chats vs large channels, presence, media and end-to-end encryption. With a step-through of a message's journey and a capacity calculator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#req">1. Requirements</a>
+    <a href="#proto">2. Client protocol</a>
+    <a href="#hld">3. High-level design</a>
+    <a href="#flow">4. A message's journey ▶</a>
+    <a href="#order">5. Ordering, dedupe &amp; sync</a>
+    <a href="#store">6. Message storage</a>
+    <a href="#groups">7. Groups vs large channels</a>
+    <a href="#cap">8. Capacity calculator ▶</a>
+    <a href="#extras">9. Presence, receipts, push &amp; media</a>
+    <a href="#e2ee">10. End-to-end encryption</a>
+    <a href="#clouds">11. Azure &amp; AWS reference</a>
+    <a href="#incidents">12. Real-world incidents</a>
+    <a href="#qa">13. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="req">
+    <h2>1. Requirements</h2>
+    <div class="two">
+      <div>
+        <h3>Functional</h3>
+        <ul>
+          <li>1:1 and group chats (up to ~1,000 members); optionally large channels (100k+ readers).</li>
+          <li>Send text and media; message history; delivery (✓✓) and read receipts.</li>
+          <li>Multiple devices per user, all in sync.</li>
+          <li>Online presence, typing indicators, push notifications when offline.</li>
+          <li><i>Discuss if time</i>: end-to-end encryption, search, message edit / delete, reactions.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Non-functional</h3>
+        <ul>
+          <li><b>Low latency</b>: &lt; 200 ms end-to-end between online users in a region.</li>
+          <li><b>No message loss</b> once the sender sees ✓; <b>no duplicates</b> shown; <b>consistent order</b> within a conversation for every participant and device.</li>
+          <li>High availability; offline-tolerant clients (send queue, later sync).</li>
+          <li>Scale: e.g. 500M DAU, 40 messages per user per day ≈ 230k messages/s average, ~700k/s peak; tens of millions of concurrent connections.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="proto">
+    <h2>2. Client protocol</h2>
+    <p>One persistent WebSocket (or MQTT, as WhatsApp's protocol is derived from XMPP and Messenger used MQTT) per device. Messages are small JSON or protobuf frames:</p>
+<pre><span class="kw">// client → server</span>
+{ "type": "send", "clientMsgId": "c-7f3a…", "conv": "c_981", "body": "Running late, 10 min", "sentAt": 1765280000123 }
+<span class="kw">// server → sender: persisted, here is the order</span>
+{ "type": "ack", "clientMsgId": "c-7f3a…", "seq": 4182, "serverTs": 1765280000145 }
+<span class="kw">// server → other members' devices</span>
+{ "type": "msg", "conv": "c_981", "seq": 4182, "from": "u_alice", "body": "Running late, 10 min", "serverTs": … }
+<span class="kw">// device → server: receipts are cursors, not per-message events</span>
+{ "type": "delivered", "conv": "c_981", "upTo": 4182 }      { "type": "read", "conv": "c_981", "upTo": 4182 }
+<span class="kw">// on (re)connect: what did I miss?</span>
+{ "type": "sync", "cursors": { "c_981": 4170, "c_112": 88 } }   → batches of msgs after each cursor</pre>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="hld">
+    <h2>3. High-level design</h2>
+    <div class="path">
+      <span>📱 Devices</span><i>⇄</i>
+      <span>Gateways<small>WebSocket, auth, heartbeats</small></span><i>⇄</i>
+      <span>Chat service<small>partitioned by conversation</small></span><i>→</i>
+      <span>Message store<small>Cassandra / Cosmos DB</small></span>
+    </div>
+    <div class="path">
+      <span>Chat service</span><i>→</i>
+      <span>Session registry<small>user → devices → gateway</small></span><i>→</i>
+      <span>Gateways of recipients</span><i>or offline →</i>
+      <span>Push service<small>APNs / FCM</small></span>
+    </div>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Gateways</b> only hold connections (real-time lesson). They forward client frames to the chat service and push server frames to sockets.</li>
+          <li><b>Chat service</b> is partitioned by conversation ID (consistent hashing, or a partitioned log like Kafka keyed by conversation): one owner per conversation at a time assigns sequence numbers, so ordering needs no distributed coordination.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Session registry</b> (Redis): user → set of (device, gateway), refreshed by heartbeats.</li>
+          <li><b>Inbox / conversation list</b> per user: conversations with last message, unread count and per-device cursors, so the app's home screen is one query.</li>
+          <li><b>Side services</b> consume the message stream: push, search indexing (if not E2EE), abuse detection, analytics.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="flow">
+    <h2>4. A message's journey ▶</h2>
+    <p class="lead">Alice sends a message to Bob, who has a phone and a laptop. Step through what each component does, and toggle Bob's devices offline to see push notifications and catch-up sync.</p>
+    <div class="opts">
+      <label><input type="checkbox" id="mf-phone" checked> Bob's phone online</label>
+      <label><input type="checkbox" id="mf-laptop" checked> Bob's laptop online</label>
+    </div>
+    <div class="row">
+      <button class="btn" id="mf-send">✍️ Alice sends a message</button>
+      <button class="btn sec" id="mf-next">Next step ▶</button>
+      <button class="btn sec" id="mf-all">Run to end ⏭</button>
+      <button class="btn sec" id="mf-read">👀 Bob opens the chat on his phone</button>
+      <button class="btn sec" id="mf-reset">Reset</button>
+    </div>
+    <div class="flow" id="mf-comps"></div>
+    <div class="steplog" id="mf-log"></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="order">
+    <h2>5. Ordering, dedupe &amp; sync</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Order by server sequence, not client clocks</b>: the conversation owner assigns <code>seq</code> (monotonic per conversation) at persist time; every device sorts by it. Client timestamps are only for display.</li>
+          <li><b>Single writer per conversation</b>: route all messages of a conversation to one partition (Kafka partition, actor, or a conditional "increment and insert" on the conversation row). Failover moves ownership; fencing prevents two owners.</li>
+          <li><b>Dedupe</b>: the client generates <code>clientMsgId</code> and retries with the same ID until it gets an ack; the server keeps (conv, clientMsgId) → seq for a window and returns the existing seq on a retry.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Sync is cursor-based</b>: each device stores the last seq it has per conversation; on reconnect it asks for everything after it. Live delivery and catch-up are the same path, so nothing is lost when a push over the socket is dropped.</li>
+          <li><b>Gaps</b>: a device receiving seq 4185 after 4182 fetches 4183–4184 before showing it.</li>
+          <li><b>Multi-device</b>: each device has its own cursors; messages Bob sends from his laptop are also delivered to his phone (as "sent by me").</li>
+          <li><b>Edits and deletes</b> are new events in the same sequence referencing the original message ID.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="store">
+    <h2>6. Message storage</h2>
+<pre><span class="kw">-- Wide-column (Cassandra / ScyllaDB); Cosmos DB / DynamoDB are similar with pk + sort key</span>
+CREATE TABLE messages (
+  conv_id    text,
+  bucket     int,              <span class="kw">-- e.g. seq / 10000, or month: keeps partitions bounded for busy chats</span>
+  seq        bigint,
+  msg_id     bigint,           <span class="kw">-- Snowflake</span>
+  sender_id  text,
+  body       blob,             <span class="kw">-- ciphertext if end-to-end encrypted</span>
+  kind       text,             <span class="kw">-- text | media | edit | delete | system</span>
+  PRIMARY KEY ((conv_id, bucket), seq)
+) WITH CLUSTERING ORDER BY (seq DESC);
+
+CREATE TABLE user_conversations (          <span class="kw">-- the inbox / chat list</span>
+  user_id text, last_activity timestamp, conv_id text, last_seq bigint, unread int, muted boolean,
+  PRIMARY KEY (user_id, last_activity, conv_id)) WITH CLUSTERING ORDER BY (last_activity DESC);</pre>
+    <div class="two">
+      <div>
+        <ul>
+          <li>Access is "latest N messages of a conversation" and "messages after seq X": one partition, sequential read. A write-optimised LSM store fits the append-heavy load (storage engine lesson).</li>
+          <li><b>Bucketing</b> prevents unbounded partitions in long-lived busy groups.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Hot recent data, cold old data</b>: most reads hit the last days; tier older buckets to cheaper storage or archive.</li>
+          <li><b>Retention</b> and deletion requests (GDPR) are per user and per conversation; with E2EE some apps keep messages only until delivered.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="groups">
+    <h2>7. Groups vs large channels</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Small group (≤ ~1,000)</th><th>Large channel / server (10k–1M members)</th></tr>
+      <tr><td>Storage</td><td>One copy per conversation</td><td>One copy per channel</td></tr>
+      <tr><td>Delivery</td><td>Push each message to every online member's devices; push notifications to offline members</td><td>Push only to members currently viewing the channel (subscribed via the gateway); others fetch when they open it</td></tr>
+      <tr><td>Unread state</td><td>Per member cursor</td><td>Per member cursor, updated lazily; badge counts approximate</td></tr>
+      <tr><td>Notifications</td><td>Every message (unless muted)</td><td>Mentions and keywords only; heavy rate limiting</td></tr>
+      <tr><td>Receipts</td><td>Per member "read by"</td><td>None or aggregate counts</td></tr>
+    </table></div>
+    <div class="callout info">Membership checks happen on every send and every subscription (authorisation is per conversation, not per connection). Cache memberships near the chat service and invalidate on change.</div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="cap">
+    <h2>8. Capacity calculator ▶</h2>
+    <div class="form">
+      <label><span>Daily active users <b id="cc-uv"></b></span><input type="range" id="cc-u" min="6" max="9.3" step="0.1" value="8.7"></label>
+      <label><span>Peak concurrently online <b id="cc-ov"></b></span><input type="range" id="cc-o" min="5" max="60" step="1" value="25"></label>
+      <label><span>Messages sent per user per day <b id="cc-mv"></b></span><input type="range" id="cc-m" min="5" max="200" step="5" value="40"></label>
+      <label><span>Share of messages sent to groups <b id="cc-gv"></b></span><input type="range" id="cc-g" min="0" max="90" step="5" value="30"></label>
+      <label><span>Average group size <b id="cc-sv"></b></span><input type="range" id="cc-s" min="3" max="200" step="1" value="12"></label>
+      <label><span>Average message size (stored) <b id="cc-bv"></b></span><input type="range" id="cc-b" min="100" max="2000" step="50" value="300"></label>
+      <label><span>Devices per user <b id="cc-dv"></b></span><input type="range" id="cc-d" min="1" max="3" step="0.1" value="1.5"></label>
+      <label><span>Connections per gateway <b id="cc-cv"></b></span><input type="range" id="cc-c" min="50000" max="1000000" step="50000" value="200000"></label>
+    </div>
+    <div class="kpis" id="cc-kpis"></div>
+    <div class="callout info" id="cc-note"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="extras">
+    <h2>9. Presence, receipts, push &amp; media</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Presence and typing</b>: heartbeat TTL keys and ephemeral events, only to contacts with the conversation open; never persisted (real-time lesson).</li>
+          <li><b>Receipts are cursors</b>: "delivered up to 4182", "read up to 4182" per device; the sender's UI shows ✓ (persisted), ✓✓ (delivered to at least one recipient device), blue (read). Batch them; they're as numerous as messages.</li>
+          <li><b>Push notifications</b> for offline devices: collapse keys per conversation, badge = unread conversations, content hidden or decrypted on device (notification service extension) for E2EE.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Media</b>: client uploads to blob storage via a pre-signed URL (encrypted with a random key for E2EE), then sends a normal message containing the media reference, key, size and thumbnail; recipients download from the CDN. Never push media through the chat pipeline.</li>
+          <li><b>Search</b>: server-side index (search lesson) if the server can read messages; with E2EE, search runs on the device over the local database.</li>
+          <li><b>Abuse</b>: rate limits per sender, spam detection on metadata, user reports that include the reported messages (the E2EE-compatible approach).</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="e2ee">
+    <h2>10. End-to-end encryption</h2>
+    <p class="lead">With E2EE, the server routes and stores ciphertext it can't read. The Signal protocol (used by Signal, WhatsApp and others) is the reference design.</p>
+    <ul>
+      <li><b>Identity keys</b> per device; the server stores public <b>prekeys</b> so a sender can start a session with an offline recipient (X3DH or its post-quantum successor PQXDH).</li>
+      <li><b>Double Ratchet</b> derives a new key per message: compromise of one key doesn't reveal past messages (forward secrecy) or, after a round trip, future ones (post-compromise security).</li>
+      <li><b>Multi-device</b>: each device has its own keys; the sender encrypts for every device of every recipient (or per-device sessions plus a linked-device scheme).</li>
+      <li><b>Groups</b>: "sender keys": each member distributes a group key to others over pairwise sessions, then encrypts each message once; membership changes rotate keys.</li>
+      <li><b>Costs to the design</b>: no server-side search, moderation or rich previews; backups must be encrypted client-side; safety numbers / key transparency so users can verify keys.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="clouds">
+    <h2>11. Azure &amp; AWS reference</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Component</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Connections</td><td>Web PubSub / SignalR Service, or self-hosted gateways on AKS</td><td>API Gateway WebSockets, AppSync, or self-hosted on EKS</td></tr>
+      <tr><td>Chat service partitioning</td><td>Event Hubs (Kafka API) keyed by conversation, Orleans actors / Service Fabric</td><td>MSK / Kinesis keyed by conversation, actors on ECS / EKS</td></tr>
+      <tr><td>Message store</td><td>Cosmos DB (pk = conversation + bucket), Managed Instance for Apache Cassandra</td><td>DynamoDB, Keyspaces</td></tr>
+      <tr><td>Session registry, presence</td><td>Azure Managed Redis</td><td>ElastiCache / MemoryDB</td></tr>
+      <tr><td>Push</td><td>Notification Hubs</td><td>SNS mobile push</td></tr>
+      <tr><td>Media</td><td>Blob Storage + Front Door</td><td>S3 + CloudFront</td></tr>
+      <tr><td>Off-the-shelf</td><td>Azure Communication Services Chat</td><td>Amazon Chime SDK messaging</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="incidents">
+    <h2>12. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>Messages appeared in different orders on two phones</td><td>Sorted by client timestamps; one phone's clock was 2 minutes off</td><td>Server-assigned per-conversation sequence numbers</td></tr>
+      <tr><td>Duplicate messages after flaky network</td><td>Client retried sends; server inserted each retry</td><td>Client message IDs and server-side dedupe</td></tr>
+      <tr><td>Messages "lost" on the laptop but present on the phone</td><td>Live push dropped during reconnect; no cursor-based sync</td><td>Per-device cursors; sync on every reconnect</td></tr>
+      <tr><td>Message store latency spikes for one huge group</td><td>Single unbounded partition with years of messages and tombstones from deletes</td><td>Time / sequence buckets; avoid delete-heavy patterns</td></tr>
+      <tr><td>New Year's Eve: gateway CPU saturated at midnight in each time zone</td><td>10× normal message rate, plus receipts and presence storms</td><td>Capacity for peaks, shed presence and typing first, batch receipts</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="qa">
+    <h2>13. Interview Q&amp;A</h2>
+    <details><summary>How do you guarantee message ordering?</summary>Per conversation, not globally. All messages of a conversation go through one owner (partition) that assigns a monotonically increasing sequence number when it persists the message; clients display by sequence. Ownership moves on failure with fencing so two owners can't assign numbers concurrently. Client clocks are never used for order.</details>
+    <details><summary>How do you make sure no message is lost?</summary>The sender keeps the message in a local outbox and retries with the same client message ID until it receives an ack, which the server sends only after the message is durably stored (quorum write). Delivery to recipients is best-effort over sockets, backed by cursor-based sync on reconnect and push notifications, so a dropped socket frame is recovered on the next sync.</details>
+    <details><summary>How does delivery to a user with several devices work?</summary>The session registry maps the user to their connected devices and gateways; the chat service sends to each. Each device acknowledges with a cursor; offline devices catch up via sync when they reconnect and get a push notification if appropriate. With E2EE, the sender encrypts separately for each device.</details>
+    <details><summary>How would you store billions of messages a day?</summary>A horizontally scalable, write-optimised store partitioned by (conversation, time / sequence bucket) and clustered by sequence, so recent history is a single sequential read. Replication factor 3 across zones, TTL / tiering for old data, and a separate inbox table per user for the chat list. Size it: messages/day × bytes × replication × retention.</details>
+    <details><summary>How do group chats differ from large channels?</summary>Small groups fan out each message to every member's devices and track per-member receipts. Large channels store once and deliver live only to members currently viewing; others pull when they open the channel; notifications only for mentions; no per-member read receipts. The threshold is a product and cost decision.</details>
+    <details><summary>What changes if messages are end-to-end encrypted?</summary>The server stores and routes ciphertext only. Clients manage keys (Signal protocol: prekeys, double ratchet, sender keys for groups), encrypt per recipient device, and do search, previews and backups locally or with client-side encryption. Server-side moderation, search and analytics on content go away; metadata still needs protection.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const big = v => v >= 1e9 ? (v / 1e9).toFixed(1) + 'B' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(v >= 1e4 ? 0 : 1) + 'k' : v.toFixed(v < 10 ? 1 : 0);
+
+  /* ---------- 4. Message journey ---------- */
+  const COMPS = [['alice', '📱 Alice'], ['g1', 'Gateway 1'], ['chat', 'Chat service'], ['store', 'Message store'], ['reg', 'Session registry'], ['push', 'Push (APNs / FCM)'], ['g2', 'Gateway 2'], ['bobp', '📱 Bob phone'], ['g3', 'Gateway 3'], ['bobl', '💻 Bob laptop']];
+  let S;
+  function reset() {
+    S = { seq: 4181, store: [], alice: [], bob: { bobp: { cur: 4181, msgs: [] }, bobl: { cur: 4181, msgs: [] } }, queue: [], active: [], log: ['Conversation c_981 is at seq 4181. Alice and Bob are both connected.'], n: 0, pendingPush: false };
+    return S;
+  }
+  const online = d => $(d === 'bobp' ? 'mf-phone' : 'mf-laptop').checked;
+  const tick = st => st === 'read' ? '<span class="tick read">✓✓</span>' : st === 'delivered' ? '<span class="tick">✓✓</span>' : st === 'sent' ? '<span class="tick">✓</span>' : '⏳';
+  function deliverTo(d, m) { const b = S.bob[d]; if (!b.msgs.some(x => x.seq === m.seq)) b.msgs.push({ seq: m.seq, body: m.body }); b.cur = Math.max(b.cur, m.seq); }
+  function send() {
+    S.n++;
+    const text = ['Running late, 10 min', 'Got the tickets!', 'Call me when free'][(S.n - 1) % 3], cid = 'c-' + (1000 + S.n);
+    const local = { cid, body: text, status: 'pending', seq: null };
+    S.queue.push(
+      { on: ['alice'], text: 'Alice’s app shows the message with ⏳, stores it in a local outbox with client ID ' + cid + ', and sends it over her WebSocket.', fn: () => S.alice.push(local) },
+      { on: ['alice', 'g1', 'chat'], text: 'Gateway 1 authenticates the frame and forwards it to the chat service partition that owns conversation c_981.' },
+      { on: ['chat', 'store'], text: 'Chat service checks Alice is a member, dedupes on ' + cid + ', assigns seq ' + (S.seq + 1) + ' and writes the message to the store (quorum write).', fn: () => { S.seq++; local.seq = S.seq; S.store.push({ seq: S.seq, body: text }); } },
+      { on: ['chat', 'g1', 'alice'], text: 'Persisted, so the server acks to Alice: ✓ (seq ' + (S.seq + 1) + '). From now on the message cannot be lost; her outbox entry is cleared.', fn: () => { local.status = 'sent'; } },
+      { on: ['chat', 'reg'], text: 'Chat service looks up Bob’s connected devices in the session registry.', dyn: () => { const on = ['bobp', 'bobl'].filter(online); return on.length ? 'Registry: Bob has ' + on.map(d => d === 'bobp' ? 'phone → Gateway 2' : 'laptop → Gateway 3').join(', ') + '.' : 'Registry: no Bob devices connected.'; } },
+      { dynamic: true, build: () => {
+        const on = ['bobp', 'bobl'].filter(online), m = { seq: local.seq, body: text };
+        if (!on.length) return [{ on: ['chat', 'push'], text: 'Bob is offline: the push service sends a notification via APNs / FCM ("Alice: ' + text + '"), collapse key c_981. The message waits in the store.', fn: () => { S.pendingPush = true; } }];
+        return [
+          { on: ['chat'].concat(on.map(d => d === 'bobp' ? 'g2' : 'g3')).concat(on), text: 'Message pushed over WebSocket to ' + on.map(d => d === 'bobp' ? 'Bob’s phone' : 'Bob’s laptop').join(' and ') + '.', fn: () => on.forEach(d => deliverTo(d, m)) },
+          { on: on.concat(['chat', 'g1', 'alice']), text: 'Bob’s device sends "delivered up to ' + local.seq + '". Alice’s message shows ✓✓.', fn: () => { if (local.status === 'sent') local.status = 'delivered'; } }
+        ].concat(on.length < 2 ? [{ on: ['chat'], text: 'The other device is offline; it will catch up via sync when it reconnects.' }] : []);
+      } }
+    );
+    S.log.push('— Alice sends "' + text + '" —');
+  }
+  function step() {
+    if (!S.queue.length) { S.active = []; return false; }
+    let s = S.queue.shift();
+    if (s.dynamic) { const extra = s.build(); S.queue = extra.concat(S.queue); s = S.queue.shift(); }
+    S.active = s.on || []; if (s.fn) s.fn(); S.log.push(s.dyn ? s.text + ' ' + s.dyn() : s.text);
+    return true;
+  }
+  function syncDevice(d) {
+    const b = S.bob[d], missed = S.store.filter(m => m.seq > b.cur);
+    if (!missed.length) return 0;
+    missed.forEach(m => deliverTo(d, m));
+    S.alice.forEach(a => { if (a.seq && a.seq <= b.cur && a.status === 'sent') a.status = 'delivered'; });
+    S.log.push((d === 'bobp' ? 'Bob’s phone' : 'Bob’s laptop') + ' reconnects and syncs "after seq ' + (b.cur - missed.length) + '": receives ' + missed.length + ' missed message(s). Alice sees ✓✓.');
+    S.active = [d, d === 'bobp' ? 'g2' : 'g3', 'chat', 'store'];
+    return missed.length;
+  }
+  function read() {
+    if (!online('bobp')) { S.log.push('Bob’s phone is offline: turn it on first.'); return; }
+    syncDevice('bobp');
+    const cur = S.bob.bobp.cur; let n = 0;
+    S.alice.forEach(a => { if (a.seq && a.seq <= cur && a.status !== 'read') { a.status = 'read'; n++; } });
+    S.active = ['bobp', 'g2', 'chat', 'g1', 'alice'];
+    S.log.push(n ? 'Bob opens the chat: phone sends "read up to ' + cur + '". Alice sees blue ✓✓ on ' + n + ' message(s). The laptop also marks the conversation read (receipts sync across Bob’s devices).' : 'Bob opens the chat: nothing new to mark read.');
+  }
+  function render() {
+    const html = COMPS.map(([id, name]) => {
+      let body = '';
+      if (id === 'alice') body = '<div class="msgs">' + S.alice.map(a => '<span class="me">' + a.body + ' ' + tick(a.status) + (a.seq ? ' <small>#' + a.seq + '</small>' : '') + '</span>').join('') + '</div>';
+      else if (id === 'store') body = 'last seq ' + S.seq + (S.store.length ? '<div class="msgs">' + S.store.slice(-3).map(m => '<span>#' + m.seq + ' ' + m.body + '</span>').join('') + '</div>' : '');
+      else if (id === 'bobp' || id === 'bobl') body = 'cursor ' + S.bob[id].cur + '<div class="msgs">' + S.bob[id].msgs.map(m => '<span>#' + m.seq + ' ' + m.body + '</span>').join('') + '</div>';
+      else if (id === 'push' && S.pendingPush) body = '🔔 notification sent';
+      const off = (id === 'bobp' || id === 'g2') && !online('bobp') || (id === 'bobl' || id === 'g3') && !online('bobl');
+      return '<div class="comp' + (S.active.includes(id) ? ' on' : '') + (off ? ' off' : '') + '"><h4>' + name + '</h4>' + body + '</div>';
+    }).join('');
+    $('mf-comps').innerHTML = html;
+    $('mf-log').innerHTML = S.log.slice(-12).map(l => '<div>' + l + '</div>').join('');
+    $('mf-next').disabled = $('mf-all').disabled = !S.queue.length;
+    $('mf-send').disabled = S.queue.length > 0;
+  }
+  $('mf-send').onclick = () => { send(); step(); render(); };
+  $('mf-next').onclick = () => { step(); render(); };
+  $('mf-all').onclick = () => { while (step()) { /* run */ } render(); };
+  $('mf-read').onclick = () => { read(); render(); };
+  $('mf-reset').onclick = () => { reset(); render(); };
+  ['mf-phone', 'mf-laptop'].forEach(id => $(id).onchange = () => {
+    const d = id === 'mf-phone' ? 'bobp' : 'bobl';
+    if ($(id).checked) { if (!syncDevice(d)) S.log.push((d === 'bobp' ? 'Bob’s phone' : 'Bob’s laptop') + ' reconnects; already up to date.'); }
+    else { S.log.push((d === 'bobp' ? 'Bob’s phone' : 'Bob’s laptop') + ' goes offline (registry entry expires).'); S.active = []; }
+    render();
+  });
+  reset(); render();
+
+  /* ---------- 8. Capacity ---------- */
+  function capacity(o) {
+    const msgsDay = o.U * o.m, avgPerSec = msgsDay / 86400, peakPerSec = avgPerSec * 3;
+    const recipients = (1 - o.g) * 1 + o.g * (o.size - 1);
+    const deliveriesPeak = peakPerSec * recipients * o.dev;           // device deliveries (incl. sender's other devices ignored)
+    const online = o.U * o.on, conns = online * o.dev;
+    const offlineShare = 1 - o.on * 1.2 > 0 ? Math.min(0.9, 1 - o.on * 1.2) : 0.1;
+    const pushPeak = peakPerSec * recipients * offlineShare;
+    const storageYear = msgsDay * 365 * o.bytes * 3;
+    const receiptsPeak = deliveriesPeak * 1.2;                         // delivered + some read cursors, batched
+    return { msgsDay, avgPerSec, peakPerSec, recipients, deliveriesPeak, conns, gateways: Math.ceil(conns / o.perGw * 1.3), pushPeak, storageYear, receiptsPeak, offlineShare };
+  }
+  const bytes = b => b >= 1e15 ? (b / 1e15).toFixed(1) + ' PB' : b >= 1e12 ? (b / 1e12).toFixed(0) + ' TB' : (b / 1e9).toFixed(0) + ' GB';
+  function renderCc() {
+    const o = { U: Math.round(Math.pow(10, +$('cc-u').value)), on: +$('cc-o').value / 100, m: +$('cc-m').value, g: +$('cc-g').value / 100, size: +$('cc-s').value, bytes: +$('cc-b').value, dev: +$('cc-d').value, perGw: +$('cc-c').value };
+    $('cc-uv').textContent = big(o.U); $('cc-ov').textContent = Math.round(o.on * 100) + '%'; $('cc-mv').textContent = o.m; $('cc-gv').textContent = Math.round(o.g * 100) + '%'; $('cc-sv').textContent = o.size; $('cc-bv').textContent = o.bytes + ' B'; $('cc-dv').textContent = o.dev.toFixed(1); $('cc-cv').textContent = big(o.perGw);
+    const r = capacity(o);
+    $('cc-kpis').innerHTML = [
+      ['Messages sent', big(r.avgPerSec) + '/s', '', big(r.peakPerSec) + '/s at 3× peak · ' + big(r.msgsDay) + '/day'],
+      ['Device deliveries (peak)', big(r.deliveriesPeak) + '/s', r.deliveriesPeak > 1e7 ? 'meh' : '', r.recipients.toFixed(1) + ' recipients × ' + o.dev.toFixed(1) + ' devices per message'],
+      ['Concurrent connections', big(r.conns), '', r.gateways + ' gateways at ' + big(o.perGw) + ' each (+30% headroom)'],
+      ['Storage per year', bytes(r.storageYear), r.storageYear > 5e15 ? 'meh' : '', 'replication × 3, before compression']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('cc-note').innerHTML = 'Group messages multiply work: ' + Math.round(o.g * 100) + '% of messages to groups of ' + o.size + ' turn each send into ' + r.recipients.toFixed(1) + ' recipient deliveries on average. Push notifications to offline recipients: ~' + big(r.pushPeak) + '/s at peak (before muting and collapsing). Receipts add roughly as many small frames as deliveries (' + big(r.receiptsPeak) + '/s), which is why they are batched as cursors. Each conversation partition handles its own sequence: a single huge group is the hot spot to plan for, not the total rate.';
+    return r;
+  }
+  ['cc-u', 'cc-o', 'cc-m', 'cc-g', 'cc-s', 'cc-b', 'cc-d', 'cc-c'].forEach(id => { $(id).oninput = renderCc; $(id).onchange = renderCc; });
+  renderCc();
+
+  window.__chatSim = { reset, send, step, read, syncDevice, capacity, state: () => S };
+})();
+</script>
+</body>
+</html>

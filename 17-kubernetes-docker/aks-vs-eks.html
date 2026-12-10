@@ -1,0 +1,529 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AKS vs EKS</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #6d28d9; --c-soft: #ede9fe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #2e1065; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; }
+  .form label span { display: flex; justify-content: space-between; color: var(--muted); }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .ipbar { height: 26px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); position: relative; overflow: hidden; margin: 8px 0 2px; }
+  .ipbar i { position: absolute; top: 0; bottom: 0; }
+  .ipbar .n { background: var(--c); opacity: .8; } .ipbar .s { background: var(--warn); opacity: .8; } .ipbar .x { background: var(--bad); opacity: .85; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: .78rem; color: var(--muted); }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .gantt { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--card); margin-top: 8px; }
+  .flags { margin: 8px 0; display: grid; gap: 6px; }
+  .flags div { border-radius: 8px; padding: 6px 10px; font-size: .86rem; border: 1px solid var(--border); background: var(--card); }
+  .flags .bad { border-left: 4px solid var(--bad); } .flags .warn { border-left: 4px solid var(--warn); } .flags .ok { border-left: 4px solid var(--ok); } .flags .info { border-left: 4px solid var(--info); }
+  td.aks { background: color-mix(in srgb, #0078d4 6%, transparent); } td.eks { background: color-mix(in srgb, #ff9900 7%, transparent); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#6d28d9">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Kubernetes &amp; Docker topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>⚖️ AKS vs EKS</h1>
+    <p>Part 9 of the Kubernetes &amp; Docker series. The same Kubernetes, two very different clouds around it: setup, networking and IP planning, identity, ingress, node pools and autoscaling, upgrades and version support, and cost. With an IP planner for Azure CNI / Overlay and the EKS VPC CNI, and an upgrade planner showing how surge, PodDisruptionBudgets and drain timeouts play out</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#glance">1. At a glance</a>
+    <a href="#setup">2. Creating a production cluster</a>
+    <a href="#network">3. Networking models</a>
+    <a href="#ipsim">4. IP planner ▶</a>
+    <a href="#identity">5. Identity &amp; access</a>
+    <a href="#ingress">6. Ingress &amp; load balancing</a>
+    <a href="#nodes">7. Nodes, OS &amp; autoscaling</a>
+    <a href="#upgrades">8. Upgrades &amp; version support</a>
+    <a href="#upsim">9. Upgrade planner ▶</a>
+    <a href="#cost">10. Cost</a>
+    <a href="#choose">11. Choosing &amp; multi-cloud</a>
+    <a href="#incidents">12. Real-world incidents</a>
+    <a href="#qa">13. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="glance">
+    <h2>1. At a glance</h2>
+    <p class="lead">Both run upstream, CNCF-conformant Kubernetes with a managed control plane. The differences are in what's <b>around</b> it: how pods get IPs, how identities map, which load balancers you get, how much the provider manages for you, and how upgrades behave. Interviewers want to hear that you know the cloud-specific traps, not just the feature list.</p>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>AKS</th><th>EKS</th></tr>
+      <tr><td>Control plane price</td><td class="aks">Free tier (no SLA), Standard ~$0.10/cluster-hour with uptime SLA, Premium adds Long-Term Support</td><td class="eks">~$0.10/cluster-hour in standard support; ~$0.60/hour in extended support</td></tr>
+      <tr><td>Default pod networking</td><td class="aks">Azure CNI Overlay (pods on a private CIDR, nodes in the VNet); Azure CNI node-subnet and pod-subnet modes; Cilium dataplane option; kubenet retiring (2028)</td><td class="eks">Amazon VPC CNI: every pod gets a real VPC IP from the node's subnet (prefix delegation and custom networking as options)</td></tr>
+      <tr><td>Human access</td><td class="aks">Entra ID authentication; Azure RBAC for Kubernetes or Kubernetes RBAC with Entra groups; disable local accounts</td><td class="eks">IAM principals → access entries and access policies (the old <code>aws-auth</code> ConfigMap is deprecated)</td></tr>
+      <tr><td>Pod → cloud identity</td><td class="aks">Microsoft Entra Workload ID (federated credential on a managed identity)</td><td class="eks">EKS Pod Identity (agent add-on), or IRSA (OIDC + IAM role trust)</td></tr>
+      <tr><td>Ingress / L7</td><td class="aks">Application Gateway for Containers (Gateway API), application routing add-on, or your own controller</td><td class="eks">AWS Load Balancer Controller: Ingress → ALB, Service → NLB; Gateway API support</td></tr>
+      <tr><td>Node autoscaling</td><td class="aks">Cluster autoscaler per node pool, Node Auto Provisioning (Karpenter-based)</td><td class="eks">Karpenter (common default), Cluster Autoscaler on managed node groups</td></tr>
+      <tr><td>"Hands-off" mode</td><td class="aks">AKS Automatic: opinionated, managed nodes, scaling, upgrades and security defaults</td><td class="eks">EKS Auto Mode: AWS manages nodes (Bottlerocket), Karpenter, load balancing, storage and core add-ons</td></tr>
+      <tr><td>Node OS</td><td class="aks">Ubuntu, Azure Linux, Windows Server</td><td class="eks">Amazon Linux 2023, Bottlerocket, Windows (AL2 AMIs ended)</td></tr>
+      <tr><td>Storage CSI</td><td class="aks">Azure Disk, Azure Files, Blob, Elastic SAN</td><td class="eks">EBS, EFS, FSx, S3 Mountpoint (add-ons you install)</td></tr>
+      <tr><td>Secrets</td><td class="aks">Key Vault Secrets Store CSI add-on</td><td class="eks">Secrets Store CSI + AWS provider, or External Secrets</td></tr>
+      <tr><td>Monitoring</td><td class="aks">Managed Prometheus, Managed Grafana, Container Insights</td><td class="eks">AMP, Amazon Managed Grafana, CloudWatch Container Insights</td></tr>
+      <tr><td>Core add-ons</td><td class="aks">Managed and upgraded with the cluster (CoreDNS, CNI, kube-proxy, metrics-server)</td><td class="eks">vpc-cni, CoreDNS, kube-proxy are EKS add-ons you <b>upgrade separately</b> (unless Auto Mode)</td></tr>
+    </table></div>
+    <p>Deep dives for the shared topics: <a href="networking-ingress.html">networking &amp; ingress (part 4)</a>, <a href="secrets-management.html">secrets &amp; workload identity (part 5)</a>, <a href="cluster-security.html">cluster security (part 6)</a>, <a href="monitoring.html">monitoring (part 7)</a>, <a href="../05-microservices/autoscaling-aks.html">autoscaling (part 8)</a>.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="setup">
+    <h2>2. Creating a production cluster</h2>
+    <p class="lead">In real projects this is Terraform / Bicep, but the CLI flags show the decisions you have to make. Each flag is an interview talking point.</p>
+    <div class="two">
+      <div>
+        <pre class="sh"># AKS: private-ish, Entra ID, overlay networking, workload identity
+$ az aks create -g rg-shop -n aks-shop --tier standard \
+    --kubernetes-version 1.33 \
+    --network-plugin azure --network-plugin-mode overlay \
+    --network-dataplane cilium --pod-cidr 10.244.0.0/16 \
+    --vnet-subnet-id $NODE_SUBNET_ID \
+    --enable-aad --enable-azure-rbac --disable-local-accounts \
+    --enable-oidc-issuer --enable-workload-identity \
+    --api-server-authorized-ip-ranges $OFFICE_CIDR \
+    --nodepool-name system --node-count 3 --zones 1 2 3 \
+    --node-vm-size Standard_D4ds_v5 --os-sku AzureLinux \
+    --auto-upgrade-channel patch --node-os-upgrade-channel NodeImage \
+    --attach-acr acrshop --enable-addons azure-keyvault-secrets-provider
+
+# separate user pool for apps, keep system pool for CoreDNS etc.
+$ az aks nodepool add -g rg-shop --cluster-name aks-shop -n apps \
+    --mode User --enable-cluster-autoscaler --min-count 3 --max-count 20 \
+    --zones 1 2 3 --max-surge 33%</pre>
+      </div>
+      <div>
+        <pre class="yml"># EKS with eksctl (Terraform's eks module has the same knobs)
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata: { name: eks-shop, region: eu-west-1, version: "1.33" }
+vpc:
+  id: vpc-0abc
+  subnets:
+    private: { eu-west-1a: { id: subnet-a }, eu-west-1b: { id: subnet-b }, eu-west-1c: { id: subnet-c } }
+  clusterEndpoints: { privateAccess: true, publicAccess: false }
+accessConfig:
+  authenticationMode: API          # access entries, not aws-auth
+iam:
+  withOIDC: true
+addons:
+  - name: vpc-cni
+    configurationValues: '{"env":{"ENABLE_PREFIX_DELEGATION":"true"}}'
+  - name: coredns
+  - name: kube-proxy
+  - name: eks-pod-identity-agent
+  - name: aws-ebs-csi-driver
+managedNodeGroups:
+  - name: system
+    instanceType: m6i.large
+    amiFamily: AmazonLinux2023
+    minSize: 3
+    maxSize: 3
+    privateNetworking: true
+    updateConfig: { maxUnavailablePercentage: 33 }
+cloudWatch:
+  clusterLogging: { enableTypes: ["api", "audit", "authenticator"] }
+# then: Karpenter (or Auto Mode) for app capacity, AWS Load Balancer Controller</pre>
+      </div>
+    </div>
+    <div class="callout info"><b>Production checklist that applies to both</b>: three availability zones; a dedicated system pool / group; private API endpoint or IP allow-list; SSO-only access; workload identity; separate subnets sized for growth (next section); cluster autoscaling with sensible max; control-plane and audit logs on; registry access through the node identity (no pull secrets); infrastructure as code, with the cluster considered disposable (GitOps restores the workloads).</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="network">
+    <h2>3. Networking models</h2>
+    <p class="lead">The biggest practical difference. On EKS, pods consume <b>real VPC IP addresses</b> by default, so subnet sizing and per-instance limits dominate. On AKS the default Overlay mode gives pods a private range and only nodes use VNet IPs. Both choices have consequences for IP planning, peering and firewalls.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Model</th><th>Pod IPs from</th><th>Good for</th><th>Watch out for</th></tr>
+      <tr><td class="aks"><b>AKS Azure CNI Overlay</b> (default)</td><td>Private pod CIDR (e.g. 10.244.0.0/16), /24 per node; NAT to node IP when leaving the cluster</td><td>Large clusters with small VNets, no IP planning per pod, up to 250 pods/node</td><td>Pods not directly reachable from the VNet / on-premises (go through Services / ingress); pod CIDR must not overlap anything you route to</td></tr>
+      <tr><td class="aks"><b>AKS Azure CNI (node subnet)</b></td><td>Node subnet, pre-allocated: max-pods + 1 per node</td><td>Pods directly routable from VNet / on-prem</td><td>Burns IPs fast; changing max pods means a new pool</td></tr>
+      <tr><td class="aks"><b>AKS Azure CNI with pod subnet</b> (dynamic)</td><td>Separate pod subnet, allocated in blocks of 16 per node</td><td>Routable pods with better IP use; different NSGs for nodes and pods</td><td>Two subnets to size</td></tr>
+      <tr><td class="aks">kubenet (legacy)</td><td>Private CIDR with route tables</td><td>—</td><td>Retirement announced: migrate to Overlay</td></tr>
+      <tr><td class="eks"><b>EKS VPC CNI (secondary IPs)</b> (default)</td><td>Node's subnet via ENIs; each instance type has an ENI × IP limit, warm pool pre-attaches IPs</td><td>Pods are first-class VPC citizens: security groups for pods, direct routing</td><td>Max pods per node (m5.large = 29); subnets run dry; warm pool holds idle IPs</td></tr>
+      <tr><td class="eks"><b>EKS VPC CNI prefix delegation</b></td><td>/28 prefixes (16 IPs) assigned to ENIs</td><td>Higher pod density (110+ per node), fewer EC2 API calls</td><td>Needs contiguous free /28 blocks: fragmented subnets fail; use subnet CIDR reservations</td></tr>
+      <tr><td class="eks"><b>EKS custom networking</b></td><td>Secondary VPC CIDR (e.g. 100.64.0.0/16) via ENIConfig per AZ</td><td>Saving scarce routable corporate IPs</td><td>Primary ENI not used for pods → fewer pods per node; more setup</td></tr>
+      <tr><td class="eks">Cilium / Calico overlay on EKS</td><td>Private CIDR</td><td>IP scarcity, advanced policy</td><td>You own the CNI; lose some AWS integrations (security groups for pods)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="ipsim">
+    <h2>4. IP planner ▶</h2>
+    <p class="lead">"We ran out of IPs during an upgrade" is a classic scenario. Pick a model, cluster size and subnet. Remember the <b>surge</b>: during upgrades and scale-out, extra nodes need addresses too. Azure and AWS both reserve 5 addresses per subnet.</p>
+    <div class="form">
+      <label>Networking model <select id="ip-m">
+        <option value="aks-overlay">AKS · Azure CNI Overlay</option>
+        <option value="aks-cni">AKS · Azure CNI (node subnet)</option>
+        <option value="aks-dyn">AKS · Azure CNI with pod subnet</option>
+        <option value="eks-sec" selected>EKS · VPC CNI (secondary IPs)</option>
+        <option value="eks-prefix">EKS · VPC CNI prefix delegation</option>
+        <option value="eks-custom">EKS · custom networking (100.64.x)</option>
+      </select></label>
+      <label>EKS instance type <select id="ip-i">
+        <option value="m5.large">m5.large (2 vCPU · 3 ENI × 10 IP)</option>
+        <option value="m5.xlarge" selected>m5.xlarge (4 vCPU · 4 ENI × 15 IP)</option>
+        <option value="m5.2xlarge">m5.2xlarge (8 vCPU · 4 ENI × 15 IP)</option>
+        <option value="m5.4xlarge">m5.4xlarge (16 vCPU · 8 ENI × 30 IP)</option>
+      </select></label>
+      <label><span>Nodes <b id="ip-nv"></b></span><input type="range" id="ip-n" min="3" max="150" value="14"></label>
+      <label><span>Pods you want per node <b id="ip-pv"></b></span><input type="range" id="ip-p" min="10" max="250" step="5" value="50"></label>
+      <label><span>Upgrade surge <b id="ip-sv"></b></span><input type="range" id="ip-s" min="0" max="100" step="5" value="33"></label>
+      <label><span>Node subnet size <b id="ip-cv"></b></span><input type="range" id="ip-c" min="16" max="26" value="22"></label>
+    </div>
+    <div class="kpis" id="ip-kpis"></div>
+    <div class="ipbar" id="ip-bar"></div>
+    <div class="legend"><span><i style="background:var(--c)"></i>steady-state nodes</span><span><i style="background:var(--warn)"></i>surge nodes</span><span><i style="background:var(--bad)"></i>shortfall</span></div>
+    <div class="flags" id="ip-flags"></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="identity">
+    <h2>5. Identity &amp; access</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Question</th><th>AKS</th><th>EKS</th></tr>
+      <tr><td>How do humans log in?</td><td class="aks"><code>az aks get-credentials</code> + kubelogin with Entra ID; Conditional Access and PIM apply</td><td class="eks"><code>aws eks update-kubeconfig</code>; IAM identity (SSO role) signs a token</td></tr>
+      <tr><td>Who can do what?</td><td class="aks">Azure RBAC roles on the cluster or namespace (<i>Azure Kubernetes Service RBAC Reader / Writer / Admin / Cluster Admin</i>), or Kubernetes RBAC bound to Entra groups</td><td class="eks">Access entries with access policies (<i>AmazonEKSViewPolicy</i>, <i>EditPolicy</i>, <i>AdminPolicy</i>, <i>ClusterAdminPolicy</i>), scoped to namespaces, or mapped to Kubernetes groups for RBAC</td></tr>
+      <tr><td>Break-glass</td><td class="aks">Local accounts disabled; an emergency Entra group with PIM</td><td class="eks">The cluster creator gets admin by default: turn it off (<code>bootstrapClusterCreatorAdminPermissions: false</code>) and use an explicit admin entry</td></tr>
+      <tr><td>Pod → cloud APIs</td><td class="aks">Workload ID: service account annotated with a managed identity's client ID; federated credential trusts the cluster's OIDC issuer</td><td class="eks">Pod Identity association (namespace + service account → IAM role), or IRSA (role trust policy on the cluster's OIDC provider)</td></tr>
+      <tr><td>Node identity</td><td class="aks">Kubelet managed identity: AcrPull only</td><td class="eks">Node IAM role: ECR read, CNI policy (or move CNI to Pod Identity / IRSA)</td></tr>
+      <tr><td>Classic mistake</td><td class="aks">Apps using the kubelet identity via IMDS: every pod inherits its rights</td><td class="eks">Editing <code>aws-auth</code> and breaking the YAML: everyone locked out. Access entries fix this</td></tr>
+    </table></div>
+    <div class="two">
+      <pre class="sh"># AKS: workload identity for orders-api
+$ az identity federated-credential create --name orders-api \
+    --identity-name id-orders --resource-group rg-shop \
+    --issuer "$(az aks show -g rg-shop -n aks-shop --query oidcIssuerProfile.issuerUrl -o tsv)" \
+    --subject system:serviceaccount:shop:orders-api
+# + ServiceAccount annotation azure.workload.identity/client-id
+# + pod label azure.workload.identity/use: "true"</pre>
+      <pre class="sh"># EKS: Pod Identity for orders-api
+$ aws eks create-pod-identity-association --cluster-name eks-shop \
+    --namespace shop --service-account orders-api \
+    --role-arn arn:aws:iam::123456789012:role/orders-api
+# give a person read-only access to one namespace
+$ aws eks create-access-entry --cluster-name eks-shop --principal-arn $DEV_ROLE
+$ aws eks associate-access-policy --cluster-name eks-shop --principal-arn $DEV_ROLE \
+    --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSViewPolicy \
+    --access-scope type=namespace,namespaces=shop</pre>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="ingress">
+    <h2>6. Ingress &amp; load balancing</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>AKS</th><th>EKS</th></tr>
+      <tr><td><code>Service type: LoadBalancer</code></td><td class="aks">Azure Load Balancer (Standard); <code>azure-load-balancer-internal: "true"</code> annotation for private</td><td class="eks">With the AWS Load Balancer Controller: NLB (IP targets direct to pods); without it, the legacy in-tree provider</td></tr>
+      <tr><td>Managed L7</td><td class="aks">Application Gateway for Containers (Gateway API, traffic splitting, mTLS); App Gateway + WAF</td><td class="eks">ALB from Ingress or Gateway API resources; ingress groups share one ALB; WAF and Shield attach to the ALB</td></tr>
+      <tr><td>In-cluster controller</td><td class="aks">Application routing add-on (managed NGINX), or Istio add-on gateways</td><td class="eks">Any (Envoy Gateway, Istio, Traefik…) behind an NLB</td></tr>
+      <tr><td>Certificates</td><td class="aks">Key Vault certificates (app routing integrates), cert-manager</td><td class="eks">ACM certificates on ALB / NLB listeners, cert-manager inside</td></tr>
+      <tr><td>DNS</td><td class="aks">Azure DNS via app routing or external-dns</td><td class="eks">Route 53 via external-dns</td></tr>
+    </table></div>
+    <div class="callout warn"><b>ingress-nginx</b> (the community controller) was retired in March 2026, so new designs should use Gateway API implementations or the cloud's managed L7 (see <a href="networking-ingress.html">part 4</a>). On EKS, IP-mode targets (ALB / NLB straight to pod IPs) skip the extra node hop and let readiness gates keep the load balancer in sync during rollouts.</div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="nodes">
+    <h2>7. Nodes, OS &amp; autoscaling</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>AKS</th><th>EKS</th></tr>
+      <tr><td>Node groups</td><td class="aks">Node pools (VM Scale Sets): <b>System</b> pools for critical add-ons, <b>User</b> pools for apps; Spot pools; per-pool VM size, OS, zones, taints</td><td class="eks">Managed node groups (ASG + launch template), self-managed groups, Fargate profiles (serverless pods), or Karpenter NodePools</td></tr>
+      <tr><td>Node autoscaling</td><td class="aks">Cluster autoscaler per pool (scans pending pods, adds nodes from that pool's size); Node Auto Provisioning picks VM sizes dynamically (Karpenter)</td><td class="eks">Karpenter: provisions right-sized instances directly from pending pods, consolidates and replaces nodes (drift), uses Spot well. Cluster Autoscaler for MNGs</td></tr>
+      <tr><td>Serverless pods</td><td class="aks">Virtual nodes (ACI) – niche</td><td class="eks">Fargate: one pod per micro-VM, no DaemonSets, slower start</td></tr>
+      <tr><td>OS patching</td><td class="aks">Node OS upgrade channel: NodeImage (weekly images), SecurityPatch (in-place), Unmanaged; maintenance windows</td><td class="eks">New AMI per release; MNG update or Karpenter drift replaces nodes; Bottlerocket for minimal, image-based OS</td></tr>
+      <tr><td>Fully managed mode</td><td class="aks">AKS Automatic</td><td class="eks">EKS Auto Mode (nodes live ~21 days max, replaced automatically)</td></tr>
+    </table></div>
+    <p>Pod-level scaling (HPA, KEDA) and the cluster autoscaler are covered in <a href="../05-microservices/autoscaling-aks.html">the autoscaling deep dive</a>. The EKS-specific point: <b>Karpenter</b> doesn't use node groups. A NodePool describes allowed instance families, capacity types and limits, and Karpenter launches whatever fits the pending pods best, then consolidates underused nodes. Protect workloads from consolidation churn with PDBs and the <code>karpenter.sh/do-not-disrupt</code> annotation.</p>
+    <pre class="yml"># Karpenter NodePool: let it pick, within limits
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata: { name: apps }
+spec:
+  template:
+    spec:
+      requirements:
+        - { key: karpenter.k8s.aws/instance-category, operator: In, values: ["c", "m", "r"] }
+        - { key: karpenter.sh/capacity-type, operator: In, values: ["spot", "on-demand"] }
+        - { key: kubernetes.io/arch, operator: In, values: ["amd64", "arm64"] }
+      nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: default }
+      expireAfter: 720h            # replace nodes monthly → fresh AMIs
+  limits: { cpu: "400" }           # hard cap on spend
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    budgets: [{ nodes: "10%" }]    # at most 10% of nodes disrupted at once</pre>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="upgrades">
+    <h2>8. Upgrades &amp; version support</h2>
+    <p class="lead">Kubernetes ships three minor versions a year, and both clouds support each one for a limited time. Upgrades are not optional: falling behind means unsupported clusters or a large extended-support bill. Plan them as a routine, not a project.</p>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>AKS</th><th>EKS</th></tr>
+      <tr><td>Support window</td><td class="aks">About 12 months per minor version; Long-Term Support (Premium tier) gives 2 years</td><td class="eks">14 months standard; then 12 months extended support at ~6× the control-plane price, automatic unless disabled</td></tr>
+      <tr><td>Control plane</td><td class="aks">One minor at a time; auto-upgrade channels (patch, stable, rapid, node-image) with planned maintenance windows</td><td class="eks">One minor at a time, you trigger it (console / CLI / IaC); Upgrade insights flag deprecated API use</td></tr>
+      <tr><td>Nodes</td><td class="aks">Upgraded per node pool with <b>max surge</b>: new nodes created, old ones cordoned, drained, deleted. Options: <code>--drain-timeout</code>, <code>--node-soak-duration</code>, <code>--undrainable-node-behavior Cordon</code></td><td class="eks">MNG rolling update with <code>maxUnavailable</code>; fails after 15 min if PDBs block eviction (unless forced). Karpenter / Auto Mode replace drifted nodes automatically</td></tr>
+      <tr><td>Add-ons</td><td class="aks">Upgraded with the cluster</td><td class="eks"><b>You</b> update vpc-cni, CoreDNS, kube-proxy, CSI drivers to versions compatible with the new minor</td></tr>
+      <tr><td>Deprecated APIs</td><td class="aks">Upgrade is blocked if removed APIs were used recently (override possible)</td><td class="eks">Upgrade insights report; nothing blocks you from breaking yourself</td></tr>
+      <tr><td>Rollback</td><td class="aks" colspan="2">No downgrade of the control plane on either. Safety comes from testing in a lower environment first, or blue-green clusters / node pools.</td></tr>
+    </table></div>
+    <div class="callout info"><b>Upgrade runbook</b> (both): read release notes for removed APIs → scan manifests and Helm charts (pluto / kubent / Upgrade insights) → upgrade dev and run tests → check add-on and controller compatibility (ingress, cert-manager, Karpenter, service mesh) → make sure PDBs allow at least one disruption and apps have ≥2 replicas → upgrade control plane → upgrade nodes (surge or new pool) → watch error rates → repeat for prod in a maintenance window. Kubelets may lag the API server by up to three minors, which gives room to upgrade nodes separately.</div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="upsim">
+    <h2>9. Upgrade planner ▶</h2>
+    <p class="lead">A node-pool upgrade replaces every node: create new ones, cordon and drain old ones, delete them. Surge decides speed versus cost and spare IPs; PodDisruptionBudgets decide whether a drain can finish. Try a PDB that allows no disruptions, and single-replica apps.</p>
+    <div class="form">
+      <label><span>Nodes in the pool <b id="u-nv"></b></span><input type="range" id="u-n" min="3" max="60" value="24"></label>
+      <label>Surge / batch size <select id="u-s">
+        <option value="1">1 node at a time</option>
+        <option value="10">10%</option>
+        <option value="33" selected>33%</option>
+        <option value="100">New node pool (blue-green)</option>
+      </select></label>
+      <label><span>Drain time per node (graceful shutdowns) <b id="u-dv"></b></span><input type="range" id="u-d" min="1" max="15" value="3"></label>
+      <label>PodDisruptionBudgets <select id="u-p">
+        <option value="ok" selected>maxUnavailable: 1 on multi-replica apps</option>
+        <option value="none">No PDBs</option>
+        <option value="block">minAvailable = replicas (allows 0 disruptions)</option>
+      </select></label>
+      <label>Single-replica apps? <select id="u-r">
+        <option value="no" selected>No, everything has ≥ 2 replicas</option>
+        <option value="yes">Yes, some have 1 replica</option>
+      </select></label>
+      <label>Cloud <select id="u-c">
+        <option value="aks" selected>AKS node pool</option>
+        <option value="eks">EKS managed node group</option>
+      </select></label>
+    </div>
+    <div class="kpis" id="u-kpis"></div>
+    <svg class="gantt" id="u-svg" viewBox="0 0 760 120"></svg>
+    <div class="flags" id="u-flags"></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="cost">
+    <h2>10. Cost</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Lever</th><th>AKS</th><th>EKS</th></tr>
+      <tr><td>Control plane</td><td class="aks">Free tier for dev; Standard for prod (SLA); Premium only if you need LTS</td><td class="eks">Fixed per cluster; keep versions current to avoid the extended-support price</td></tr>
+      <tr><td>Compute</td><td class="aks">Right-size requests (they drive node count), Spot node pools, reservations / savings plans, cluster autoscaler or NAP, ARM (Ampere) VMs</td><td class="eks">Karpenter consolidation + Spot + Graviton, Savings Plans, right-sized requests</td></tr>
+      <tr><td>Networking</td><td class="aks">NAT Gateway and egress, Standard Load Balancer rules, Private Link endpoints; check current inter-zone transfer pricing for chatty services</td><td class="eks">Cross-AZ data transfer (often a surprise), NAT Gateway processing per GB: use VPC endpoints for ECR / S3 / STS</td></tr>
+      <tr><td>Observability</td><td class="aks">Container Insights log volume (Basic Logs, DCR filters)</td><td class="eks">CloudWatch Logs ingestion, Container Insights metrics</td></tr>
+      <tr><td>Visibility</td><td class="aks">AKS cost analysis add-on (namespace / workload breakdown), OpenCost</td><td class="eks">Split cost allocation data in CUR, Kubecost / OpenCost</td></tr>
+    </table></div>
+    <div class="callout warn"><b>Requests, not usage, drive the bill.</b> Nodes are added when <i>requests</i> don't fit. A namespace that requests 4 cores and uses 0.3 pays for 4. Show teams requested-vs-used per namespace, use VPA recommendations to right-size, and cap with ResourceQuotas.</div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="choose">
+    <h2>11. Choosing &amp; multi-cloud</h2>
+    <div class="two">
+      <div>
+        <h3>The honest answer</h3>
+        <p>Choose the cloud first (where your data, identity, enterprise agreements and team skills are), then its Kubernetes. A Microsoft-centric enterprise (Entra ID, .NET, SQL, Key Vault) usually gets less friction on AKS; an AWS-native estate on EKS. The managed Kubernetes services are close enough that the surrounding platform decides.</p>
+        <ul>
+          <li><b>AKS strengths</b>: free control-plane tier, Entra ID integration end to end, more managed by default (add-ons upgraded with the cluster, node OS channels), Overlay networking avoids IP pain, AKS Automatic.</li>
+          <li><b>EKS strengths</b>: Karpenter maturity and Spot handling, pods as first-class VPC citizens (security groups for pods), huge ecosystem of AWS controllers, Auto Mode, Bottlerocket.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Running both</h3>
+        <ul>
+          <li>Keep workloads portable: plain Kubernetes manifests, Helm / Kustomize, Gateway API, OpenTelemetry, External Secrets, CSI drivers. Push cloud specifics into overlays.</li>
+          <li>One delivery model: GitOps (Argo CD / Flux) with per-cluster overlays (part 10).</li>
+          <li>Identity per cloud (workload ID / Pod Identity); no long-lived keys copied across.</li>
+          <li>Accept that networking, load balancers, storage classes and IAM will differ; abstract them in the platform layer (Crossplane, Terraform modules), not in app code.</li>
+          <li>Azure Arc can manage EKS clusters for policy and GitOps if the control plane must be in Azure.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="incidents">
+    <h2>12. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Cloud</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>Node upgrade stuck halfway; new nodes never joined</td><td>AKS</td><td>Azure CNI node-subnet /24 with 30 max pods: 7 nodes used it all, surge nodes had no IPs</td><td>Migrate to Overlay (or larger subnet); size subnets for nodes + surge + growth</td></tr>
+      <tr><td>Pods stuck in <code>ContainerCreating</code>: "failed to assign an IP address"</td><td>EKS</td><td>Subnet exhausted by VPC CNI warm pools across 3 node groups</td><td>Prefix delegation + tune <code>WARM_IP_TARGET</code> / <code>MINIMUM_IP_TARGET</code>, secondary CIDR with custom networking, bigger subnets</td></tr>
+      <tr><td>Monthly EKS bill jumped 6× for control planes</td><td>EKS</td><td>Four clusters slipped into extended support</td><td>Upgrade cadence with owners; alert on versions nearing end of standard support</td></tr>
+      <tr><td>Upgrade failed with <code>PodEvictionFailure</code></td><td>EKS</td><td>A PDB with <code>minAvailable: 1</code> on a single-replica deployment</td><td>2+ replicas or <code>maxUnavailable: 1</code>; policy that rejects PDBs allowing zero disruptions</td></tr>
+      <tr><td>Whole team locked out of the cluster</td><td>EKS</td><td>A pipeline overwrote the <code>aws-auth</code> ConfigMap</td><td>Access entries (API authentication mode), IaC-managed access, break-glass role</td></tr>
+      <tr><td>After 1.x upgrade, deploys failed: "no matches for kind … in version …"</td><td>Both</td><td>Helm chart used a removed API version</td><td>Pre-upgrade scans (pluto, Upgrade insights, AKS deprecated API check), update charts first</td></tr>
+      <tr><td>DNS timeouts after an EKS upgrade</td><td>EKS</td><td>CoreDNS and kube-proxy add-ons left on old versions</td><td>Upgrade add-ons as part of the runbook (or Auto Mode)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="qa">
+    <h2>13. Interview Q&amp;A</h2>
+    <details><summary>What are the main differences between AKS and EKS?</summary>Both are conformant managed Kubernetes. Differences: control-plane pricing (AKS has a free tier; EKS charges per cluster and more in extended support); networking (EKS VPC CNI gives pods VPC IPs, so IP planning and per-instance pod limits matter; AKS defaults to Overlay); identity (Entra ID + Azure RBAC and Workload ID vs IAM access entries and Pod Identity / IRSA); load balancing (Application Gateway for Containers vs AWS Load Balancer Controller with ALB / NLB); node scaling (cluster autoscaler / NAP vs Karpenter); upgrades (AKS manages add-ons and has auto-upgrade channels; on EKS you upgrade add-ons yourself). Choose based on the rest of your cloud estate.</details>
+    <details><summary>How do you size subnets for EKS?</summary>Start from pods, not nodes. With secondary-IP mode each node pre-allocates IPs in ENI-sized chunks plus a warm pool, and instance type caps pods per node (m5.large: 29). Estimate (nodes + surge) × IPs per node, add room for load balancers, endpoints and growth, and use large private subnets per AZ (/19 or bigger is common). Use prefix delegation for density, tune warm targets, and use custom networking with a 100.64.0.0/10 secondary CIDR when routable space is scarce.</details>
+    <details><summary>Azure CNI vs Overlay: which and why?</summary>Overlay by default: pods get IPs from a private CIDR, only nodes use VNet IPs, so you can run large clusters in small VNets and never pre-allocate per-pod IPs. Choose Azure CNI with a pod subnet (dynamic allocation) when something outside the cluster must reach pod IPs directly, or you need different NSG rules for pods. The old node-subnet mode wastes IPs; kubenet is being retired.</details>
+    <details><summary>How do you upgrade a production cluster with no downtime?</summary>Make apps upgrade-safe first: ≥2 replicas spread across zones, PDBs that allow one disruption, readiness probes and graceful shutdown. Then: check deprecated APIs and add-on compatibility, upgrade a lower environment, upgrade the control plane, then nodes with surge (or a new node pool and drain the old one for a blue-green style with instant rollback), in a maintenance window, watching SLOs. On EKS, also update vpc-cni, CoreDNS and kube-proxy. For big jumps or high risk, build a new cluster and shift traffic.</details>
+    <details><summary>What's Karpenter and why do EKS teams like it?</summary>A node provisioner that watches pending pods and launches the cheapest instance that fits them directly through EC2 (no node groups), across many instance types, Spot and On-Demand, x86 and ARM. It consolidates underused nodes, replaces drifted or expired ones (keeping AMIs fresh), and respects disruption budgets. On AKS the same engine powers Node Auto Provisioning.</details>
+    <details><summary>Workload identity on AKS vs EKS?</summary>Same idea: the cluster's OIDC issuer signs a projected service-account token, and the cloud exchanges it for a cloud token. AKS: a federated credential on a user-assigned managed identity trusts <code>system:serviceaccount:ns:sa</code>; annotate the service account and label the pod. EKS: Pod Identity associates a service account with an IAM role through the agent (no OIDC trust policy to manage); IRSA uses an IAM role trust on the cluster's OIDC provider. The SDKs pick it up through the default credential chain.</details>
+    <details><summary>What's EKS Auto Mode / AKS Automatic, and would you use it?</summary>Opinionated modes where the provider also runs the data plane essentials: node provisioning and patching, autoscaling, load balancing, storage and core add-ons, with secure defaults. Good for teams who want Kubernetes APIs without platform engineering, and new clusters. Less suitable when you need custom node images, unusual CNIs, or fine control over node lifecycle. You give up some control, and node replacement is automatic, so PDBs and graceful shutdown matter even more.</details>
+    <details><summary>A team wants one platform on both Azure and AWS. How?</summary>Standardise above the cluster: GitOps with per-cluster overlays, Helm charts with cloud values, Gateway API, External Secrets, OpenTelemetry, policy (Kyverno / Gatekeeper) and a shared golden path. Provision clusters with Terraform modules per cloud. Keep identity cloud-native. Accept differences in storage, load balancing and IAM and hide them in the platform layer. And question whether multi-cloud is needed for each app; it doubles operating cost.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 4. IP planner ---------- */
+  const EC2 = {
+    'm5.large': { eni: 3, ip: 10, vcpu: 2 }, 'm5.xlarge': { eni: 4, ip: 15, vcpu: 4 },
+    'm5.2xlarge': { eni: 4, ip: 15, vcpu: 8 }, 'm5.4xlarge': { eni: 8, ip: 30, vcpu: 16 }
+  };
+  function plan(o) {
+    const { model, inst, nodes, pods, surgePct, prefix } = o;
+    const surge = surgePct > 0 ? Math.max(1, Math.ceil(nodes * surgePct / 100)) : 0, total = nodes + surge;
+    const avail = Math.pow(2, 32 - prefix) - 5, t = EC2[inst];
+    let cap, perNode, podSubnet = 0, notes = [];
+    if (model === 'aks-overlay') {
+      cap = 250; perNode = 1;
+      const maxNodes = 256;
+      notes.push(['ok', 'Pods use the private pod CIDR (e.g. 10.244.0.0/16, one /24 per node → up to ' + maxNodes + ' nodes). Only nodes consume subnet IPs.']);
+      if (total > maxNodes) notes.push(['bad', total + ' nodes exceed what a /16 pod CIDR gives (' + maxNodes + ' × /24): choose a larger pod CIDR.']);
+    } else if (model === 'aks-cni') {
+      cap = 250; perNode = Math.min(pods, cap) + 1;
+      notes.push(['warn', 'Each node reserves max-pods + 1 IPs up front, used or not. Changing max pods later means a new node pool.']);
+    } else if (model === 'aks-dyn') {
+      cap = 250; perNode = 1; podSubnet = total * Math.ceil(Math.min(pods, cap) / 16) * 16;
+      notes.push(['ok', 'Pod IPs come from a separate pod subnet in blocks of 16: needs about ' + podSubnet.toLocaleString() + ' addresses (a /' + Math.ceil(32 - Math.log2(podSubnet + 5)) + ' or larger).']);
+    } else if (model === 'eks-sec') {
+      cap = t.eni * (t.ip - 1) + 2;
+      const eff = Math.min(pods, cap), need = Math.max(1, Math.ceil(eff / (t.ip - 1)));
+      perNode = Math.min(t.eni, need + 1) * t.ip;
+      notes.push(['warn', 'Each ENI brings ' + t.ip + ' IPs (1 primary + ' + (t.ip - 1) + ' for pods), and the default WARM_ENI_TARGET=1 keeps a whole spare ENI attached: ' + perNode + ' IPs per node for ' + eff + ' pods.']);
+    } else if (model === 'eks-prefix') {
+      cap = Math.min(t.eni * (t.ip - 1) * 16 + 2, t.vcpu < 30 ? 110 : 250);
+      const eff = Math.min(pods, cap);
+      perNode = 1 + (Math.ceil(eff / 16) + 1) * 16;
+      notes.push(['ok', '/28 prefixes (16 IPs) per slot, plus one warm prefix: ' + perNode + ' IPs per node. Nitro instances only.']);
+      notes.push(['info', 'Prefix delegation raises pods per node (fewer ENI limits, fewer EC2 calls); it does not save subnet IPs. The warm prefix holds 16 addresses per node. Tune WARM_PREFIX_TARGET / WARM_IP_TARGET if the subnet is tight.']);
+      notes.push(['warn', 'Prefixes need free, aligned /28 blocks. In a fragmented subnet allocation fails even with free IPs: reserve a CIDR block for prefixes (subnet CIDR reservation).']);
+    } else {
+      cap = (t.eni - 1) * (t.ip - 1) + 2;
+      const eff = Math.min(pods, cap), need = Math.max(1, Math.ceil(eff / (t.ip - 1)));
+      perNode = 1; podSubnet = total * Math.min(t.eni - 1, need + 1) * t.ip;
+      notes.push(['ok', 'Pods use ENIs in a secondary CIDR (100.64.0.0/16 via ENIConfig per AZ): ~' + podSubnet.toLocaleString() + ' addresses there. Node subnet only holds node IPs.']);
+      notes.push(['warn', 'The primary ENI is not used for pods, so max pods per node drops to ' + cap + ' on ' + inst + '.']);
+    }
+    const eff = Math.min(pods, cap);
+    if (pods > cap) notes.unshift(['bad', 'You asked for ' + pods + ' pods per node, but this model allows ' + cap + (model.startsWith('eks') ? ' on ' + inst : '') + '. You need ' + Math.ceil(nodes * pods / cap) + ' nodes for the same ' + (nodes * pods).toLocaleString() + ' pods, or a different model / instance type.']);
+    const steady = nodes * perNode, surgeIps = surge * perNode, needed = steady + surgeIps;
+    if (needed > avail) notes.unshift(['bad', 'Subnet too small: need ' + needed.toLocaleString() + ' IPs, the /' + prefix + ' has ' + avail.toLocaleString() + '. ' + (steady <= avail ? 'Steady state fits, but the <b>upgrade surge</b> won\'t: node upgrades and scale-out will fail.' : 'Even steady state doesn\'t fit.')]);
+    else if (needed > avail * 0.8) notes.unshift(['warn', 'Fits, but over 80% of the subnet: no room to grow the cluster or add internal load balancers.']);
+    else notes.unshift(['ok', 'Fits with ' + Math.round((1 - needed / avail) * 100) + '% of the subnet left for growth and load balancers.']);
+    return { surge, cap, eff, perNode, steady, surgeIps, needed, avail, podSubnet, podsTotal: nodes * eff, notes };
+  }
+  function renderIp() {
+    const o = { model: $('ip-m').value, inst: $('ip-i').value, nodes: +$('ip-n').value, pods: +$('ip-p').value, surgePct: +$('ip-s').value, prefix: +$('ip-c').value };
+    $('ip-nv').textContent = o.nodes; $('ip-pv').textContent = o.pods; $('ip-sv').textContent = o.surgePct + '%'; $('ip-cv').textContent = '/' + o.prefix + ' (' + (Math.pow(2, 32 - o.prefix) - 5).toLocaleString() + ' usable)';
+    $('ip-i').disabled = !o.model.startsWith('eks');
+    const r = plan(o);
+    $('ip-kpis').innerHTML = [
+      ['Max pods per node', r.cap, o.pods > r.cap ? 'bad' : 'good'],
+      ['Node-subnet IPs per node', r.perNode, r.perNode > 40 ? 'meh' : 'good'],
+      ['IPs needed (incl. ' + r.surge + ' surge nodes)', r.needed.toLocaleString(), r.needed > r.avail ? 'bad' : r.needed > r.avail * 0.8 ? 'meh' : 'good'],
+      ['Pod capacity', r.podsTotal.toLocaleString(), o.pods > r.cap ? 'meh' : 'good']
+    ].map(([l, v, c]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+    const scale = Math.max(r.avail, r.needed), pct = v => (v / scale * 100).toFixed(2) + '%';
+    const sEnd = Math.min(r.needed, r.avail);
+    $('ip-bar').innerHTML = '<i class="n" style="left:0;width:' + pct(Math.min(r.steady, r.avail)) + '"></i>' +
+      (sEnd > r.steady ? '<i class="s" style="left:' + pct(r.steady) + ';width:' + pct(sEnd - r.steady) + '"></i>' : '') +
+      (r.needed > r.avail ? '<i class="x" style="left:' + pct(r.avail) + ';width:' + pct(r.needed - r.avail) + '"></i>' : '');
+    $('ip-flags').innerHTML = r.notes.map(([c, t]) => '<div class="' + c + '">' + t + '</div>').join('');
+    return r;
+  }
+  ['ip-m', 'ip-i', 'ip-n', 'ip-p', 'ip-s', 'ip-c'].forEach(id => { $(id).oninput = renderIp; $(id).onchange = renderIp; });
+  renderIp();
+
+  /* ---------- 9. Upgrade planner ---------- */
+  const BOOT = 5;   // minutes to create and join a node
+  function upgrade(o) {
+    const { nodes, surge, drain, pdb, single, cloud } = o;
+    const batch = surge === 100 ? nodes : surge === 1 ? 1 : Math.max(1, Math.ceil(nodes * surge / 100));
+    const batches = Math.ceil(nodes / batch), flags = [];
+    let per = BOOT + drain, stuck = null, total;
+    if (surge === 100) {
+      per = BOOT + 15 + drain;   // new pool, validate, then drain the old one in one go
+      flags.push(['ok', 'Blue-green node pool: the new pool is created and validated before any old node is drained; rollback = uncordon the old pool. Costs double the nodes (and IPs) for the duration.']);
+    }
+    if (pdb === 'block') {
+      const limit = cloud === 'aks' ? 30 : 15;
+      stuck = limit;
+      flags.push(['bad', cloud === 'aks'
+        ? 'The PDB allows 0 disruptions, so the first drain waits for the drain timeout (default 30 min) and the upgrade <b>fails</b>, leaving a mixed-version pool. Newer AKS versions can cordon undrainable nodes and continue (<code>--undrainable-node-behavior Cordon</code>), but you still have to fix the PDB.'
+        : 'The PDB allows 0 disruptions: the managed node group retries eviction for 15 minutes, then fails with <code>PodEvictionFailure</code>. <code>--force</code> ignores PDBs, which defeats their purpose. Fix the PDB (maxUnavailable: 1) or add replicas.']);
+      total = limit + BOOT;
+    } else {
+      total = batches * per;
+    }
+    if (pdb === 'none') flags.push(['warn', 'No PDBs: draining evicts all pods on a node at once. If several replicas of one app sit on the same node (or the same batch of ' + batch + ' nodes), that app can drop to zero ready pods. Add PDBs and topology spread constraints.']);
+    if (single === 'yes' && pdb !== 'block') flags.push(['bad', 'Single-replica apps go down each time their node is drained: roughly a pod start-up time of downtime, at least once (more if they land on a node drained later). Run 2+ replicas for anything that matters.']);
+    if (pdb === 'ok' && single === 'no') flags.push(['ok', 'PDBs allow one disruption at a time and every app has spare replicas: drains proceed safely.']);
+    if (surge === 1 && nodes > 20) flags.push(['warn', 'One node at a time: safe but slow. Long upgrades stretch maintenance windows and leave the pool on mixed versions for hours.']);
+    if (surge >= 33 && surge < 100 && pdb !== 'block') flags.push(['ok', 'A larger surge (' + batch + ' nodes per batch) is faster; check that the subnet has IPs for ' + batch + ' extra nodes (see the IP planner) and quota for the VM / instance family.']);
+    if (cloud === 'eks') flags.push(['warn', 'EKS: also update the vpc-cni, CoreDNS and kube-proxy add-ons, and check Karpenter / AWS Load Balancer Controller compatibility with the new version.']);
+    const extraNodeHours = surge === 100 ? nodes * (per / 60) : batch * (total / 60);
+    return { batch, batches, per, total, stuck, extraNodeHours, peakNodes: nodes + batch, flags };
+  }
+  function renderUp() {
+    const o = { nodes: +$('u-n').value, surge: +$('u-s').value, drain: +$('u-d').value, pdb: $('u-p').value, single: $('u-r').value, cloud: $('u-c').value };
+    $('u-nv').textContent = o.nodes; $('u-dv').textContent = o.drain + ' min';
+    const r = upgrade(o);
+    const fmt = m => m >= 60 ? Math.floor(m / 60) + 'h ' + (m % 60) + 'm' : m + ' min';
+    $('u-kpis').innerHTML = [
+      ['Duration', r.stuck ? 'fails after ' + r.stuck + ' min' : fmt(r.total), r.stuck ? 'bad' : r.total > 180 ? 'meh' : 'good'],
+      ['Batches', r.stuck ? '1 of ' + r.batches + ' (stuck)' : r.batches + ' × ' + r.batch + ' node' + (r.batch > 1 ? 's' : ''), r.stuck ? 'bad' : 'good'],
+      ['Peak nodes', r.peakNodes + ' (+' + r.batch + ')', r.batch >= o.nodes ? 'meh' : 'good'],
+      ['Extra node-hours', r.extraNodeHours.toFixed(1), r.extraNodeHours > o.nodes ? 'meh' : 'good']
+    ].map(([l, v, c]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+    // Gantt
+    const W = 760, X0 = 70, span = Math.max(r.total, 30), x = m => X0 + m / span * (W - X0 - 10);
+    let s = '<text x="6" y="16" font-size="11" fill="var(--muted)">batches</text>';
+    const shown = r.stuck ? 1 : Math.min(r.batches, 12), rowH = Math.min(14, 84 / shown);
+    for (let b = 0; b < shown; b++) {
+      const y = 24 + b * (rowH + 2), t0 = r.stuck ? 0 : b * r.per;
+      const bootW = BOOT, drainW = r.stuck ? r.stuck : r.per - BOOT;
+      s += '<rect x="' + x(t0) + '" y="' + y + '" width="' + (x(t0 + bootW) - x(t0)) + '" height="' + rowH + '" fill="var(--c)" opacity=".75"/>';
+      s += '<rect x="' + x(t0 + bootW) + '" y="' + y + '" width="' + (x(t0 + bootW + drainW) - x(t0 + bootW)) + '" height="' + rowH + '" fill="' + (r.stuck ? 'var(--bad)' : 'var(--warn)') + '" opacity=".8"/>';
+    }
+    if (!r.stuck && r.batches > shown) s += '<text x="' + X0 + '" y="' + (24 + shown * (rowH + 2) + 10) + '" font-size="10" fill="var(--muted)">… ' + (r.batches - shown) + ' more batches</text>';
+    s += '<text x="' + X0 + '" y="114" font-size="10" fill="var(--muted)">■ create &amp; join new nodes   ■ ' + (r.stuck ? 'drain blocked by PDB' : (o.surge === 100 ? 'validate, then drain old pool' : 'cordon, drain, delete old nodes')) + '</text>';
+    s += '<text x="' + (W - 10) + '" y="114" font-size="10" text-anchor="end" fill="var(--muted)">' + fmt(span) + '</text>';
+    $('u-svg').innerHTML = s;
+    $('u-flags').innerHTML = r.flags.map(([c, t]) => '<div class="' + c + '">' + t + '</div>').join('');
+    return r;
+  }
+  ['u-n', 'u-s', 'u-d', 'u-p', 'u-r', 'u-c'].forEach(id => { $(id).oninput = renderUp; $(id).onchange = renderUp; });
+  renderUp();
+
+  window.__aksEks = { plan, upgrade, EC2 };
+})();
+</script>
+</body>
+</html>

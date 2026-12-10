@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Choosing Compute: App Service, Functions, Container Apps, AKS (and AWS)</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #4f46e5; --c-soft: #e0e7ff; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #1e1b4b; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .form .chk { flex-direction: row; align-items: center; gap: 6px; }
+  table.cmp td, table.cmp th { font-size: .84rem; }
+  table.cmp tr.rec td { background: var(--c-soft); font-weight: 600; }
+  table.cmp tr.no td { opacity: .5; }
+  table.cmp td.why { font-size: .78rem; color: var(--muted); font-weight: 400; }
+</style>
+</head>
+<body style="--accent:#4f46e5">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure Cloud topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🖥️ Choosing compute: App Service, Functions, Container Apps, AKS</h1>
+    <p>Part 3 of the Azure &amp; AWS Cloud series. What each hosting option really gives you, how they scale and bill, cold starts and limits, the operational cost of Kubernetes, a decision path you can defend in an interview, and the AWS equivalents (App Runner, Lambda, ECS Fargate, EKS). With a compute cost and fit comparison</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#options">1. The options</a>
+    <a href="#appservice">2. App Service</a>
+    <a href="#functions">3. Functions</a>
+    <a href="#aca">4. Container Apps</a>
+    <a href="#aks">5. AKS</a>
+    <a href="#decide">6. A decision path</a>
+    <a href="#sim">7. Cost &amp; fit comparison ▶</a>
+    <a href="#aws">8. The AWS side</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="options">
+    <h2>1. The options</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Service</th><th>You manage</th><th>Scales</th><th>Billing</th><th>Best for</th></tr>
+      <tr><td>App Service</td><td>Code or container</td><td>Instances (manual / autoscale rules / automatic)</td><td>Per plan instance, always on</td><td>Web apps and APIs, steady traffic, simplest ops</td></tr>
+      <tr><td>Functions</td><td>Functions + triggers</td><td>Per event, to zero (Consumption / Flex)</td><td>Per execution and GB-s, or plan</td><td>Event-driven glue, spiky or low traffic</td></tr>
+      <tr><td>Container Apps</td><td>Containers</td><td>KEDA rules (HTTP, queues, any scaler), to zero</td><td>Per vCPU-s / GiB-s while active</td><td>Microservices and workers without running Kubernetes</td></tr>
+      <tr><td>AKS</td><td>Containers + the cluster (nodes, upgrades, add-ons)</td><td>HPA / KEDA + cluster autoscaler</td><td>Per node VM</td><td>Large platforms, full Kubernetes control</td></tr>
+      <tr><td>VMs / VM Scale Sets</td><td>Everything from the OS up</td><td>Scale sets</td><td>Per VM</td><td>Legacy, special OS needs, lift and shift</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="appservice">
+    <h2>2. App Service</h2>
+    <ul>
+      <li>PaaS for web apps: deploy code (.NET, Node, Java, Python) or a container; TLS, custom domains, auth (Easy Auth), <b>deployment slots</b> with swap (zero-downtime deployments lesson), autoscale.</li>
+      <li>You pay for the <b>plan</b> (instances), not per app: several apps can share a plan. Premium v3 for production, zone redundancy with at least 3 instances.</li>
+      <li>Networking: private endpoint for inbound, VNet integration for outbound (networking lesson).</li>
+      <li>Limits: no scale to zero, less control than containers on Kubernetes, one process model per app.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="functions">
+    <h2>3. Functions</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Plan</th><th>Scale to zero</th><th>Cold start</th><th>VNet</th><th>Max duration</th></tr>
+      <tr><td>Consumption (legacy, Windows)</td><td>Yes</td><td>Seconds</td><td>No</td><td>10 min</td></tr>
+      <tr><td><b>Flex Consumption</b></td><td>Yes (optional always-ready instances)</td><td>Reduced</td><td>Yes</td><td>Unbounded for most triggers (HTTP response within 230 s)</td></tr>
+      <tr><td>Premium (Elastic)</td><td>No (pre-warmed instances)</td><td>None for warm instances</td><td>Yes</td><td>Unbounded</td></tr>
+      <tr><td>Dedicated (App Service plan)</td><td>No</td><td>None</td><td>Yes</td><td>Unbounded</td></tr>
+    </table></div>
+    <ul>
+      <li>.NET uses the <b>isolated worker</b> model (your own process, any .NET version, middleware, DI).</li>
+      <li>Triggers and bindings (HTTP, Service Bus, Event Hubs, Blob/Event Grid, Timer, Cosmos DB change feed) remove plumbing. <b>Durable Functions</b> add orchestrations (functions lesson).</li>
+      <li>HTTP requests through the front end time out at about 230 seconds regardless of plan: long work goes async (queue + status endpoint).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="aca">
+    <h2>4. Container Apps</h2>
+    <ul>
+      <li>Serverless containers on a managed Kubernetes platform you never see: revisions with traffic splitting, ingress, <b>KEDA</b> autoscaling on HTTP, CPU, queues, Event Hubs, Kafka, and <b>scale to zero</b>.</li>
+      <li><b>Dapr</b> integration (service invocation, pub/sub, state), Container Apps <b>jobs</b> (scheduled, event-driven, manual), managed identity, VNet integration, workload profiles (dedicated or GPU).</li>
+      <li>No kubectl, no CRDs, no DaemonSets, no custom operators: when you need those, you need AKS.</li>
+      <li>Often the sweet spot for .NET microservices teams without a platform team.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="aks">
+    <h2>5. AKS</h2>
+    <ul>
+      <li>Managed Kubernetes control plane; you own node pools, upgrades (Kubernetes versions and node images), networking model, ingress, add-ons, policies, observability, capacity, cost.</li>
+      <li>Worth it when you need the ecosystem: operators, service mesh, custom schedulers, GPUs, multi-tenancy at scale, portability, or many teams on one platform.</li>
+      <li>The hidden cost is people: a production AKS platform usually needs at least part of a platform team. <b>AKS Automatic</b> reduces that by managing node pools, scaling and upgrades for you.</li>
+      <li>Details in the Docker &amp; Kubernetes course and the AKS troubleshooting lesson.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="decide">
+    <h2>6. A decision path</h2>
+    <ol>
+      <li>Is it event-driven glue or very spiky/low traffic with short executions? → <b>Functions</b> (Flex Consumption).</li>
+      <li>Is it a web app or API with steady traffic and a team that wants the least ops? → <b>App Service</b>.</li>
+      <li>Is it a set of containerized services or workers, possibly scaling on queues or to zero? → <b>Container Apps</b>.</li>
+      <li>Do you need Kubernetes APIs, operators, mesh, special hardware, or run a platform for many teams? → <b>AKS</b>.</li>
+      <li>Anything else (legacy OS, licensing, agents) → VMs / Scale Sets.</li>
+    </ol>
+    <div class="callout info">Interview tip: state the drivers (traffic shape, team skills, control needed, cost model, cold start tolerance, compliance), pick the simplest option that satisfies them, and say what would make you move up a level.</div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="sim">
+    <h2>7. Cost &amp; fit comparison ▶</h2>
+    <p class="lead">Rough monthly costs for one API at list-price levels (illustrative, single region, compute only). Change the workload and requirements.</p>
+    <div class="form">
+      <label><span>Requests/s during busy time <b id="cp-rv"></b></span><input type="range" id="cp-r" min="-1" max="3.3" step="0.05" value="1.7"></label>
+      <label><span>Traffic shape</span><select id="cp-s"><option value="1">Busy 24/7</option><option value="0.3" selected>Business hours (30% of the time)</option><option value="0.04">Rare bursts (4% of the time)</option></select></label>
+      <label><span>Response time (mostly I/O wait) <b id="cp-dv"></b></span><input type="range" id="cp-d" min="20" max="5000" step="10" value="200"></label>
+      <label><span>CPU per request <b id="cp-cv"></b></span><input type="range" id="cp-c" min="1" max="500" step="1" value="15"></label>
+      <label class="chk"><input type="checkbox" id="cp-k"> Needs Kubernetes features (operators, mesh, DaemonSets)</label>
+      <label class="chk"><input type="checkbox" id="cp-l"> Has background jobs running &gt; 10 minutes</label>
+      <label class="chk"><input type="checkbox" id="cp-cold"> First request after idle must be fast (&lt; 1 s)</label>
+      <label class="chk"><input type="checkbox" id="cp-pt"> Team includes platform engineers</label>
+    </div>
+    <div class="tablewrap"><table class="cmp" id="cp-t"></table></div>
+    <div class="callout info" id="cp-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="aws">
+    <h2>8. The AWS side</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Azure</th><th>AWS</th><th>Notes</th></tr>
+      <tr><td>App Service</td><td>Elastic Beanstalk, App Runner</td><td>App Runner is closest for containers/web apps with autoscaling</td></tr>
+      <tr><td>Functions</td><td>Lambda</td><td>Lambda: 15 min max, provisioned concurrency for cold starts, SnapStart (Java, .NET); API Gateway or function URLs for HTTP</td></tr>
+      <tr><td>Container Apps</td><td>ECS on Fargate, App Runner</td><td>ECS is AWS’s own orchestrator; Fargate removes servers</td></tr>
+      <tr><td>AKS</td><td>EKS</td><td>EKS charges for the control plane; Karpenter for node autoscaling; EKS Auto Mode similar to AKS Automatic</td></tr>
+      <tr><td>Container Apps jobs / Batch</td><td>ECS scheduled tasks, AWS Batch</td><td></td></tr>
+      <tr><td>VM Scale Sets</td><td>EC2 Auto Scaling groups</td><td>Spot instances in both for interruptible work</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>App Service vs Container Apps vs AKS for a .NET API?</summary>App Service for a single web app or API with steady load and minimal ops. Container Apps for several containerized services and workers that benefit from KEDA scaling, scale to zero, revisions and Dapr, without operating Kubernetes. AKS when you need full Kubernetes (operators, mesh, custom networking, GPUs) or run a shared platform and have the people to operate it.</details>
+    <details><summary>When is serverless more expensive than always-on compute?</summary>Per-execution pricing wins for low or spiky traffic because idle time is free. With steady, high traffic the per-request and per-GB-s charges exceed the cost of a few always-on instances or nodes that run at high utilization. Model it: requests × duration × memory vs instances needed for the peak.</details>
+    <details><summary>How do you deal with Functions cold starts?</summary>Use Flex Consumption with always-ready instances or the Premium plan with pre-warmed instances, keep the app small (fewer dependencies, ReadyToRun, isolated worker optimizations), avoid heavy startup work, and for strict latency put the endpoint on always-on compute. In AWS: provisioned concurrency or SnapStart.</details>
+    <details><summary>A function app times out under bursts. Causes?</summary>Downstream throttling or connection exhaustion (new HttpClient / SQL connections per invocation), scale-out lag on a cold app, synchronous long work in HTTP triggers hitting the 230 s limit, too high batch sizes or concurrency per instance for queue triggers, or the plan’s max instance limit. Fix with shared clients, async patterns (queue + Durable Functions), tuned concurrency, Premium/Flex always-ready instances, and limits on the downstream.</details>
+    <details><summary>What does AKS cost beyond the VMs?</summary>Operating it: upgrades every few months, node image patching, ingress, certificates, policies, monitoring, capacity planning, incident response and security of the cluster. Plus the Standard tier fee for the uptime SLA, load balancers, public IPs, disks, egress and log ingestion. That people cost often exceeds the infrastructure for small teams.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const SEC = 30 * 24 * 3600;
+
+  function compare(o) {
+    const busySecs = SEC * o.busy, reqs = o.rps * busySecs;
+    const conc = o.rps * o.dur / 1000;                       // in-flight requests while busy
+    const cores = o.rps * o.cpu / 1000;                      // CPU cores needed while busy
+    const peakCores = cores * 2;
+    const rows = [];
+    // Functions Flex Consumption: per-instance memory (2 GB) billed while active + executions
+    { const inst = Math.max(1, Math.ceil(conc / 16), Math.ceil(cores / 0.7));
+      const cost = reqs / 1e6 * 0.40 + inst * busySecs * 2 * 0.000026 + (o.cold ? 2 * SEC * 2 * 0.0000041 : 0);   // + always-ready baseline
+      rows.push({ id: 'fn', name: 'Functions (Flex Consumption)', cost, zero: true, cold: o.cold ? 'avoided (always-ready)' : 'yes, ~1–2 s', ops: 'very low', ok: !o.k8s, why: o.k8s ? 'no Kubernetes APIs' : o.long ? 'long jobs OK on Flex (not on legacy Consumption)' : '' }); }
+    // Container Apps consumption: 0.5 vCPU / 1 GiB replicas
+    { const reps = Math.max(1, Math.ceil(conc / 50), Math.ceil(cores / 0.35));
+      const minReps = o.cold ? 1 : 0;
+      const active = reps * busySecs, idle = minReps * (SEC - busySecs);
+      const cost = active * (0.5 * 0.000024 + 1 * 0.000003) + idle * (0.5 * 0.000003 + 1 * 0.000003) + Math.max(0, reqs - 2e6) / 1e6 * 0.40;
+      rows.push({ id: 'aca', name: 'Container Apps (consumption)', cost, zero: !o.cold, cold: o.cold ? 'avoided (min 1 replica)' : 'yes, a few s', ops: 'low', ok: !o.k8s, why: o.k8s ? 'no Kubernetes APIs' : o.long ? 'jobs: Container Apps jobs' : '' }); }
+    // App Service P1v3: 2 vCPU, $124/month, min 2 instances, autoscale for peaks
+    { const need = Math.max(2, Math.ceil(peakCores / 1.2)), base = Math.max(2, Math.ceil(cores / 1.2));
+      const inst = 2 + (base - 2) * o.busy + (need - base) * o.busy * 0.3;
+      rows.push({ id: 'app', name: 'App Service (P1v3, min 2)', cost: inst * 124, zero: false, cold: 'no (always on)', ops: 'very low', ok: !o.k8s, why: o.k8s ? 'no Kubernetes APIs' : o.long ? 'long jobs need a WebJob or separate worker' : '' }); }
+    // AKS: Standard tier + 2 system nodes (D2s) + user nodes D4s v5 ($140, 4 vCPU), min 2
+    { const need = Math.max(2, Math.ceil(peakCores / 2.4)), base = Math.max(2, Math.ceil(cores / 2.4));
+      const nodes = 2 + (base - 2) * o.busy + (need - base) * o.busy * 0.3;
+      const cost = 73 + 2 * 70 + nodes * 140;
+      rows.push({ id: 'aks', name: 'AKS (Standard tier)', cost, zero: false, cold: 'no', ops: o.platform ? 'medium (platform team)' : 'HIGH without a platform team', ok: true, why: !o.platform && !o.k8s ? 'operational burden for this team' : '' }); }
+    // recommendation
+    const fits = rows.filter(r => r.ok);
+    let rec;
+    if (o.k8s) rec = 'aks';
+    else {
+      const score = r => r.cost * (r.id === 'aks' ? (o.platform ? 1.5 : 4) : 1) * (r.id === 'fn' && o.long ? 1.1 : 1);
+      rec = fits.slice().sort((a, b) => score(a) - score(b))[0].id;
+    }
+    return { rows, rec, conc, cores, reqs };
+  }
+  const money = v => v < 1 ? '< $1' : v >= 1e4 ? '$' + Math.round(v / 1000) + 'k' : '$' + Math.round(v).toLocaleString();
+  function render() {
+    const o = { rps: Math.round(Math.pow(10, +$('cp-r').value) * 10) / 10, busy: +$('cp-s').value, dur: +$('cp-d').value, cpu: +$('cp-c').value, k8s: $('cp-k').checked, long: $('cp-l').checked, cold: $('cp-cold').checked, platform: $('cp-pt').checked };
+    $('cp-rv').textContent = o.rps; $('cp-dv').textContent = o.dur + ' ms'; $('cp-cv').textContent = o.cpu + ' ms';
+    const r = compare(o);
+    $('cp-t').innerHTML = '<tr><th>Option</th><th>≈ Monthly</th><th>Scale to zero</th><th>Cold start</th><th>Ops effort</th><th>Notes</th></tr>' +
+      r.rows.map(x => '<tr class="' + (x.id === r.rec ? 'rec' : x.ok ? '' : 'no') + '"><td>' + x.name + (x.id === r.rec ? ' ✔' : '') + '</td><td>' + money(x.cost) + '</td><td>' + (x.zero ? 'yes' : 'no') + '</td><td>' + x.cold + '</td><td>' + x.ops + '</td><td class="why">' + x.why + '</td></tr>').join('');
+    const recRow = r.rows.find(x => x.id === r.rec), fn = r.rows[0], app = r.rows[2];
+    $('cp-note').innerHTML = 'Workload: ' + Math.round(r.reqs / 1e6 * 10) / 10 + 'M requests/month, ~' + (Math.round(r.conc * 10) / 10) + ' in flight and ' + (Math.round(r.cores * 100) / 100) + ' CPU cores while busy. ' +
+      (o.k8s ? 'Kubernetes features are a hard requirement, so AKS it is; make sure the platform work is staffed.' :
+       r.rec === 'fn' || r.rec === 'aca' ? (o.busy < 0.5 ? 'Traffic is idle most of the time, so pay-per-use wins: ' + money(recRow.cost) + ' vs ' + money(app.cost) + ' for always-on App Service.' : 'Even at this load, pay-per-use stays cheaper than two always-on instances.') :
+       r.rec === 'app' ? 'Steady traffic makes always-on instances cheaper than per-request billing (' + money(app.cost) + ' vs ' + money(fn.cost) + ' for Functions), with the least operational work.' :
+       'At this scale dedicated nodes are the cheapest compute, and the team can operate the cluster.');
+    return r;
+  }
+  ['cp-r', 'cp-d', 'cp-c'].forEach(id => { $(id).oninput = render; });
+  ['cp-s', 'cp-k', 'cp-l', 'cp-cold', 'cp-pt'].forEach(id => { $(id).onchange = render; });
+  render();
+
+  window.__computeSim = { compare };
+})();
+</script>
+</body>
+</html>

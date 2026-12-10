@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Databricks Platform: Unity Catalog, Compute Types, Auto Loader, Lakeflow Declarative Pipelines, Jobs, Asset Bundles, Photon</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #dc2626; --c-soft: #fee2e2; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #450a0a; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .form h4 { grid-column: 1 / -1; margin: 6px 0 0; font-size: .88rem; }
+  .verdict { border: 2px solid var(--ok); border-radius: 12px; padding: 10px 14px; margin: 10px 0; background: var(--ok-soft); }
+  .verdict.no { border-color: var(--bad); background: var(--bad-soft); }
+  .verdict h3 { margin: 0 0 4px; font-size: 1.05rem; }
+  .verdict ul { margin: 4px 0 0; padding-left: 20px; font-size: .86rem; }
+  .verdict li.ok::marker { content: '✓ '; color: var(--ok); } .verdict li.miss::marker { content: '✗ '; color: var(--bad); }
+  .code { font: .84rem/1.5 Consolas, monospace; background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 8px 12px; margin: 8px 0; white-space: pre; overflow-x: auto; }
+  .tree { font: .82rem/1.6 Consolas, monospace; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; white-space: pre; overflow-x: auto; }
+  table.recs { font-size: .78rem; }
+  table.recs td.bad { color: var(--bad); font-weight: 600; }
+  table.recs tr.dropped td { text-decoration: line-through; color: var(--muted); }
+  table.recs tr.quar td:first-child::after { content: ' → quarantine'; color: var(--warn); font-size: .7rem; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#dc2626">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Databricks topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🧱 Databricks platform</h1>
+    <p>Part 10 of the Data Engineering series. The control plane and compute plane, choosing between all-purpose, job, serverless and SQL warehouse compute, Unity Catalog (metastores, catalogs, managed and external tables, volumes, grants, row filters, column masks, lineage), Auto Loader, Lakeflow Declarative Pipelines (Delta Live Tables) with expectations, Jobs, Asset Bundles for CI/CD, Photon and cost controls. With a Unity Catalog access checker and a data quality expectations simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#arch">1. Architecture</a>
+    <a href="#compute">2. Choosing compute</a>
+    <a href="#uc">3. Unity Catalog</a>
+    <a href="#autoloader">4. Auto Loader</a>
+    <a href="#dlt">5. Declarative pipelines (DLT)</a>
+    <a href="#jobs">6. Jobs, bundles &amp; CI/CD</a>
+    <a href="#cost">7. Photon &amp; cost control</a>
+    <a href="#sim">8. Unity Catalog access checker ▶</a>
+    <a href="#expect">9. Expectations simulator ▶</a>
+    <a href="#qa">10. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="arch">
+    <h2>1. Architecture</h2>
+    <ul>
+      <li><b>Control plane</b> (run by Databricks): web app, notebooks, job scheduler, Unity Catalog service, cluster manager, query history.</li>
+      <li><b>Compute plane</b>: classic compute runs VMs in <b>your</b> cloud account / VNet (VNet injection on Azure, customer-managed VPC on AWS); <b>serverless</b> compute runs in Databricks’ account, starts in seconds and is billed only while working.</li>
+      <li><b>Data</b> stays in your storage (ADLS Gen2, S3, GCS) as Delta / Parquet files; Unity Catalog governs access to it through storage credentials (managed identity on Azure, IAM role on AWS).</li>
+      <li>Networking for enterprises: private link for front-end and back-end, secure cluster connectivity (no public IPs), IP access lists, network connectivity configs for serverless egress.</li>
+      <li>Legacy pieces you will meet: the Hive metastore per workspace, DBFS root and mounts. Unity Catalog with external locations and volumes replaces them.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="compute">
+    <h2>2. Choosing compute</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Compute</th><th>Use for</th><th>Notes</th></tr>
+      <tr><td><b>Job compute</b></td><td>Scheduled production jobs</td><td>Created per run, terminated after; much lower DBU rate than all-purpose</td></tr>
+      <tr><td><b>All-purpose</b></td><td>Interactive development, notebooks</td><td>Shared by users; highest rate; set auto-termination. Running production jobs on it is a classic cost mistake</td></tr>
+      <tr><td><b>Serverless (jobs and notebooks)</b></td><td>Jobs and notebooks without cluster management</td><td>Fast start, auto-scaling, no idle cost; less low-level tuning (no Spark configs, limited libraries)</td></tr>
+      <tr><td><b>SQL warehouse</b> (serverless / pro / classic)</td><td>BI dashboards, SQL analytics, dbt</td><td>Photon by default, query queueing and scaling across clusters, intelligent workload management</td></tr>
+      <tr><td><b>Pipeline compute</b></td><td>Lakeflow Declarative Pipelines</td><td>Managed by the pipeline, enhanced autoscaling for streaming</td></tr>
+    </table></div>
+    <p>Access modes: <b>standard</b> (formerly shared: many users isolated, Spark Connect, required for fine-grained controls on classic compute) and <b>dedicated</b> (formerly single user: one user or group, full Spark API, ML runtimes).</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="uc">
+    <h2>3. Unity Catalog</h2>
+    <div class="tree">metastore (one per region, attached to workspaces)
+├── catalog  main                       ← often one per environment or domain: dev, prod, finance
+│   ├── schema  sales
+│   │   ├── table   orders              ← managed (UC owns the files) or external (your path)
+│   │   ├── view    v_orders_eu
+│   │   ├── volume  landing             ← governed files: CSV, images, JARs
+│   │   └── function mask_email
+│   └── schema  marketing
+├── storage credential  sc_lake        ← managed identity / IAM role
+└── external location   abfss://lake@acct.dfs.core.windows.net/raw</div>
+    <ul>
+      <li>Three-level names: <code>catalog.schema.table</code>. Privileges are granted to groups (synced from Entra ID / IdP via SCIM) and <b>inherited downward</b>: SELECT on a schema covers every current and future table in it.</li>
+      <li>To read a table you need <code>USE CATALOG</code> on the catalog, <code>USE SCHEMA</code> on the schema and <code>SELECT</code> on the table (directly or inherited). Writing needs <code>MODIFY</code>; creating needs <code>CREATE TABLE</code> on the schema.</li>
+      <li><b>Managed tables</b> (recommended) get predictive optimization and automatic cleanup on DROP; <b>external tables</b> keep data at your path, useful for sharing with other engines.</li>
+      <li><b>Row filters and column masks</b> are SQL functions attached to tables; dynamic views are the older approach. Attribute-based access control (tags plus policies) scales this across many tables.</li>
+      <li>Also: automatic <b>lineage</b> down to columns, audit logs (system tables), <b>Delta Sharing</b> to other organizations, <b>Lakehouse Federation</b> to query external databases, and catalog-to-workspace binding to isolate prod.</li>
+    </ul>
+<pre>GRANT USE CATALOG ON CATALOG main TO `analysts`;
+GRANT USE SCHEMA, SELECT ON SCHEMA main.sales TO `analysts`;
+CREATE FUNCTION main.sales.eu_only(region STRING) RETURN is_account_group_member('global_sales') OR region = 'EU';
+ALTER TABLE main.sales.orders SET ROW FILTER main.sales.eu_only ON (region);</pre>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="autoloader">
+    <h2>4. Auto Loader</h2>
+<pre>(spark.readStream.format("cloudFiles")
+   .option("cloudFiles.format", "json")
+   .option("cloudFiles.schemaLocation", "/Volumes/main/raw/_schemas/orders")   <span class="kw"># inferred schema and its history</span>
+   .option("cloudFiles.schemaEvolutionMode", "addNewColumns")
+   .option("cloudFiles.useNotifications", "true")                             <span class="kw"># Event Grid / SQS instead of listing</span>
+   .load("abfss://landing@acct.dfs.core.windows.net/orders/")
+ .writeStream.option("checkpointLocation", "/Volumes/main/raw/_chk/orders")
+   .trigger(availableNow=True)
+   .toTable("main.bronze.orders"))</pre>
+    <ul>
+      <li>Incrementally ingests new files exactly once: processed file names are tracked in RocksDB in the checkpoint, so millions of files don’t need relisting.</li>
+      <li><b>Directory listing</b> mode (default, incremental listing) vs <b>file notification</b> mode (cloud queue events) for very large or busy folders.</li>
+      <li>Schema inference and evolution; unexpected fields land in <code>_rescued_data</code> instead of failing or being lost.</li>
+      <li>With <code>availableNow</code> it runs as a cheap scheduled batch job with streaming exactly-once semantics.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="dlt">
+    <h2>5. Declarative pipelines (DLT)</h2>
+<pre>import dlt
+from pyspark.sql import functions as F
+
+@dlt.table(comment="Raw orders from landing")
+def bronze_orders():
+    return spark.readStream.format("cloudFiles").option("cloudFiles.format", "json").load("/Volumes/main/raw/orders")
+
+@dlt.table
+@dlt.expect("valid_date", "order_date &lt;= current_date()")            <span class="kw"># warn: keep row, record metric</span>
+@dlt.expect_or_drop("valid_id", "order_id IS NOT NULL")               <span class="kw"># drop bad rows</span>
+@dlt.expect_or_fail("positive_amount", "amount &gt; 0")                 <span class="kw"># stop the update</span>
+def silver_orders():
+    return dlt.read_stream("bronze_orders").withColumn("amount", F.col("amount").cast("decimal(12,2)"))
+
+dlt.create_streaming_table("customers")
+dlt.apply_changes(target="customers", source="customers_cdc", keys=["customer_id"],
+                  sequence_by="updated_at", stored_as_scd_type=2)       <span class="kw"># CDC into SCD2, out-of-order safe</span></pre>
+    <ul>
+      <li>You declare tables and their queries; the framework builds the dependency graph, manages checkpoints, retries, autoscaling and table maintenance. Now called <b>Lakeflow Declarative Pipelines</b>.</li>
+      <li><b>Streaming tables</b> process each input row once (append sources); <b>materialized views</b> are recomputed (incrementally when possible) for aggregations and joins.</li>
+      <li><b>Expectations</b> are data quality rules with three actions: warn, drop, fail. Metrics appear in the pipeline event log.</li>
+      <li><code>apply_changes</code> / <code>AUTO CDC</code> handles CDC feeds with out-of-order events, deletes and SCD Type 1 or 2.</li>
+      <li>Development mode reuses clusters and doesn’t retry; production mode restarts on failure.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="jobs">
+    <h2>6. Jobs, bundles &amp; CI/CD</h2>
+    <ul>
+      <li><b>Lakeflow Jobs</b> (Workflows): DAGs of tasks (notebooks, Python wheels, SQL, dbt, pipelines, other jobs), with retries, timeouts, conditional tasks, for-each loops, file-arrival and table-update triggers, and task values passed between tasks.</li>
+      <li><b>Declarative Automation Bundles</b> (Databricks Asset Bundles): YAML definitions of jobs, pipelines and their code, deployed per target (dev, staging, prod) with <code>databricks bundle deploy -t prod</code> from CI (GitHub Actions, Azure DevOps).</li>
+      <li><b>Git folders</b> (Repos) for development; production runs from deployed bundles under a <b>service principal</b>, never from a user’s folder.</li>
+      <li>Environment isolation: separate workspaces or catalogs per environment, catalog-workspace bindings, and the same code parameterized by catalog name.</li>
+    </ul>
+<pre># databricks.yml
+bundle: { name: orders_pipeline }
+targets:
+  dev:  { mode: development, workspace: { host: https://adb-111.azuredatabricks.net } }
+  prod: { mode: production,  workspace: { host: https://adb-222.azuredatabricks.net },
+          run_as: { service_principal_name: "sp-orders-prod" } }
+resources:
+  jobs:
+    orders_daily:
+      tasks:
+        - task_key: ingest
+          notebook_task: { notebook_path: ./src/ingest.py }
+        - task_key: transform
+          depends_on: [{ task_key: ingest }]
+          pipeline_task: { pipeline_id: ${resources.pipelines.orders.id} }</pre>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="cost">
+    <h2>7. Photon &amp; cost control</h2>
+    <ul>
+      <li><b>Photon</b> is a vectorized C++ engine that runs Spark SQL and DataFrame operations natively: big speedups for scans, joins, aggregations and Delta writes; no effect on Python UDFs or RDD code. It costs more DBUs per hour, so it pays off on SQL-heavy work.</li>
+      <li>Costs are <b>DBUs</b> (by compute type and tier) plus the cloud VMs for classic compute. The billing system tables (<code>system.billing.usage</code>) attribute spend to jobs, users and tags.</li>
+      <li><b>Cluster policies</b> limit node types, maximum workers and auto-termination and enforce tags; <b>budgets</b> alert on spend.</li>
+      <li>Levers: job compute instead of all-purpose, serverless for spiky work, auto-termination, autoscaling, spot instances for workers (on-demand driver), right-sized SQL warehouses with auto-stop, fewer small files, and Photon only where it helps.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="sim">
+    <h2>8. Unity Catalog access checker ▶</h2>
+    <p class="lead">Grant privileges to the <code>analysts</code> group, pick what an analyst tries to do, and see whether Unity Catalog allows it, which checks pass, and the GRANT statements that would fix it.</p>
+    <div class="form">
+      <h4>Grants to `analysts`</h4>
+      <label class="ck"><input type="checkbox" id="uc-uc" checked> USE CATALOG on main</label>
+      <label class="ck"><input type="checkbox" id="uc-us"> USE SCHEMA on main.sales</label>
+      <label class="ck"><input type="checkbox" id="uc-st" checked> SELECT on table main.sales.orders</label>
+      <label class="ck"><input type="checkbox" id="uc-ss"> SELECT on schema main.sales</label>
+      <label class="ck"><input type="checkbox" id="uc-sc"> SELECT on catalog main</label>
+      <label class="ck"><input type="checkbox" id="uc-sv"> SELECT on view main.sales.v_orders_eu</label>
+      <label class="ck"><input type="checkbox" id="uc-mt"> MODIFY on table main.sales.orders</label>
+      <label class="ck"><input type="checkbox" id="uc-ct"> CREATE TABLE on schema main.sales</label>
+      <h4>Other settings</h4>
+      <label class="ck"><input type="checkbox" id="uc-vo" checked> View owner (data_eng) can SELECT orders</label>
+      <label class="ck"><input type="checkbox" id="uc-rf"> Row filter on orders: EU rows only, unless in global_sales</label>
+      <label class="ck"><input type="checkbox" id="uc-cm"> Column mask on orders.email</label>
+      <label><span>Analyst tries to</span><select id="uc-a">
+        <option value="select" selected>SELECT * FROM main.sales.orders</option>
+        <option value="view">SELECT * FROM main.sales.v_orders_eu</option>
+        <option value="insert">INSERT INTO main.sales.orders …</option>
+        <option value="create">CREATE TABLE main.sales.my_extract AS …</option>
+      </select></label>
+    </div>
+    <div class="verdict" id="uc-verdict"></div>
+    <div class="code" id="uc-code"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="expect">
+    <h2>9. Expectations simulator ▶</h2>
+    <p class="lead">Ten orders arrive in one update of the <code>silver_orders</code> table. Choose an action for each expectation and see which rows land, which are dropped, and whether the update fails.</p>
+    <div class="form">
+      <label><span>valid_id: order_id IS NOT NULL</span><select id="ex-1"><option value="off">not defined</option><option value="warn">expect (warn)</option><option value="drop" selected>expect_or_drop</option><option value="fail">expect_or_fail</option></select></label>
+      <label><span>positive_amount: amount &gt; 0</span><select id="ex-2"><option value="off">not defined</option><option value="warn" selected>expect (warn)</option><option value="drop">expect_or_drop</option><option value="fail">expect_or_fail</option></select></label>
+      <label><span>valid_date: order_date &lt;= current_date()</span><select id="ex-3"><option value="off">not defined</option><option value="warn" selected>expect (warn)</option><option value="drop">expect_or_drop</option><option value="fail">expect_or_fail</option></select></label>
+      <label><span>valid_country: country IN (NL, DE, FR, BE)</span><select id="ex-4"><option value="off" selected>not defined</option><option value="warn">expect (warn)</option><option value="drop">expect_or_drop</option><option value="fail">expect_or_fail</option></select></label>
+      <label class="ck"><input type="checkbox" id="ex-q"> Quarantine table for dropped rows</label>
+    </div>
+    <div class="kpis" id="ex-kpis"></div>
+    <div class="tablewrap" id="ex-table"></div>
+    <div class="callout info" id="ex-note"></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="qa">
+    <h2>10. Interview Q&amp;A</h2>
+    <details><summary>What does Unity Catalog give you over the Hive metastore?</summary>One governance layer across all workspaces in a region: three-level namespaces, grants to account-level groups with inheritance, row filters and column masks, automatic table and column lineage, audit logs and system tables, governed access to files through volumes and external locations instead of mounts, Delta Sharing, federation to external databases, and predictive optimization for managed tables.</details>
+    <details><summary>Which compute would you use for a nightly ETL job, ad-hoc analysis and Power BI dashboards?</summary>Nightly ETL: job compute or serverless jobs, created per run, with a cluster policy, autoscaling and spot workers. Ad-hoc analysis: an all-purpose cluster with short auto-termination, or serverless notebooks. Power BI: a serverless SQL warehouse with auto-stop, sized by concurrency, ideally querying gold tables or materialized views.</details>
+    <details><summary>Auto Loader vs spark.readStream on a folder vs COPY INTO?</summary>Auto Loader scales to millions of files with RocksDB file tracking or cloud notifications, infers and evolves schema, rescues bad data, and is the default for continuous or incremental ingestion. A plain file stream relists the folder and keeps a growing in-memory log, fine for small volumes. COPY INTO is an idempotent SQL batch command, good for thousands of files loaded on a schedule from SQL.</details>
+    <details><summary>How do expectations differ from constraints?</summary>Delta CHECK constraints reject the whole write if any row violates them. Pipeline expectations let you choose per rule: keep and count (warn), drop the row, or fail the update, and they record metrics per rule in the event log. A common pattern is to drop bad rows into a quarantine table so they can be fixed and replayed.</details>
+    <details><summary>How do you promote a Databricks pipeline from dev to prod?</summary>Keep code and job/pipeline definitions in Git as an asset bundle; CI runs unit tests and validates the bundle; CD deploys with databricks bundle deploy -t staging, runs integration tests, then deploys to prod, where jobs run as a service principal against the prod catalog. Use parameters for catalog and paths, never hard-coded environments, and bind prod catalogs to the prod workspace only.</details>
+    <details><summary>Your Databricks bill doubled. Where do you look?</summary>system.billing.usage joined with job and cluster metadata: find the top SKUs and owners. Typical findings: production jobs on all-purpose clusters, clusters without auto-termination, oversized SQL warehouses that never stop, Photon on Python-heavy jobs, streaming jobs on continuous triggers that could run on availableNow, and jobs reprocessing everything instead of incrementally. Fix with cluster policies, tags, budgets and moving workloads to job or serverless compute.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  // ---------- Unity Catalog access ----------
+  function access(g, action, opts) {
+    // g: {useCatalog, useSchema, selTable, selSchema, selCatalog, selView, modTable, createTable}
+    const checks = [], fix = [];
+    const need = (ok, txt, grant, err) => { checks.push({ ok, txt, err }); if (!ok && grant) fix.push(grant); return ok; };
+    need(g.useCatalog, 'USE CATALOG on main (required to see anything inside it)', 'GRANT USE CATALOG ON CATALOG main TO `analysts`;', 'User does not have USE CATALOG on Catalog main');
+    need(g.useSchema, 'USE SCHEMA on main.sales (required to access objects in the schema)', 'GRANT USE SCHEMA ON SCHEMA main.sales TO `analysts`;', 'User does not have USE SCHEMA on Schema main.sales');
+    const inheritedSel = g.selSchema || g.selCatalog;
+    let rows = null, cols = null;
+    if (action === 'select') {
+      need(g.selTable || inheritedSel, 'SELECT on orders' + (g.selTable ? ' (granted on the table)' : inheritedSel ? ' (inherited from the ' + (g.selSchema ? 'schema' : 'catalog') + ')' : ''), 'GRANT SELECT ON TABLE main.sales.orders TO `analysts`;', 'User does not have SELECT on Table main.sales.orders');
+    } else if (action === 'view') {
+      need(g.selView || inheritedSel, 'SELECT on the view v_orders_eu' + (g.selView ? '' : inheritedSel ? ' (inherited)' : ''), 'GRANT SELECT ON VIEW main.sales.v_orders_eu TO `analysts`;', 'User does not have SELECT on View main.sales.v_orders_eu');
+      need(opts.viewOwnerCanRead, 'The view owner (data_eng) can SELECT orders: views run with the owner’s rights on underlying tables', 'GRANT SELECT ON TABLE main.sales.orders TO `data_eng`;  -- the view owner', 'The view owner data_eng does not have SELECT on Table main.sales.orders');
+      checks.push({ ok: true, txt: 'The analyst needs no privilege on orders itself' + (g.selTable || inheritedSel ? ' (they happen to have one anyway)' : '') });
+    } else if (action === 'insert') {
+      need(g.modTable || false, 'MODIFY on orders', 'GRANT MODIFY ON TABLE main.sales.orders TO `analysts`;', 'User does not have MODIFY on Table main.sales.orders');
+    } else if (action === 'create') {
+      need(g.createTable, 'CREATE TABLE on schema main.sales', 'GRANT CREATE TABLE ON SCHEMA main.sales TO `analysts`;', 'User does not have CREATE TABLE on Schema main.sales');
+      need(g.selTable || inheritedSel, 'SELECT on orders (the AS SELECT source)', 'GRANT SELECT ON TABLE main.sales.orders TO `analysts`;', 'User does not have SELECT on Table main.sales.orders');
+    }
+    const allowed = checks.every(c => c.ok);
+    if (allowed && (action === 'select' || action === 'create')) { rows = opts.rowFilter ? 'EU rows only (3.1 M of 12 M)' : 'all 12 M rows'; cols = opts.colMask ? 'email shown as ****@****' : 'all columns in clear text'; }
+    if (allowed && action === 'view') { rows = 'EU rows (the view’s WHERE clause)' + (opts.rowFilter ? '; the row filter also applies' : ''); cols = opts.colMask ? 'email masked (masks apply through views)' : 'all columns of the view'; }
+    if (allowed && action === 'insert' && opts.rowFilter) rows = 'insert allowed; the row filter only affects reads';
+    return { allowed, checks, fix, rows, cols };
+  }
+  const ucIds = { useCatalog: 'uc-uc', useSchema: 'uc-us', selTable: 'uc-st', selSchema: 'uc-ss', selCatalog: 'uc-sc', selView: 'uc-sv', modTable: 'uc-mt', createTable: 'uc-ct' };
+  function renderUC() {
+    const g = {}; Object.entries(ucIds).forEach(([k, id]) => { g[k] = $(id).checked; });
+    const a = $('uc-a').value, opts = { viewOwnerCanRead: $('uc-vo').checked, rowFilter: $('uc-rf').checked, colMask: $('uc-cm').checked };
+    const r = access(g, a, opts);
+    const err = 'PERMISSION_DENIED: ' + ((r.checks.find(c => !c.ok) || {}).err || '');
+    $('uc-verdict').className = 'verdict' + (r.allowed ? '' : ' no');
+    $('uc-verdict').innerHTML = '<h3>' + (r.allowed ? '✓ Allowed' : '✗ Denied') + '</h3><ul>' + r.checks.map(c => '<li class="' + (c.ok ? 'ok' : 'miss') + '">' + c.txt + '</li>').join('') + '</ul>' +
+      (r.rows ? '<p style="margin:6px 0 0;font-size:.86rem"><b>Rows:</b> ' + r.rows + (r.cols ? ' · <b>Columns:</b> ' + r.cols : '') + '</p>' : '') +
+      (!r.allowed ? '<p style="margin:6px 0 0;font-size:.82rem;font-family:Consolas,monospace">' + err + '</p>' : '');
+    $('uc-code').textContent = r.fix.length ? '-- minimal grants to make this work\n' + r.fix.join('\n') : '-- no grants missing' + (g.selCatalog ? '\n-- note: SELECT on the whole catalog is broad; prefer schema-level grants' : '');
+    return r;
+  }
+  Object.values(ucIds).concat(['uc-vo', 'uc-rf', 'uc-cm', 'uc-a']).forEach(id => { $(id).onchange = renderUC; });
+  renderUC();
+
+  // ---------- expectations ----------
+  const RECS = [
+    { id: 1001, amount: 120, date: '2026-12-08', country: 'NL' },
+    { id: 1002, amount: 75.5, date: '2026-12-08', country: 'DE' },
+    { id: null, amount: 40, date: '2026-12-08', country: 'NL' },
+    { id: 1004, amount: -15, date: '2026-12-08', country: 'FR' },
+    { id: 1005, amount: 220, date: '2027-01-08', country: 'BE' },
+    { id: 1006, amount: 99, date: '2026-12-07', country: 'XX' },
+    { id: 1007, amount: 310, date: '2026-12-07', country: 'NL' },
+    { id: null, amount: 0, date: '2026-12-07', country: 'DE' },
+    { id: 1009, amount: 18, date: '2026-12-06', country: 'NL' },
+    { id: 1010, amount: 64, date: '2026-12-06', country: 'FR' }
+  ];
+  const TODAY = '2026-12-09';
+  const RULES = [
+    { name: 'valid_id', test: r => r.id !== null, col: 'id' },
+    { name: 'positive_amount', test: r => r.amount > 0, col: 'amount' },
+    { name: 'valid_date', test: r => r.date <= TODAY, col: 'date' },
+    { name: 'valid_country', test: r => ['NL', 'DE', 'FR', 'BE'].includes(r.country), col: 'country' }
+  ];
+  function dlt(actions, quarantine) {
+    const metrics = RULES.map((rule, i) => ({ name: rule.name, action: actions[i], failed: 0 }));
+    let failRule = null;
+    const out = RECS.map(r => {
+      const viol = [];
+      RULES.forEach((rule, i) => { if (actions[i] !== 'off' && !rule.test(r)) { viol.push(i); metrics[i].failed++; if (actions[i] === 'fail' && !failRule) failRule = rule.name; } });
+      const dropped = viol.some(i => actions[i] === 'drop');
+      return { r, viol, dropped };
+    });
+    const written = failRule ? 0 : out.filter(o => !o.dropped).length;
+    const dropped = failRule ? 0 : out.filter(o => o.dropped).length;
+    const flaggedKept = failRule ? 0 : out.filter(o => !o.dropped && o.viol.length).length;
+    const undetected = out.filter(o => !o.dropped && RULES.some(rule => !rule.test(o.r)) && !o.viol.length).length;
+    return { out, metrics, failRule, written, dropped, flaggedKept, quarantined: quarantine && !failRule ? dropped : 0, undetected };
+  }
+  function renderDLT() {
+    const actions = [1, 2, 3, 4].map(i => $('ex-' + i).value), q = $('ex-q').checked;
+    const r = dlt(actions, q);
+    $('ex-kpis').innerHTML = [
+      ['Update status', r.failRule ? 'FAILED' : 'COMPLETED', r.failRule ? 'bad' : 'good', r.failRule ? 'expectation ' + r.failRule + ' violated' : ''],
+      ['Rows written to silver', r.written, '', 'of ' + RECS.length],
+      ['Rows dropped', r.dropped, r.dropped && !q ? 'meh' : 'good', q ? r.quarantined + ' kept in quarantine' : 'gone unless quarantined'],
+      ['Bad rows written', r.failRule ? 0 : r.out.filter(o => !o.dropped && RULES.some(rule => !rule.test(o.r))).length, r.undetected ? 'bad' : r.flaggedKept ? 'meh' : 'good', r.flaggedKept + ' flagged by warn rules, ' + r.undetected + ' not checked at all']].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('ex-table').innerHTML = '<table class="recs"><tr><th>order_id</th><th>amount</th><th>order_date</th><th>country</th><th>Violations</th></tr>' + r.out.map(o => {
+      const bad = RULES.map(rule => !rule.test(o.r));
+      return '<tr class="' + (!r.failRule && o.dropped ? 'dropped' + (q ? ' quar' : '') : '') + '"><td' + (bad[0] ? ' class="bad"' : '') + '>' + (o.r.id === null ? 'NULL' : o.r.id) + '</td><td' + (bad[1] ? ' class="bad"' : '') + '>' + o.r.amount + '</td><td' + (bad[2] ? ' class="bad"' : '') + '>' + o.r.date + '</td><td' + (bad[3] ? ' class="bad"' : '') + '>' + o.r.country + '</td><td>' + (o.viol.map(i => RULES[i].name + ' (' + actions[i] + ')').join(', ') || (bad.some(Boolean) ? '<i>bad but no rule checks it</i>' : '')) + '</td></tr>';
+    }).join('') + '</table>';
+    const n = [];
+    if (r.failRule) n.push('expect_or_fail stops the whole update: nothing from this batch is committed and the pipeline needs attention. Use it for invariants where bad data must never pass (keys, contractual fields).');
+    if (r.undetected) n.push(r.undetected + ' bad row' + (r.undetected > 1 ? 's slip' : ' slips') + ' through because no expectation checks that column.');
+    if (!r.failRule && r.dropped && !q) n.push('Dropped rows are only counted in the event log; the data is lost for this table. A quarantine table (the inverse of the drop rules) keeps them for repair and replay.');
+    if (q && !r.failRule) n.push('Quarantine pattern: a second table reads the same source with the negated conditions, so every row ends up in exactly one place.');
+    n.push('Event log metrics: ' + r.metrics.filter(m => m.action !== 'off').map(m => m.name + ' ' + m.failed + ' failed (' + m.action + ')').join(', ') + '.');
+    $('ex-note').innerHTML = n.join(' ');
+    return r;
+  }
+  [1, 2, 3, 4].forEach(i => { $('ex-' + i).onchange = renderDLT; });
+  $('ex-q').onchange = renderDLT;
+  renderDLT();
+
+  window.__dbxSim = { access, dlt, RECS };
+})();
+</script>
+</body>
+</html>

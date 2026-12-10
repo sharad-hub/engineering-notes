@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dremio &amp; the Semantic Layer: Lakehouse Query Engine, Reflections, Virtual Datasets, Arrow Flight, Nessie Branches, Federation</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0f766e; --c-soft: #ccfbf1; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #042f2e; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: flex-start; gap: 6px; color: var(--text); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .form h4 { grid-column: 1 / -1; margin: 6px 0 0; font-size: .88rem; }
+  .form small { color: var(--muted); display: block; font-size: .74rem; }
+  .form label.ck span { display: block; }
+  .verdict { border: 2px solid var(--c); border-radius: 12px; padding: 10px 14px; margin: 10px 0; background: var(--c-soft); }
+  .verdict h3 { margin: 0 0 4px; font-size: 1.05rem; }
+  .verdict ul { margin: 4px 0 0; padding-left: 20px; font-size: .86rem; }
+  .verdict li.ok::marker { content: '✓ '; color: var(--ok); } .verdict li.no::marker { content: '✗ '; color: var(--bad); }
+  .code { font: .84rem/1.5 Consolas, monospace; background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 8px 12px; margin: 8px 0; white-space: pre; overflow-x: auto; }
+  .graph { font: .8rem/1.6 Consolas, monospace; background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 8px 12px; white-space: pre; overflow-x: auto; }
+  .graph .main { color: #93c5fd; } .graph .etl { color: #fdba74; } .graph .bad { color: #fca5a5; } .graph .ok { color: #86efac; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .layers { display: grid; gap: 6px; margin: 10px 0; font-size: .84rem; }
+  .layers div { border: 1px solid var(--border); border-left: 5px solid var(--c); border-radius: 8px; padding: 6px 10px; background: var(--bg); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#0f766e">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Dremio / Iceberg topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔭 Dremio &amp; the semantic layer</h1>
+    <p>Part 12 of the Data Engineering series. What a lakehouse query engine does, Dremio’s architecture (coordinators, executors, Arrow, the columnar cloud cache), the semantic layer of virtual datasets, reflections (raw and aggregate) and how the optimizer substitutes them, refresh and staleness, Arrow Flight for BI and Python clients, federation, and Nessie / catalog branches for git-style data changes. With a reflection matching simulator and a branch-and-merge simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#engine">1. A lakehouse query engine</a>
+    <a href="#arch">2. Architecture</a>
+    <a href="#semantic">3. The semantic layer</a>
+    <a href="#reflections">4. Reflections</a>
+    <a href="#sim">5. Reflection matching simulator ▶</a>
+    <a href="#flight">6. Arrow Flight &amp; federation</a>
+    <a href="#nessie">7. Branches with Nessie</a>
+    <a href="#branch">8. Branch &amp; merge simulator ▶</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="engine">
+    <h2>1. A lakehouse query engine</h2>
+    <ul>
+      <li>Dremio is a SQL engine that queries data <b>where it lives</b>: Iceberg and Parquet on object storage, plus relational databases and other sources, without first copying everything into a warehouse.</li>
+      <li>It targets <b>BI and self-service analytics</b> on the lake: interactive dashboard latency, a governed semantic layer, and high concurrency, while keeping data in open formats.</li>
+      <li>Comparable engines: Trino / Starburst, Databricks SQL, Snowflake on external Iceberg tables, Athena, Synapse serverless SQL / Fabric SQL endpoint. Dremio’s distinguishing features are reflections and its semantic layer.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="arch">
+    <h2>2. Architecture</h2>
+    <ul>
+      <li><b>Coordinators</b> parse, plan and optimize queries (Apache Calcite based cost optimizer), manage metadata and the catalog; <b>executors</b> run query fragments in parallel. Executors are grouped into <b>engines</b> that scale independently per workload (BI, ETL, data science) and can scale to zero.</li>
+      <li>Execution is columnar in memory using <b>Apache Arrow</b> (which Dremio co-created), with vectorized operators and Gandiva-compiled expressions.</li>
+      <li><b>Columnar Cloud Cache (C3)</b> caches hot parts of Parquet files from object storage on executor NVMe, hiding S3/ADLS latency.</li>
+      <li>Metadata: Iceberg metadata gives file lists and statistics quickly; for other sources Dremio collects and refreshes metadata on a schedule.</li>
+      <li>Deployment: Dremio Cloud (SaaS) or self-managed on Kubernetes; its built-in Iceberg catalog (based on Apache Polaris) serves tables to other engines through the Iceberg REST protocol.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="semantic">
+    <h2>3. The semantic layer</h2>
+    <div class="layers">
+      <div><b>Sources</b>: lake.sales (Iceberg), lake.customers (Iceberg), postgres.products (federated)</div>
+      <div><b>Staging / preparation views</b>: clean types, filter bad rows, join reference data: <code>staging.sales_clean</code></div>
+      <div><b>Business views</b>: definitions of metrics and entities everyone shares: <code>business.revenue_daily</code>, <code>business.customer_360</code></div>
+      <div><b>Application / team views</b>: what a dashboard or team needs, with row and column policies</div>
+    </div>
+<pre>CREATE VIEW staging.sales_clean AS
+SELECT s.order_id, s.order_ts, CAST(s.order_ts AS DATE) AS order_date, s.customer_id,
+       s.region, p.category, s.amount
+FROM lake.sales s JOIN postgres.products p ON s.product_id = p.product_id
+WHERE s.amount &gt; 0;
+
+CREATE VIEW business.revenue_monthly AS
+SELECT region, category, DATE_TRUNC('MONTH', order_date) AS order_month, SUM(amount) AS revenue
+FROM staging.sales_clean GROUP BY 1, 2, 3;</pre>
+    <ul>
+      <li><b>Virtual datasets</b> (views) store no data: one place to define “revenue” or “active customer”, reused by every tool, instead of copies in each BI model.</li>
+      <li>Governance: grants on spaces/folders/views, row-access and column-masking policies, wiki and tags for discovery, lineage between views and sources.</li>
+      <li>Analysts query business views; how fast those are is a physical concern solved separately by reflections, so the logical model stays clean.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="reflections">
+    <h2>4. Reflections</h2>
+    <ul>
+      <li>A <b>reflection</b> is a physically optimized copy of a dataset, stored as Iceberg/Parquet in Dremio’s storage, that the optimizer can use <b>transparently</b>: users keep querying the view; the planner substitutes the reflection when it can answer the query.</li>
+      <li><b>Raw reflections</b> keep row-level data with selected columns, partitioning and sort order: they speed up detail queries, expensive joins and federated sources (no more round trips to Postgres).</li>
+      <li><b>Aggregate reflections</b> pre-aggregate by chosen dimensions and measures (sum, count, min, max, approximate distinct count). Queries grouping by a subset of those dimensions, or a coarser grain (day → month), roll up from them.</li>
+      <li><b>Matching</b>: the optimizer rewrites the query plan and checks whether a reflection covers every column, filter, grouping and measure, then picks the cheapest candidate. A reflection on a lower view also accelerates every view built on top of it.</li>
+      <li><b>Refresh</b>: full or incremental (append-only or Iceberg snapshot based), on a schedule or triggered; <b>expiration / grace period</b> stops stale reflections from being used. Live reflections on Iceberg refresh when the table changes. Autonomous reflections let Dremio create and drop them from query history.</li>
+      <li>Costs: storage and refresh compute; too many overlapping reflections waste both. Start from slow, frequent queries in the job history.</li>
+    </ul>
+<pre>ALTER VIEW staging.sales_clean CREATE AGGREGATE REFLECTION agg_region_cat_month
+  USING DIMENSIONS (region, category, order_month) MEASURES (amount (SUM, COUNT));
+ALTER VIEW staging.sales_clean CREATE RAW REFLECTION raw_sales
+  USING DISPLAY (order_date, customer_id, region, category, amount)
+  PARTITION BY (month(order_date)) LOCALSORT BY (customer_id);</pre>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="sim">
+    <h2>5. Reflection matching simulator ▶</h2>
+    <p class="lead">Enable reflections on <code>staging.sales_clean</code> (2 billion rows over two years, joined with a Postgres products table) and run typical dashboard queries. See which reflection the optimizer picks, why others don’t match, and the rows scanned.</p>
+    <div class="form">
+      <h4>Reflections on staging.sales_clean</h4>
+      <label class="ck"><input type="checkbox" id="rf-raw" checked><span>Raw: order_date, customer_id, region, category, amount<small>partitioned by month, sorted by customer_id · 2 B rows</small></span></label>
+      <label class="ck"><input type="checkbox" id="rf-agg1" checked><span>Aggregate A: dims region, category, order_month<small>measures SUM / COUNT(amount), APPROX_COUNT_DISTINCT(customer_id) · 2,400 rows</small></span></label>
+      <label class="ck"><input type="checkbox" id="rf-agg2"><span>Aggregate B: dims region, order_date<small>measures SUM / COUNT(amount) · 3,650 rows</small></span></label>
+      <label class="ck"><input type="checkbox" id="rf-stale"><span>Reflections expired (last refresh beyond the grace period)</span></label>
+      <label><span>Query</span><select id="rf-q"></select></label>
+    </div>
+    <div class="code" id="rf-sql"></div>
+    <div class="verdict" id="rf-verdict"></div>
+    <div class="kpis" id="rf-kpis"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="flight">
+    <h2>6. Arrow Flight &amp; federation</h2>
+    <ul>
+      <li><b>Arrow Flight</b> (and Flight SQL) streams query results as Arrow record batches over gRPC, in parallel streams, without row-by-row ODBC/JDBC serialization: often 10× or more faster for large result sets into Python, Spark or BI tools.</li>
+<li><pre style="margin:4px 0">from pyarrow import flight
+client = flight.FlightClient("grpc+tls://data.dremio.cloud:443")
+options = flight.FlightCallOptions(headers=[(b"authorization", b"Bearer " + token)])
+info = client.get_flight_info(flight.FlightDescriptor.for_command("SELECT * FROM business.revenue_monthly"), options)
+table = client.do_get(info.endpoints[0].ticket, options).read_all()   <span class="kw"># a pyarrow.Table, zero-copy to pandas/Polars</span></pre></li>
+      <li><b>Federation</b>: sources such as PostgreSQL, SQL Server, Oracle, MongoDB, Snowflake, Redshift, Elasticsearch, Hive/Glue and other Dremio clusters. Dremio pushes filters, projections and aggregations down to the source where possible.</li>
+      <li>Federation is great for exploration and small reference tables; for heavy joins against operational databases, add a raw reflection (or ingest into Iceberg) so dashboards don’t hammer the production database.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="nessie">
+    <h2>7. Branches with Nessie</h2>
+    <ul>
+      <li><b>Project Nessie</b> is a transactional catalog for Iceberg with git-like semantics: <b>commits</b> across many tables, <b>branches</b>, <b>tags</b> and <b>merges</b>. Dremio’s catalog provides the same branching on its Iceberg tables.</li>
+      <li><b>Write-audit-publish</b>: an ETL job writes to branch <code>etl_2026_12_09</code>, runs data quality checks there, then merges into <code>main</code>. Consumers on main see all tables change together, or not at all.</li>
+      <li><b>Multi-table atomicity</b>: plain Iceberg commits are per table; a Nessie merge publishes changes to fact and dimension tables in one step, so dashboards never see a new fact table with an old dimension.</li>
+      <li>Tags pin reproducible states (month-end close, ML training sets); branches also give isolated sandboxes for experiments without copying data.</li>
+    </ul>
+<pre>CREATE BRANCH etl_2026_12_09 IN lakehouse;
+USE BRANCH etl_2026_12_09 IN lakehouse;
+INSERT INTO lakehouse.sales SELECT * FROM staging_new_sales;
+MERGE INTO lakehouse.customers c USING customer_updates u ON c.id = u.id WHEN MATCHED THEN UPDATE SET *;
+-- run checks on the branch ...
+MERGE BRANCH etl_2026_12_09 INTO main IN lakehouse;
+CREATE TAG month_end_2026_11 AT BRANCH main IN lakehouse;</pre>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="branch">
+    <h2>8. Branch &amp; merge simulator ▶</h2>
+    <p class="lead">A nightly job loads sales and customers on a branch. Step through it and watch what dashboards reading <code>main</code> see.</p>
+    <div class="form">
+      <label><span>Step <b id="nb-sv"></b></span><input type="range" id="nb-s" min="0" max="5" step="1" value="5"></label>
+      <label><span>Approach</span><select id="nb-a"><option value="branch" selected>Branch, validate, merge</option><option value="direct">Write directly to main</option></select></label>
+      <label class="ck"><input type="checkbox" id="nb-bad"> Tonight’s customer file is broken (validation fails)</label>
+      <label class="ck"><input type="checkbox" id="nb-conf"> Someone also commits to sales on main during the run</label>
+    </div>
+    <div class="graph" id="nb-graph"></div>
+    <div class="kpis" id="nb-kpis"></div>
+    <div class="callout info" id="nb-note"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>What is a Dremio reflection and how is it different from a materialized view?</summary>A reflection is an optimized physical copy (raw or aggregate) of a dataset that the optimizer uses transparently: users query the original view, and the planner substitutes the reflection when it covers the query, including queries on views built on top and roll-ups to coarser grains. A traditional materialized view is usually queried by name or matched only in simple cases. Reflections also have refresh policies, incremental refresh on Iceberg, and expiry so stale data isn’t served.</details>
+    <details><summary>Why would an aggregate reflection not be used for a query?</summary>The query needs a dimension or filter column the reflection doesn’t include, a finer grain than its dimensions (day when it has month), a measure it doesn’t store (exact COUNT DISTINCT when it only has an approximate one, or AVG without SUM and COUNT), the reflection is expired or still refreshing, or another reflection is cheaper. The job profile’s Acceleration tab lists considered, matched and chosen reflections.</details>
+    <details><summary>How do you design a semantic layer?</summary>Layers of views: sources untouched, a preparation layer that standardizes types and cleans data, a business layer with shared entity and metric definitions, and application layers per team or dashboard with access policies. Keep logic in views, keep performance in reflections, document with wiki and tags, and control access at the folder and view level.</details>
+    <details><summary>How does Nessie enable write-audit-publish?</summary>The pipeline creates a branch, writes all changed tables there as Iceberg commits, runs validations against the branch, and merges into main only if they pass. Readers on main never see partial or bad data, and a merge publishes all tables atomically. A failed run is discarded by dropping the branch, with no cleanup in main.</details>
+    <details><summary>When would you choose Dremio over Databricks SQL or Snowflake?</summary>When data must stay in open Iceberg tables on your own storage and be shared across engines, when you need BI acceleration and a semantic layer over the lake and federated sources without copying into a warehouse, and when self-service SQL for many analysts is the main workload. Databricks fits better for Spark-heavy engineering and ML on Delta; Snowflake for a fully managed warehouse with its own storage and ecosystem.</details>
+    <details><summary>Dashboards on the lake are slow. What do you check?</summary>The job profile: time in planning vs reading vs execution. Common fixes: compact small files and expire snapshots on the Iceberg tables, partition and sort them for the dashboard filters, add aggregate reflections for common group-bys and raw reflections for heavy joins or federated sources, make sure reflections are fresh and actually matched, size the engine for concurrency, and enable C3 caching.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const TOTAL = 2e9;               // rows in sales_clean (two years)
+  const GRAIN = { order_date: 0, order_month: 1, order_year: 2 };
+  const REFL = {
+    raw: { name: 'Raw reflection', type: 'raw', cols: ['order_date', 'order_month', 'order_year', 'customer_id', 'region', 'category', 'amount'], rows: TOTAL },
+    agg1: { name: 'Aggregate A (region, category, month)', type: 'agg', dims: ['region', 'category', 'order_month'], measures: ['sum', 'count', 'approx_distinct'], rows: 2400 },
+    agg2: { name: 'Aggregate B (region, day)', type: 'agg', dims: ['region', 'order_date'], measures: ['sum', 'count'], rows: 3650 }
+  };
+  const QUERIES = [
+    { id: 'q1', label: 'Revenue by region and month, 2026', sql: 'SELECT region, DATE_TRUNC(\'MONTH\', order_date) AS m, SUM(amount)\nFROM staging.sales_clean WHERE order_date >= \'2026-01-01\'\nGROUP BY 1, 2', agg: true, dims: ['region', 'order_month'], filters: ['order_date'], measures: ['sum'], frac: 0.5, filterGrain: 'order_year' },
+    { id: 'q2', label: 'Revenue by category per month, EU only', sql: 'SELECT category, DATE_TRUNC(\'MONTH\', order_date), SUM(amount)\nFROM staging.sales_clean WHERE region = \'EU\'\nGROUP BY 1, 2', agg: true, dims: ['category', 'order_month'], filters: ['region'], measures: ['sum'], frac: 0.3 },
+    { id: 'q3', label: 'Daily revenue by region, last 30 days', sql: 'SELECT region, order_date, SUM(amount), COUNT(*)\nFROM staging.sales_clean WHERE order_date >= CURRENT_DATE - 30\nGROUP BY 1, 2', agg: true, dims: ['region', 'order_date'], filters: ['order_date'], measures: ['sum', 'count'], frac: 30 / 730, filterGrain: 'order_date' },
+    { id: 'q4', label: 'Exact distinct customers by region per month', sql: 'SELECT region, DATE_TRUNC(\'MONTH\', order_date), COUNT(DISTINCT customer_id)\nFROM staging.sales_clean GROUP BY 1, 2', agg: true, dims: ['region', 'order_month'], filters: [], measures: ['exact_distinct'], frac: 1 },
+    { id: 'q5', label: 'Approximate distinct customers by region per month', sql: 'SELECT region, DATE_TRUNC(\'MONTH\', order_date), APPROX_COUNT_DISTINCT(customer_id)\nFROM staging.sales_clean GROUP BY 1, 2', agg: true, dims: ['region', 'order_month'], filters: [], measures: ['approx_distinct'], frac: 1 },
+    { id: 'q6', label: 'Orders of one customer last week (detail)', sql: 'SELECT order_date, category, amount\nFROM staging.sales_clean\nWHERE customer_id = 123456 AND order_date >= CURRENT_DATE - 7', agg: false, dims: [], cols: ['order_date', 'category', 'amount', 'customer_id'], filters: ['customer_id', 'order_date'], measures: [], frac: 7 / 730, sorted: true },
+    { id: 'q7', label: 'Revenue by product brand (column not in any reflection)', sql: 'SELECT p.brand, SUM(s.amount)\nFROM lake.sales s JOIN postgres.products p USING (product_id)\nGROUP BY 1', agg: true, dims: ['brand'], filters: [], measures: ['sum'], frac: 1 }
+  ];
+  const derivable = (have, need) => have === need || (GRAIN[have] !== undefined && GRAIN[need] !== undefined && GRAIN[have] <= GRAIN[need]);
+  function match(q, enabled, stale) {
+    const cands = [];
+    Object.entries(REFL).forEach(([k, r]) => {
+      if (!enabled[k]) return;
+      const reasons = [];
+      let ok = true, rows = 0;
+      if (stale) { ok = false; reasons.push('expired: refresh is beyond the grace period'); }
+      if (r.type === 'raw') {
+        const need = (q.agg ? q.dims : q.cols).concat(q.filters).filter(c => c !== 'order_year');
+        const miss = need.filter(c => !r.cols.includes(c));
+        if (miss.length) { ok = false; reasons.push('missing column ' + miss.join(', ')); }
+        if (q.measures.includes('approx_distinct') || q.measures.includes('exact_distinct')) { if (!r.cols.includes('customer_id')) { ok = false; reasons.push('no customer_id'); } }
+        rows = TOTAL * (q.filters.includes('order_date') ? Math.max(q.frac, 1 / 24) : q.filters.includes('region') ? 1 : 1);
+        if (q.sorted && q.filters.includes('customer_id')) rows = rows / 200;   // sort + row-group stats on customer_id
+      } else {
+        if (!q.agg) { ok = false; reasons.push('detail query: an aggregate can’t return individual rows'); }
+        const needDims = q.dims.concat(q.filters).map(c => c === 'order_date' && q.filterGrain && !q.dims.includes('order_date') ? q.filterGrain : c);
+        const miss = [...new Set(needDims.filter(c => !r.dims.some(d => derivable(d, c))))];
+        if (miss.length && q.agg) { ok = false; reasons.push('dimension ' + miss.join(', ') + ' not in the reflection' + (miss.some(c => c === 'order_date') && r.dims.includes('order_month') ? ' (it stores months, the query needs days)' : '')); }
+        const missM = q.measures.filter(m => !r.measures.includes(m));
+        if (missM.length && q.agg) { ok = false; reasons.push(missM.includes('exact_distinct') ? 'exact COUNT DISTINCT can’t be rolled up from aggregated rows' : 'measure ' + missM.join(', ') + ' not stored'); }
+        rows = r.rows * (q.filters.includes('order_date') ? Math.max(q.frac, 0.02) : 1);
+      }
+      if (ok) reasons.push('covers every column, filter, grouping and measure');
+      cands.push({ k, name: r.name, ok, rows: Math.max(1, Math.round(rows)), reasons });
+    });
+    const usable = cands.filter(c => c.ok).sort((a, b) => a.rows - b.rows);
+    const chosen = usable[0] || null;
+    const srcRows = TOTAL * (q.filters.includes('order_date') ? q.frac : 1) * (q.sorted ? 1 / 50 : 1);
+    const rowsScanned = chosen ? chosen.rows : Math.round(srcRows);
+    const seconds = chosen ? 0.15 + rowsScanned / 4e8 : 3 + srcRows / 2e8 + 4;   // source: Iceberg scan + federated Postgres join
+    return { cands, chosen, rowsScanned, seconds };
+  }
+  $('rf-q').innerHTML = QUERIES.map(q => '<option value="' + q.id + '">' + q.label + '</option>').join('');
+  function renderRF() {
+    const q = QUERIES.find(x => x.id === $('rf-q').value) || QUERIES[0];
+    const enabled = { raw: $('rf-raw').checked, agg1: $('rf-agg1').checked, agg2: $('rf-agg2').checked };
+    const r = match(q, enabled, $('rf-stale').checked);
+    $('rf-sql').textContent = q.sql;
+    $('rf-verdict').innerHTML = '<h3>' + (r.chosen ? 'Accelerated by ' + r.chosen.name : 'No reflection used: query runs against the sources') + '</h3><ul>' +
+      (r.cands.length ? r.cands.map(c => '<li class="' + (c.ok ? 'ok' : 'no') + '"><b>' + c.name + '</b>: ' + c.reasons.join('; ') + (c.ok ? ' · ~' + c.rows.toLocaleString() + ' rows' + (r.chosen && c.k === r.chosen.k ? ' · <b>chosen (cheapest)</b>' : ' · not chosen, more expensive') : '') + '</li>').join('') : '<li class="no">no reflections enabled</li>') + '</ul>';
+    const dur = s => s < 1 ? Math.round(s * 1000) + ' ms' : s.toFixed(1) + ' s';
+    $('rf-kpis').innerHTML = [
+      ['Rows scanned', r.rowsScanned >= 1e6 ? (r.rowsScanned / 1e6).toFixed(r.rowsScanned >= 1e8 ? 0 : 1) + ' M' : r.rowsScanned.toLocaleString(), r.rowsScanned > 1e8 ? 'bad' : r.rowsScanned > 1e6 ? 'meh' : 'good', 'of 2,000 M rows in sales_clean'],
+      ['Rough latency', dur(r.seconds), r.seconds > 10 ? 'bad' : r.seconds > 2 ? 'meh' : 'good', r.chosen ? 'reads the reflection' : 'Iceberg scan + Postgres join'],
+      ['Postgres hit', r.chosen ? 'no' : 'yes', r.chosen ? 'good' : 'bad', r.chosen ? 'products join is inside the reflection' : 'federated join against production'],
+      ['Freshness', $('rf-stale').checked ? 'stale' : 'within policy', $('rf-stale').checked ? 'meh' : 'good', $('rf-stale').checked ? 'expired reflections are ignored' : 'refreshed hourly']].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    return r;
+  }
+  ['rf-raw', 'rf-agg1', 'rf-agg2', 'rf-stale', 'rf-q'].forEach(id => { $(id).onchange = renderRF; });
+  renderRF();
+
+  // ---------- Nessie branch & merge ----------
+  const NSTEPS = ['22:00 start', '22:05 load sales', '22:20 load customers', '22:30 validate', '22:35 publish', '07:00 dashboards'];
+  function nessie(step, approach, bad, conflict) {
+    const g = [], events = [];
+    const main = { sales: 'v1', customers: 'v1' };
+    let branch = null, merged = false, failed = false, inconsistent = false, badVisible = false, mergeConflict = false;
+    for (let s = 0; s <= step; s++) {
+      if (s === 0) { if (approach === 'branch') { branch = { sales: 'v1', customers: 'v1' }; events.push('CREATE BRANCH etl FROM main'); } else events.push('Job starts writing to main'); }
+      if (s === 1) {
+        if (approach === 'branch') { branch.sales = 'v2'; events.push('etl: commit sales v2'); } else { main.sales = 'v2'; events.push('main: commit sales v2'); inconsistent = true; }
+        if (conflict) { main.sales = main.sales === 'v2' ? 'v2+x' : 'v1+x'; events.push('main: someone appends a correction to sales'); }
+      }
+      if (s === 2) { if (approach === 'branch') { branch.customers = bad ? 'v2 (broken)' : 'v2'; events.push('etl: commit customers ' + branch.customers); } else { main.customers = bad ? 'v2 (broken)' : 'v2'; inconsistent = false; badVisible = bad; events.push('main: commit customers ' + main.customers); } }
+      if (s === 3) { if (bad) { failed = true; events.push('checks on ' + (approach === 'branch' ? 'etl' : 'main') + ': customers null rate 38% FAILED'); } else events.push('checks: PASSED'); }
+      if (s === 4) {
+        if (approach === 'branch') {
+          if (failed) events.push('DROP BRANCH etl: nothing published, main unchanged');
+          else if (conflict) { mergeConflict = true; events.push('MERGE etl INTO main: rejected, sales changed on both branches. Job recreates the branch from main, reapplies its load and merges'); main.sales = 'v2+x'; main.customers = 'v2'; merged = true; }
+          else { main.sales = 'v2'; main.customers = 'v2'; merged = true; events.push('MERGE etl INTO main: sales v2 and customers v2 published in one commit'); }
+        } else events.push(failed ? 'Too late: broken customers already visible on main since 22:20' : 'Nothing to publish: data has been live since 22:05');
+      }
+      if (s === 5) events.push('Dashboards read main: sales ' + main.sales + ', customers ' + main.customers);
+    }
+    return { main, branch, events, merged, failed, inconsistent: inconsistent && step >= 1 && step < 2, badVisible: approach === 'direct' && bad && step >= 2, mergeConflict };
+  }
+  function renderNB() {
+    const step = +$('nb-s').value, a = $('nb-a').value, bad = $('nb-bad').checked, conf = $('nb-conf').checked;
+    $('nb-sv').textContent = NSTEPS[step];
+    const r = nessie(step, a, bad, conf);
+    let g = '';
+    r.events.forEach((e, i) => { const cls = e.startsWith('etl') || e.startsWith('CREATE') ? 'etl' : e.includes('FAILED') || e.includes('broken') || e.includes('Too late') ? 'bad' : e.includes('PASSED') || e.includes('published') ? 'ok' : 'main'; g += NSTEPS[i].padEnd(20) + '<span class="' + cls + '">' + (cls === 'etl' ? '   ├─ ' : '● ') + e + '</span>\n'; });
+    g += '\nmain:  sales ' + r.main.sales + ' · customers ' + r.main.customers + (r.branch ? '\netl:   sales ' + r.branch.sales + ' · customers ' + r.branch.customers : '');
+    $('nb-graph').innerHTML = g;
+    const consistent = !(a === 'direct' && step === 1) && !r.badVisible;
+    $('nb-kpis').innerHTML = [
+      ['main is consistent', consistent ? 'yes' : 'no', consistent ? 'good' : 'bad', a === 'direct' && step === 1 ? 'new sales, old customers' : ''],
+      ['Bad data on main', r.badVisible ? 'yes' : 'no', r.badVisible ? 'bad' : 'good', r.badVisible ? 'dashboards may already show it' : ''],
+      ['Published', r.merged ? 'yes' : a === 'direct' ? 'continuously' : 'not yet', r.merged ? 'good' : '', ''],
+      ['Rollback needed', a === 'direct' && bad && step >= 3 ? 'yes, per table' : 'no', a === 'direct' && bad && step >= 3 ? 'bad' : 'good', '']].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const n = [];
+    if (a === 'branch') n.push('Readers on main never see the branch until the merge, and the merge publishes both tables together.');
+    if (a === 'branch' && bad && step >= 3) n.push('Validation failed on the branch, so main still has yesterday’s consistent data; fix the file and rerun.');
+    if (a === 'direct' && step >= 1) n.push('Writing straight to main exposes each table as soon as it commits: between 22:05 and 22:20 new sales join old customers.');
+    if (a === 'direct' && bad && step >= 2) n.push('The broken customer file is live before any check runs; you must roll back each table to an earlier snapshot by hand.');
+    if (r.mergeConflict) n.push('Nessie detects that sales changed on both main and the branch since they diverged and rejects the merge rather than silently overwriting someone’s commit. The job reapplies its changes on a fresh branch from the new main (or the conflicting writer coordinates), then merges.');
+    $('nb-note').innerHTML = n.join(' ') || 'Start of the run.';
+    return r;
+  }
+  $('nb-s').oninput = renderNB;
+  ['nb-a', 'nb-bad', 'nb-conf'].forEach(id => { $(id).onchange = renderNB; });
+  renderNB();
+
+  window.__dremioSim = { match, QUERIES, nessie };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,566 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Microservices Observability</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0d9488; --c-soft: #ccfbf1; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #134e4a; } }
+  .wf { border: 1px solid var(--border); border-radius: 12px; background: var(--bg); padding: 8px; margin-top: 8px; }
+  .wf .axis { display: grid; grid-template-columns: 230px 1fr; font-size: .7rem; color: var(--muted); }
+  .wf .axis div:last-child { display: flex; justify-content: space-between; }
+  .span { display: grid; grid-template-columns: 230px 1fr; align-items: center; cursor: pointer; border-radius: 6px; }
+  .span:hover, .span.sel { background: var(--c-soft); }
+  .span .nm { font: 12px Consolas, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 3px 6px; }
+  .span .nm i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }
+  .span .tr { position: relative; height: 20px; }
+  .span .bar { position: absolute; top: 4px; height: 12px; border-radius: 3px; min-width: 2px; }
+  .span .bar.err { outline: 2px solid #dc2626; outline-offset: 1px; }
+  .span .bar.link { opacity: .55; background-image: repeating-linear-gradient(45deg, transparent 0 4px, rgba(255,255,255,.5) 4px 7px); }
+  .span .dur { position: absolute; top: 3px; font: 10.5px Consolas, monospace; color: var(--muted); white-space: nowrap; }
+  .gap { position: absolute; top: 9px; height: 2px; background: repeating-linear-gradient(90deg, #dc2626 0 4px, transparent 4px 7px); }
+  .detail { margin-top: 10px; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--card); font-size: .88rem; }
+  .detail table { font-size: .82rem; }
+  .detail td:first-child { font-family: Consolas, monospace; color: var(--muted); white-space: nowrap; }
+  .ctl { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; margin: 10px 0; font-size: .9rem; }
+  .ctl label { display: inline-flex; gap: 6px; align-items: center; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .budget { height: 22px; border-radius: 99px; background: var(--ok-soft); border: 1px solid var(--border); overflow: hidden; position: relative; }
+  .budget div { height: 100%; background: var(--bad); transition: width .35s; }
+  .budget span { position: absolute; inset: 0; display: grid; place-items: center; font: 700 .8rem Consolas, monospace; }
+  .rules td, .rules th { font-size: .84rem; }
+  .rules tr.fire td { background: var(--bad-soft); }
+  .rules tr.tkt td { background: var(--warn-soft); }
+  pre.kql { background: var(--code-bg); color: var(--code-text); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } .span, .wf .axis { grid-template-columns: 140px 1fr; } }
+</style>
+</head>
+<body style="--accent:#0d9488">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Microservices topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔭 Observability for microservices</h1>
+    <p>Part 8 of the Scaling &amp; Production series. Traces, metrics and logs with OpenTelemetry in .NET, RED and USE dashboards, reading a distributed trace to find the bottleneck, SLOs and error-budget burn alerts, KQL for incident investigation, and keeping telemetry costs under control</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#pillars">1. Signals &amp; what they answer</a>
+    <a href="#red">2. RED, USE &amp; golden signals</a>
+    <a href="#otel">3. OpenTelemetry in .NET</a>
+    <a href="#trace">4. Read the trace ▶</a>
+    <a href="#logs">5. Structured logging</a>
+    <a href="#metrics">6. Metrics &amp; cardinality</a>
+    <a href="#slo">7. SLOs &amp; error budgets ▶</a>
+    <a href="#alerting">8. Alerting that works</a>
+    <a href="#kql">9. KQL for incidents</a>
+    <a href="#cost">10. Sampling &amp; cost</a>
+    <a href="#workflow">11. Investigation workflow</a>
+    <a href="#incidents">12. Real-world incidents</a>
+    <a href="#qa">13. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="pillars">
+    <h2>1. Signals and the questions they answer</h2>
+    <p class="lead"><b>Monitoring</b> tells you <i>that</i> something is wrong (known questions, dashboards, alerts). <b>Observability</b> lets you find out <i>why</i>, including for failure modes nobody predicted, by slicing rich, correlated telemetry.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Signal</th><th>Answers</th><th>Strength</th><th>Weakness</th></tr>
+      <tr><td><b>Metrics</b></td><td>Is it healthy? How much, how fast, how often?</td><td>Cheap, aggregatable, long retention; ideal for alerts and trends</td><td>No per-request detail; high cardinality explodes cost</td></tr>
+      <tr><td><b>Traces</b></td><td>Where did <i>this</i> request spend its time, and where did it fail, across services?</td><td>Causality across hops; finds the bottleneck</td><td>Volume, so you need sampling; only as good as the instrumentation</td></tr>
+      <tr><td><b>Logs</b></td><td>What exactly happened, with which values?</td><td>Rich context, errors and stack traces</td><td>Expensive at volume; useless if unstructured or uncorrelated</td></tr>
+      <tr><td><b>Profiles / dumps</b></td><td>Which code burns CPU or memory?</td><td>Pinpoints hot code and leaks</td><td>Heavier; on demand. See <a href="../01-dotnet-csharp/memory-leaks.html">memory leaks</a></td></tr>
+    </table></div>
+    <div class="callout"><b>The glue is correlation.</b> Every log line carries the <code>TraceId</code>; metrics link to example traces (exemplars); traces link across async hops. Without it you have three separate haystacks.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="red">
+    <h2>2. RED, USE &amp; the golden signals</h2>
+    <div class="two">
+      <div>
+        <h3>RED: for every service and endpoint</h3>
+        <ul>
+          <li><b>Rate</b>: requests/s (and messages/s for consumers)</li>
+          <li><b>Errors</b>: the failed fraction (5xx, exceptions, timeouts; usually not 4xx)</li>
+          <li><b>Duration</b>: latency <b>histograms</b>, so you can read p50/p95/p99</li>
+        </ul>
+        <p>This is what users feel. Build one RED dashboard per service, broken down by route, version and region.</p>
+      </div>
+      <div>
+        <h3>USE: for every resource</h3>
+        <ul>
+          <li><b>Utilization</b>: CPU, memory, connection pool, thread pool, DB DTU/vCore</li>
+          <li><b>Saturation</b>: queue lengths: thread pool queue, pending pods, consumer lag, pool waits</li>
+          <li><b>Errors</b>: OOMKills, connection failures, throttling (429)</li>
+        </ul>
+        <p>This is <i>why</i> RED went bad. Google's four golden signals = latency, traffic, errors and <b>saturation</b>.</p>
+      </div>
+    </div>
+    <div class="callout warn"><b>Common dashboard mistakes:</b> average latency only (hides the tail); CPU but no saturation metrics (thread pool queue, pool waits); no version or deployment markers (you can't correlate with releases); 40 panels nobody reads. Put RED for the service first, with dependencies (their RED as seen by the caller) next to it.</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="otel">
+    <h2>3. OpenTelemetry in .NET</h2>
+<pre class="hl">// Program.cs: one SDK for traces, metrics and logs; export to Azure Monitor and/or OTLP
+builder.Services.AddOpenTelemetry()
+    .ConfigureResource(r =&gt; r.AddService(serviceName: "orders-api", serviceVersion: "4.12.0")
+                             .AddAttributes([new("deployment.environment", "prod"), new("cloud.region", "uksouth")]))
+    .WithTracing(t =&gt; t
+        .AddAspNetCoreInstrumentation(o =&gt; o.Filter = ctx =&gt; !ctx.Request.Path.StartsWithSegments("/healthz"))
+        .AddHttpClientInstrumentation()
+        .AddGrpcClientInstrumentation()
+        .AddSqlClientInstrumentation()          // or EF Core instrumentation
+        .AddSource("Azure.*")                   // Azure SDKs: Service Bus, Cosmos, Storage spans
+        .AddSource(Telemetry.Source.Name))      // our own spans
+    .WithMetrics(m =&gt; m
+        .AddAspNetCoreInstrumentation()         // http.server.request.duration (histogram)
+        .AddHttpClientInstrumentation()
+        .AddRuntimeInstrumentation()            // GC, thread pool, exceptions
+        .AddMeter(Telemetry.Meter.Name))
+    .UseAzureMonitor();                         // Azure.Monitor.OpenTelemetry.AspNetCore (or .UseOtlpExporter())
+
+// Custom spans and metrics
+public static class Telemetry
+{
+    public static readonly ActivitySource Source = new("Shop.Orders");
+    public static readonly Meter Meter = new("Shop.Orders");
+    public static readonly Counter&lt;long&gt; OrdersPlaced = Meter.CreateCounter&lt;long&gt;("orders.placed");
+    public static readonly Histogram&lt;double&gt; CheckoutValue = Meter.CreateHistogram&lt;double&gt;("orders.value", unit: "GBP");
+}
+
+public async Task&lt;Order&gt; PlaceAsync(Cart cart, CancellationToken ct)
+{
+    using var activity = Telemetry.Source.StartActivity("PlaceOrder");
+    activity?.SetTag("order.lines", cart.Lines.Count);           // low-cardinality attributes on spans are fine
+    activity?.SetTag("tenant.id", cart.TenantId);                // high cardinality OK on spans, NOT on metrics
+    try
+    {
+        var order = await DoPlaceAsync(cart, ct);
+        Telemetry.OrdersPlaced.Add(1, new KeyValuePair&lt;string, object?&gt;("payment.method", order.PaymentMethod));
+        return order;
+    }
+    catch (Exception ex)
+    {
+        activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+        activity?.AddException(ex);
+        throw;
+    }
+}</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Concept</th><th>What to know</th></tr>
+      <tr><td>Context propagation</td><td>W3C <code>traceparent</code>/<code>tracestate</code> headers over HTTP and gRPC, automatically. Azure SDKs put it into message properties (<code>Diagnostic-Id</code>), so consumer spans <b>link</b> to producer spans.</td></tr>
+      <tr><td>Baggage</td><td>Key-values propagated to all downstream calls (e.g. tenant id). Keep it small; it's sent on every request and visible to every hop.</td></tr>
+      <tr><td>Semantic conventions</td><td>Standard attribute names (<code>http.route</code>, <code>db.system</code>, <code>messaging.destination.name</code>) make tools and queries work across services and languages.</td></tr>
+      <tr><td>Collector</td><td>An OpenTelemetry Collector (on AKS: DaemonSet or gateway) decouples apps from backends: batching, retries, tail sampling, PII scrubbing, routing to several backends.</td></tr>
+      <tr><td>.NET Aspire dashboard</td><td>Local OTLP viewer for traces, metrics and logs: great for development and demos.</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="trace">
+    <h2>4. Read the trace ▶</h2>
+    <p class="lead">Checkout p99 jumped. Here's an exemplar trace for each suspected cause. Click any span to see its attributes, then try to name the bottleneck before reading the diagnosis.</p>
+    <div class="tabs" id="t-sc">
+      <button class="on" data-s="normal">Healthy baseline</button>
+      <button data-s="n1">Slow: case A</button>
+      <button data-s="retry">Slow: case B</button>
+      <button data-s="lock">Slow: case C</button>
+      <button data-s="starve">Slow: case D</button>
+    </div>
+    <div class="wf" id="t-wf"></div>
+    <div class="detail" id="t-detail">Click a span.</div>
+    <div class="row"><button class="btn sec" id="t-reveal">🔍 Reveal diagnosis</button></div>
+    <div class="callout info" id="t-diag" hidden></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="logs">
+    <h2>5. Structured logging that helps at 3 a.m.</h2>
+    <div class="two">
+<pre class="hl">// ✅ Message template: properties stay queryable (customDimensions in App Insights)
+logger.LogInformation("Order {OrderId} placed for {CustomerId} total {Total}", order.Id, order.CustomerId, order.Total);
+
+// ❌ Interpolation: one unique string per call, nothing queryable, allocates even when the level is disabled
+logger.LogInformation($"Order {order.Id} placed for {order.CustomerId}");
+
+// ✅ Scopes: attach context to every log inside the block
+using (logger.BeginScope(new Dictionary&lt;string, object&gt; { ["TenantId"] = tenant.Id, ["SagaId"] = sagaId }))
+{
+    await ProcessAsync(ct);
+}
+
+// ✅ Hot paths: source-generated, zero-allocation logging
+public static partial class Log
+{
+    [LoggerMessage(EventId = 1001, Level = LogLevel.Warning, Message = "Payment retry {Attempt} for order {OrderId}")]
+    public static partial void PaymentRetry(ILogger logger, int attempt, long orderId);
+}</pre>
+      <ul>
+        <li>Logs are <b>events with fields</b>, not prose. JSON output in containers; App Insights and OTel keep template properties as dimensions.</li>
+        <li><b>TraceId and SpanId on every line</b> (automatic with OTel logging): jump from a trace to its logs and back.</li>
+        <li>Levels: <b>Error</b> = needs attention; Warning = degraded but handled (retry, fallback); Information = business events; Debug and Trace off in production (enable dynamically per category when needed).</li>
+        <li><b>Never log</b> secrets, tokens, full card numbers or unnecessary PII; use redaction (<code>Microsoft.Extensions.Compliance.Redaction</code>).</li>
+        <li>Don't log and rethrow at every layer (the same exception logged 5 times). Log once, at the boundary that handles it.</li>
+        <li>Log volume is money: one Information log per request at 5k req/s is about 430M lines a day.</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="metrics">
+    <h2>6. Metrics, histograms &amp; the cardinality trap</h2>
+    <div class="two">
+      <div>
+        <div class="tablewrap"><table>
+          <tr><th>Instrument</th><th>Use for</th></tr>
+          <tr><td>Counter</td><td>Things that only go up: requests, orders, errors</td></tr>
+          <tr><td>UpDownCounter</td><td>Things that go up and down: active connections, queue items in process</td></tr>
+          <tr><td>Histogram</td><td><b>Latency</b> and sizes: gives percentiles and heatmaps. Never average latencies.</td></tr>
+          <tr><td>Observable gauge</td><td>Sampled values: pool size, cache entries, backlog</td></tr>
+        </table></div>
+        <p><b>Built-in .NET 8+ metrics</b> worth dashboarding: <code>http.server.request.duration</code>, <code>http.client.request.duration</code>, <code>kestrel.active_connections</code>, <code>dotnet.thread_pool.queue.length</code>, <code>dotnet.gc.pause.time</code>, <code>dotnet.exceptions</code>, plus EF Core and SqlClient pool counters.</p>
+      </div>
+      <div class="callout bad" style="margin:0"><b>Cardinality: the silent bill</b>
+        <p style="margin:.4em 0">Each unique combination of label values is a separate time series. <code>http.route</code> (50) × <code>status</code> (8) × <code>region</code> (3) = 1,200 series: fine. Add <code>user.id</code> (2M) and you have <b>2.4 billion series</b>: the backend throttles, or the bill explodes.</p>
+        <ul style="margin:0">
+          <li>Metrics labels: bounded sets only (route <b>template</b>, not the raw URL with ids)</li>
+          <li>High-cardinality detail belongs on <b>spans and logs</b></li>
+          <li>Use exemplars to link a metric spike to example traces</li>
+        </ul></div>
+    </div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="slo">
+    <h2>7. SLIs, SLOs &amp; error budgets ▶</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>SLI</b>: a measured ratio of good events to valid events, e.g. checkout requests that succeed in under 500 ms ÷ all checkout requests.</li>
+          <li><b>SLO</b>: the target for the SLI over a window, e.g. 99.9% over 30 days.</li>
+          <li><b>Error budget</b>: 1 − SLO = 0.1%, the failure you're <i>allowed</i>. When it's healthy, ship faster; when it's burned, freeze risky changes and invest in reliability.</li>
+          <li><b>Burn rate</b>: how fast you're spending it. A burn rate of 1 uses exactly the budget over 30 days; 14.4 uses 2% of the monthly budget in one hour.</li>
+          <li>Set SLOs per <b>user journey</b> (search, checkout, login), not per pod. Use fewer, meaningful ones.</li>
+        </ul>
+      </div>
+      <div>
+        <div class="ctl">
+          <label>SLO: <select id="b-slo"><option value="0.99">99%</option><option value="0.995">99.5%</option><option value="0.999" selected>99.9%</option><option value="0.9995">99.95%</option></select></label>
+          <label>Incident error rate: <input type="range" id="b-err" min="0.1" max="50" step="0.1" value="5"> <b id="b-errv"></b></label>
+          <label>Incident duration: <input type="range" id="b-dur" min="1" max="720" value="45"> <b id="b-durv"></b></label>
+        </div>
+        <div class="kpis">
+          <div class="kpi"><small>Burn rate</small><b id="b-burn"></b></div>
+          <div class="kpi"><small>Budget used by this incident</small><b id="b-used"></b></div>
+          <div class="kpi"><small>Budget exhausted after</small><b id="b-exh"></b></div>
+          <div class="kpi"><small>Budget (30 days)</small><b id="b-min"></b></div>
+        </div>
+        <div class="budget"><div id="b-bar"></div><span id="b-bart"></span></div>
+      </div>
+    </div>
+    <h3>Multi-window, multi-burn-rate alerts (Google SRE workbook)</h3>
+    <div class="tablewrap"><table class="rules" id="b-rules"></table></div>
+    <p style="font-size:.85rem;color:var(--muted)">An alert fires when the burn rate exceeds its threshold over <b>both</b> the long window (it's significant) and the short window (it's still happening, so it resets quickly after recovery). Fast burns page quickly; slow burns open a ticket instead of waking someone. Try a 50% error rate for 10 minutes on a 99% SLO: it ends before any burn alert fires. That's why you <b>also</b> keep a few direct symptom alerts (synthetic availability tests, error rate &gt; 20% for 2 min) for short, sharp outages.</p>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="alerting">
+    <h2>8. Alerting that works</h2>
+    <div class="two">
+      <div class="callout ok" style="margin:0"><b>Page on symptoms</b>
+        <ul style="margin:.4em 0 0">
+          <li>SLO burn alerts on user journeys (section 7)</li>
+          <li>Consumer lag above the freshness SLO, DLQ &gt; 0 for business queues</li>
+          <li>Total outage signals: synthetic availability tests from several regions</li>
+          <li>Every page has a <b>runbook link</b>, an owner and a dashboard link</li>
+        </ul></div>
+      <div class="callout warn" style="margin:0"><b>Ticket (don't page) on causes and trends</b>
+        <ul style="margin:.4em 0 0">
+          <li>CPU or memory high but users unaffected</li>
+          <li>Disk or DB storage trending to full within days</li>
+          <li>Certificates expiring in under 21 days</li>
+          <li>Slow error-budget burn; capacity headroom under 30%</li>
+        </ul></div>
+    </div>
+    <p style="margin-top:10px"><b>Alert fatigue kills on-call:</b> if an alert fires and nobody needs to act, delete or downgrade it. Review every page in the weekly ops review: was it actionable? Was it urgent? Did the runbook help?</p>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="kql">
+    <h2>9. KQL for incident investigation (App Insights / Log Analytics)</h2>
+    <div class="tabs" id="k-tabs">
+      <button class="on" data-t="k1">RED by route</button>
+      <button data-t="k2">Failing dependencies</button>
+      <button data-t="k3">One transaction end-to-end</button>
+      <button data-t="k4">Exceptions after a deploy</button>
+      <button data-t="k5">AKS pod restarts</button>
+    </div>
+<pre class="kql" id="k1">// Rate, errors and p95/p99 latency per route, 5-minute bins (workspace-based App Insights: AppRequests)
+AppRequests
+| where TimeGenerated &gt; ago(3h) and AppRoleName == "orders-api"
+| summarize rate = count(),
+            errors = countif(Success == false),
+            p95 = percentile(DurationMs, 95),
+            p99 = percentile(DurationMs, 99)
+          by bin(TimeGenerated, 5m), Name
+| extend errorPct = round(100.0 * errors / rate, 2)
+| order by TimeGenerated asc
+| render timechart</pre>
+<pre class="kql" id="k2" hidden>// Which downstream dependency is failing or slow, as seen by the caller?
+AppDependencies
+| where TimeGenerated &gt; ago(1h) and AppRoleName == "orders-api"
+| summarize calls = count(),
+            failed = countif(Success == false),
+            p95 = percentile(DurationMs, 95)
+          by Target, DependencyType, ResultCode
+| extend failPct = round(100.0 * failed / calls, 1)
+| order by failed desc, p95 desc</pre>
+<pre class="kql" id="k3" hidden>// Everything that happened in one trace, across services, in time order
+let op = "4bf92f3577b34da6a3ce929d0e0e4736";     // trace id from a slow request or a log line
+union AppRequests, AppDependencies, AppTraces, AppExceptions
+| where OperationId == op
+| project TimeGenerated, AppRoleName, ItemType = Type, Name, Target, DurationMs, Success, ResultCode, Message, ExceptionType
+| order by TimeGenerated asc</pre>
+<pre class="kql" id="k4" hidden>// New exception types since the 10:00 deployment
+let deploy = datetime(2026-12-08 10:00);
+AppExceptions
+| where TimeGenerated between (deploy - 2h .. now()) and AppRoleName == "orders-api"
+| summarize before = countif(TimeGenerated &lt; deploy), after = countif(TimeGenerated &gt;= deploy),
+            sample = any(OuterMessage) by ProblemId
+| where after &gt; 0 and before == 0
+| order by after desc</pre>
+<pre class="kql" id="k5" hidden>// Container Insights: restarts and OOMKills per pod in the last 6 hours
+KubePodInventory
+| where TimeGenerated &gt; ago(6h) and Namespace == "shop"
+| summarize restarts = max(PodRestartCount), reasons = make_set(ContainerLastStatus) by Name, ControllerName
+| where restarts &gt; 0
+| order by restarts desc</pre>
+    <p style="font-size:.85rem;color:var(--muted)">Classic (non-workspace) App Insights uses the <code>requests</code>, <code>dependencies</code>, <code>traces</code> and <code>exceptions</code> tables with <code>timestamp</code>, <code>duration</code> and <code>operation_Id</code> columns.</p>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="cost">
+    <h2>10. Sampling &amp; cost control</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Lever</th><th>How</th><th>Watch out</th></tr>
+      <tr><td><b>Head sampling</b></td><td>Decide at the start of the trace (e.g. keep 10%), propagated so whole traces are kept or dropped. App Insights fixed-rate or adaptive sampling.</td><td>Rare errors may be dropped. Metrics must be pre-aggregated <i>before</i> sampling (OTel metrics are)</td></tr>
+      <tr><td><b>Tail sampling</b></td><td>The collector buffers whole traces and keeps 100% of errors and slow traces, plus 5% of the rest</td><td>Needs a collector gateway with memory, and all spans of a trace routed to the same instance</td></tr>
+      <tr><td>Filter noise</td><td>Drop health checks, readiness probes and static files at the source</td><td>Easy win: often 20–40% of request telemetry</td></tr>
+      <tr><td>Log levels and categories</td><td>Warning by default for framework categories; Information for your business events only</td><td>Keep a way to raise levels temporarily (configuration reload)</td></tr>
+      <tr><td>Tables and retention</td><td>Basic/Auxiliary logs tier for verbose, rarely queried data; shorter retention; archive</td><td>Basic logs have query limitations and a per-query cost</td></tr>
+      <tr><td>Daily cap</td><td>A Log Analytics daily cap as a <b>safety net</b>, with an alert at 80%</td><td>When the cap is hit you're blind during the incident that caused the spike</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="workflow">
+    <h2>11. The investigation workflow</h2>
+    <div class="steps">
+      <div class="step"><b>1. Alert → impact</b><br>Which SLO and journey? How many users? Since when? Start a status update if users are affected.</div>
+      <div class="step"><b>2. RED dashboard → narrow down</b><br>Slice by route, version, region, pod and tenant. Is it one deployment, one AZ, one customer? Overlay deployment markers.</div>
+      <div class="step"><b>3. Dependencies → where</b><br>The caller-side RED of each dependency: which one got slower or started failing? Check USE for saturation (thread pool queue, pool waits, DB CPU, lag).</div>
+      <div class="step"><b>4. Exemplar traces → why</b><br>Open slow and failed traces from that slice: the waterfall shows N+1 calls, retries, lock waits or unexplained gaps (section 4).</div>
+      <div class="step"><b>5. Logs for that trace → details</b><br>The exception, parameters and decision points, using the TraceId.</div>
+      <div class="step"><b>6. Mitigate first, then fix</b><br>Roll back, flip a feature flag, scale, shed load. Then the root cause: profile, dump, code fix. Finally a blameless postmortem with an action item for the missing signal.</div>
+    </div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="incidents">
+    <h2>12. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>Traces stop at the Service Bus: consumer work shows as separate, unrelated traces</td><td>A custom envelope dropped <code>Diagnostic-Id</code>; the consumer didn't restore the context</td><td>Use the SDK's propagation (or copy <code>traceparent</code>) and start a consumer span linked to it</td></tr>
+      <tr><td>The metrics backend throttled; dashboards empty during an incident</td><td>A new label <code>order.id</code> on a counter created millions of series</td><td>Bounded labels only; review cardinality in code review; ids on spans instead</td></tr>
+      <tr><td>Log Analytics bill tripled in a week</td><td>Debug logging left on after an incident, plus request body logging</td><td>Levels via config with expiry; filter at the source; budget alerts on ingestion</td></tr>
+      <tr><td>"The dashboard was green" during a partial outage</td><td>Average latency and overall success rate: one tenant (5% of traffic) was failing 100%</td><td>Percentiles, per-tenant breakdowns for top tenants, SLOs per journey</td></tr>
+      <tr><td>45 pages a night; on-call ignoring alerts</td><td>Cause-based alerts (CPU &gt; 80%, single pod restarts)</td><td>SLO burn-rate paging; everything else becomes tickets</td></tr>
+      <tr><td>Critical errors missing from App Insights</td><td>Adaptive sampling dropped them at peak traffic</td><td>Exclude exceptions and failed requests from sampling; tail sampling in the collector</td></tr>
+      <tr><td>Couldn't find the slow request, only "p99 is up"</td><td>No exemplars, and traces sampled at 1% without keeping slow ones</td><td>Exemplars on latency histograms; keep slow and error traces</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="qa">
+    <h2>13. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>How do you implement observability for a microservices system on Azure?</summary>OpenTelemetry in every service (ASP.NET Core, HttpClient, gRPC, SQL and Azure SDK instrumentation, plus custom spans and meters) with consistent service names and versions, exported to Azure Monitor (App Insights, Log Analytics) or through an OTel Collector to Managed Prometheus and Grafana. W3C context propagation over HTTP and messaging; structured logs with trace ids; RED dashboards per service and USE dashboards per resource; SLOs per user journey with burn-rate alerts and runbooks; sampling and filtering to control cost.</details>
+    <details><summary>What's the difference between monitoring and observability?</summary>Monitoring checks known failure conditions with predefined dashboards and alerts: it tells you <i>that</i> something is wrong. Observability is the property of being able to ask new questions of the system from its outputs, explaining <i>why</i> for failures you didn't anticipate. That needs high-context, correlated telemetry (traces with rich attributes, structured logs, exemplars) that you can slice arbitrarily.</details>
+    <details><summary>How does distributed tracing work across HTTP and a message broker?</summary>Each operation is a span with a trace id, span id and parent. The caller injects the context (W3C traceparent) into outgoing HTTP or gRPC headers; the callee extracts it and creates child spans. For messaging, the producer writes the context into message properties; the consumer starts a span that's a child of, or linked to, the producer span. Azure SDKs and OTel instrumentation do this automatically; custom envelopes must preserve it.</details>
+    <details><summary>What are SLOs and error budgets, and how do you alert on them?</summary>An SLI measures good events ÷ valid events for a user journey; an SLO is its target over a window (99.9% over 30 days); the error budget is the allowed failure (0.1%). Alert on the burn rate with multiple windows: page when burning around 14× over 1 h and 5 min (or 6× over 6 h and 30 min); open a ticket for slow burns (about 1× over 3 days). The budget also governs release velocity: when it's exhausted, prioritize reliability.</details>
+    <details><summary>Why are histograms better than averages for latency?</summary>Latency distributions are skewed and multimodal: an average of 100 ms can hide 5% of requests at 3 s. Histograms keep the distribution, so you can compute percentiles at query time, aggregate across instances correctly (you can't average percentiles), and draw heatmaps that show bimodal behaviour like cache hits vs misses.</details>
+    <details><summary>What is metric cardinality and why does it matter?</summary>The number of unique time series, the product of label value counts. Unbounded labels (user id, order id, raw URL) create millions of series, driving cost and query latency and causing ingestion throttling. Keep metric labels bounded (route templates, status class, region); put high-cardinality context on traces and logs; use exemplars to connect them.</details>
+    <details><summary>A trace shows gaps where no span is running. What does that suggest?</summary>Time spent outside instrumented operations: waiting for a thread-pool thread (starvation from sync-over-async), lock contention, GC pauses, CPU throttling, or uninstrumented code (CPU-heavy work, an uninstrumented client). Check runtime metrics (thread pool queue length, GC pause time, CPU throttling), add custom spans around suspect code, and take a trace or profile with dotnet-trace.</details>
+    <details><summary>How do you keep telemetry costs under control?</summary>Filter noise at the source (health checks, static files); set sensible log levels with runtime overrides; avoid logging bodies; bound metric cardinality; sample traces (head-based with errors excluded, or tail-based in a collector that keeps errors and slow traces); use cheaper log tiers and shorter retention for verbose data; and alert on ingestion volume. Measure cost per service and make teams own it.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · Microservices · Scaling series part 8: Observability</footer>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= trace explorer ================= */
+  const C = { gateway: '#64748b', checkout: '#0d9488', pricing: '#7c3aed', inventory: '#0284c7', payments: '#db2777', sql: '#d97706', bus: '#ea580c', email: '#16a34a', psp: '#be123c' };
+  const sp = (svc, name, s, d, depth, attrs, extra) => ({ svc, name, s, d, depth, attrs: attrs || {}, ...(extra || {}) });
+  function base(o) {
+    // o: overrides for the different scenarios
+    return [
+      sp('gateway', 'GET /checkout (APIM)', 0, o.total, 0, { 'http.route': '/checkout', 'http.response.status_code': 200 }),
+      sp('checkout', 'POST /api/checkout', 4, o.total - 8, 1, { 'service.version': '4.12.0', 'k8s.pod.name': 'checkout-7d9f-x2kq' }),
+    ];
+  }
+  const SC = {
+    normal: () => {
+      const s = base({ total: 190 });
+      s.push(sp('pricing', 'gRPC Pricing/GetPrices', 10, 24, 2, { 'rpc.system': 'grpc', 'items': 3 }));
+      s.push(sp('inventory', 'POST /api/stock/reserve', 36, 34, 2, { 'http.response.status_code': 200 }));
+      s.push(sp('sql', 'UPDATE Stock (inventory-db)', 41, 22, 3, { 'db.system': 'mssql', 'db.operation': 'UPDATE' }));
+      s.push(sp('sql', 'INSERT Orders + Outbox (orders-db)', 72, 16, 2, { 'db.system': 'mssql', 'db.operation': 'INSERT' }));
+      s.push(sp('payments', 'POST /api/payments/charge', 90, 78, 2, { 'http.response.status_code': 200 }));
+      s.push(sp('psp', 'POST psp.example.com/v1/charges', 97, 64, 3, { 'server.address': 'psp.example.com', 'idempotency_key': 'order-1042-charge' }));
+      s.push(sp('bus', 'Send OrderPlaced (orders topic)', 170, 9, 2, { 'messaging.system': 'servicebus', 'messaging.destination.name': 'orders' }));
+      s.push(sp('email', 'Process OrderPlaced (email-worker)', 420, 110, 1, { 'messaging.operation': 'process', 'link': 'producer span: Send OrderPlaced' }, { link: true }));
+      return s;
+    },
+    n1: () => {
+      const s = base({ total: 640 });
+      s.push(sp('pricing', 'gRPC Pricing/GetPrices', 10, 470, 2, { 'rpc.system': 'grpc', 'items': 40 }));
+      for (let i = 0; i < 40; i++) s.push(sp('sql', 'SELECT Price WHERE Sku = @sku (pricing-db)', 14 + i * 11.5, 9, 3, { 'db.system': 'mssql', 'db.statement': 'SELECT Price, Currency FROM Prices WHERE Sku = @sku', 'iteration': i + 1 }));
+      s.push(sp('inventory', 'POST /api/stock/reserve', 484, 34, 2, {}));
+      s.push(sp('sql', 'INSERT Orders + Outbox (orders-db)', 520, 16, 2, {}));
+      s.push(sp('payments', 'POST /api/payments/charge', 538, 82, 2, {}));
+      s.push(sp('bus', 'Send OrderPlaced (orders topic)', 622, 9, 2, {}));
+      return s;
+    },
+    retry: () => {
+      const s = base({ total: 1690 });
+      s.push(sp('pricing', 'gRPC Pricing/GetPrices', 10, 24, 2, {}));
+      s.push(sp('inventory', 'POST /api/stock/reserve', 36, 34, 2, {}));
+      s.push(sp('sql', 'INSERT Orders + Outbox (orders-db)', 72, 16, 2, {}));
+      s.push(sp('payments', 'POST /api/payments/charge  (attempt 1)', 90, 1000, 2, { 'error.type': 'TimeoutRejectedException', 'http.request.resend_count': 0, 'polly.event': 'OnTimeout' }, { err: true }));
+      s.push(sp('payments', 'POST /api/payments/charge  (attempt 2)', 1290, 310, 2, { 'http.request.resend_count': 1, 'http.response.status_code': 200, 'polly.event': 'OnRetry (delay 200 ms)' }));
+      s.push(sp('psp', 'POST psp.example.com/v1/charges', 1297, 290, 3, { 'server.address': 'psp.example.com', 'idempotency_key': 'order-1042-charge' }));
+      s.push(sp('bus', 'Send OrderPlaced (orders topic)', 1670, 9, 2, {}));
+      return s;
+    },
+    lock: () => {
+      const s = base({ total: 2260 });
+      s.push(sp('pricing', 'gRPC Pricing/GetPrices', 10, 24, 2, {}));
+      s.push(sp('inventory', 'POST /api/stock/reserve', 36, 2110, 2, { 'http.response.status_code': 200 }));
+      s.push(sp('sql', 'UPDATE Stock SET Reserved = Reserved + @q WHERE Sku = @sku', 41, 2090, 3, { 'db.system': 'mssql', 'db.operation': 'UPDATE', 'wait_type (from Query Store)': 'LCK_M_U', 'blocking session': 'nightly-stock-sync (BEGIN TRAN … 2 s)' }, { err: false }));
+      s.push(sp('sql', 'INSERT Orders + Outbox (orders-db)', 2150, 16, 2, {}));
+      s.push(sp('payments', 'POST /api/payments/charge', 2168, 78, 2, {}));
+      s.push(sp('bus', 'Send OrderPlaced (orders topic)', 2248, 9, 2, {}));
+      return s;
+    },
+    starve: () => {
+      const s = base({ total: 2400 });
+      s.push(sp('pricing', 'gRPC Pricing/GetPrices', 420, 24, 2, {}));
+      s.push(sp('inventory', 'POST /api/stock/reserve', 910, 34, 2, {}));
+      s.push(sp('sql', 'UPDATE Stock (inventory-db)', 915, 22, 3, {}));
+      s.push(sp('sql', 'INSERT Orders + Outbox (orders-db)', 1480, 16, 2, {}));
+      s.push(sp('payments', 'POST /api/payments/charge', 1950, 78, 2, {}));
+      s.push(sp('bus', 'Send OrderPlaced (orders topic)', 2370, 9, 2, {}));
+      return s;
+    }
+  };
+  const DIAG = {
+    normal: '<b>Healthy:</b> about 190 ms, and the critical path is the PSP call (64 ms) inside Payments. Every hop is visible, the email worker\'s span is <b>linked</b> through the Service Bus message (dashed, after the response), and there are no gaps. Keep this as your mental baseline.',
+    n1: '<b>Case A, N+1 queries:</b> Pricing makes <b>40 sequential SELECTs</b>, one per SKU, each fast (9 ms) but adding up to 470 ms. No single span is slow; the <i>shape</i> gives it away (a staircase). Fix: one set-based query (<code>WHERE Sku IN (…)</code> or a TVP), or a batched cache lookup. Look for staircases in traces and for <code>db.statement</code> counts per request.',
+    retry: '<b>Case B, retry on timeout:</b> attempt 1 to Payments hit the 1 s attempt timeout (red outline), then Polly retried after a 200 ms delay and succeeded. The user paid 1.3 s for a transient blip. Fine occasionally; if it\'s frequent, Payments (or the PSP) has a latency problem, and you should check its RED. Note the <b>idempotency key</b> on the PSP call, which made the retry safe (part 2).',
+    lock: '<b>Case C, database lock wait:</b> the <code>UPDATE Stock</code> span takes 2.1 s but the DB isn\'t busy. The span attributes (from Query Store / <code>sys.dm_exec_requests</code>) show <code>LCK_M_U</code>: it waited for a lock held by the nightly stock-sync job\'s long transaction. Fix: shorter transactions in the job, batch updates, schedule it off-peak, or snapshot isolation for readers.',
+    starve: '<b>Case D, thread pool starvation:</b> every span is fast, but there are <b>long gaps between them</b> (red dashes) where nothing instrumented runs: the continuations are queued, waiting for a thread-pool thread. Classic sync-over-async (<code>.Result</code>, <code>.Wait()</code>) somewhere in the service under load. Confirm with <code>dotnet-counters</code> (<code>threadpool-queue-length</code> high, thread count climbing about one per second). See <a href="../01-dotnet-csharp/async-await.html">async/await</a>.'
+  };
+  let cur = 'normal';
+  function renderTrace() {
+    const spans = SC[cur](), total = Math.max(...spans.map(x => x.s + x.d)) * 1.04;
+    const pct = v => (v / total * 100).toFixed(2) + '%';
+    let h = '<div class="axis"><div></div><div><span>0</span><span>' + Math.round(total / 4) + ' ms</span><span>' + Math.round(total / 2) + ' ms</span><span>' + Math.round(total * 3 / 4) + ' ms</span><span>' + Math.round(total) + ' ms</span></div></div>';
+    // gaps (checkout-level children not covering time) for starvation
+    const kids = spans.filter(x => x.depth === 2).sort((a, b) => a.s - b.s);
+    spans.forEach((x, i) => {
+      h += '<div class="span" data-i="' + i + '"><div class="nm" style="padding-left:' + (6 + x.depth * 12) + 'px"><i style="background:' + C[x.svc] + '"></i>' + x.name + '</div><div class="tr">';
+      if (i === 1 && cur === 'starve') {
+        let t = x.s + 6;
+        kids.forEach(k => { if (k.s - t > 100) h += '<div class="gap" style="left:' + pct(t) + ';width:' + pct(k.s - t) + '"></div>'; t = Math.max(t, k.s + k.d); });
+      }
+      h += '<div class="bar' + (x.err ? ' err' : '') + (x.link ? ' link' : '') + '" style="left:' + pct(x.s) + ';width:' + pct(x.d) + ';background:' + C[x.svc] + '"></div>';
+      h += '<span class="dur" style="left:calc(' + pct(x.s + x.d) + ' + 4px)">' + (x.d < 10 ? x.d.toFixed(0) : Math.round(x.d)) + ' ms</span></div></div>';
+    });
+    $('t-wf').innerHTML = h;
+    $('t-wf').querySelectorAll('.span').forEach(r => r.onclick = () => {
+      $('t-wf').querySelectorAll('.span').forEach(x => x.classList.toggle('sel', x === r));
+      const x = spans[+r.dataset.i];
+      const attrs = { 'service.name': x.svc === 'sql' ? '(dependency) SQL' : x.svc, 'start': x.s + ' ms', 'duration': Math.round(x.d) + ' ms', 'status': x.err ? 'ERROR' : 'OK', ...x.attrs };
+      $('t-detail').innerHTML = '<b>' + x.name + '</b><table>' + Object.entries(attrs).map(([k, v]) => '<tr><td>' + k + '</td><td>' + v + '</td></tr>').join('') + '</table>';
+    });
+    $('t-detail').textContent = 'Click a span.';
+    $('t-diag').hidden = true;
+  }
+  document.querySelectorAll('#t-sc button').forEach(b => b.onclick = () => {
+    document.querySelectorAll('#t-sc button').forEach(x => x.classList.toggle('on', x === b)); cur = b.dataset.s; renderTrace();
+  });
+  $('t-reveal').onclick = () => { $('t-diag').innerHTML = DIAG[cur]; $('t-diag').hidden = false; };
+  renderTrace();
+
+  /* ================= error budget ================= */
+  const RULES = [
+    { sev: 'page', long: 60, short: 5, burn: 14.4, note: '2% of the monthly budget in 1 h' },
+    { sev: 'page', long: 360, short: 30, burn: 6, note: '5% of the monthly budget in 6 h' },
+    { sev: 'ticket', long: 4320, short: 360, burn: 1, note: '10% of the monthly budget in 3 days' }
+  ];
+  const fmtMin = m => m < 1 ? '&lt; 1 min' : m < 120 ? Math.round(m) + ' min' : m < 2880 ? (m / 60).toFixed(1) + ' h' : (m / 1440).toFixed(1) + ' days';
+  function budget() {
+    const slo = +$('b-slo').value, err = +$('b-err').value / 100, dur = +$('b-dur').value;
+    const allowed = 1 - slo, burn = err / allowed;
+    const windowMin = 30 * 24 * 60, budgetMin = allowed * windowMin;   // minutes of 100% outage-equivalent
+    const used = err * dur / budgetMin;
+    $('b-errv').textContent = (err * 100).toFixed(1) + '%'; $('b-durv').textContent = fmtMin(dur).replace('&lt;', '<');
+    const cls = (el, c) => el.parentElement.className = 'kpi ' + c;
+    $('b-burn').textContent = burn.toFixed(1) + '×'; cls($('b-burn'), burn >= 14.4 ? 'bad' : burn >= 1 ? 'meh' : 'good');
+    $('b-used').textContent = (used * 100).toFixed(1) + '%'; cls($('b-used'), used >= 1 ? 'bad' : used >= 0.2 ? 'meh' : 'good');
+    $('b-exh').innerHTML = burn > 0 ? fmtMin(windowMin / burn) : '—'; cls($('b-exh'), windowMin / burn < 1440 ? 'bad' : 'meh');
+    $('b-min').innerHTML = fmtMin(budgetMin) + ' at 100% errors'; cls($('b-min'), '');
+    $('b-bar').style.width = Math.min(100, used * 100) + '%';
+    $('b-bart').textContent = used >= 1 ? 'BUDGET EXHAUSTED: freeze risky releases' : Math.round(Math.min(100, used * 100)) + '% of the 30-day budget burned';
+    let h = '<tr><th>Severity</th><th>Long window</th><th>Short window</th><th>Burn ≥</th><th>Meaning</th><th>This incident</th></tr>';
+    RULES.forEach(r => {
+      let res = 'no', cl = '';
+      if (burn >= r.burn) {
+        const tDetect = r.long * r.burn / burn;            // when the long-window average reaches the threshold
+        if (tDetect <= dur) { res = (r.sev === 'page' ? '🚨 pages' : '🎫 ticket') + ' after ' + fmtMin(tDetect); cl = r.sev === 'page' ? 'fire' : 'tkt'; }
+        else res = 'would fire after ' + fmtMin(tDetect) + ' (incident ended first)';
+      }
+      h += '<tr class="' + cl + '"><td>' + r.sev + '</td><td>' + fmtMin(r.long) + '</td><td>' + fmtMin(r.short) + '</td><td>' + r.burn + '×</td><td>' + r.note + '</td><td>' + res + '</td></tr>';
+    });
+    $('b-rules').innerHTML = h;
+  }
+  ['b-err', 'b-dur'].forEach(id => $(id).oninput = budget); $('b-slo').onchange = budget; budget();
+
+  /* ================= KQL tabs ================= */
+  document.querySelectorAll('#k-tabs button').forEach(b => b.onclick = () => {
+    document.querySelectorAll('#k-tabs button').forEach(x => { x.classList.toggle('on', x === b); $(x.dataset.t).hidden = x !== b; });
+  });
+
+  window.__obs = { SC, budget };
+})();
+</script>
+</body>
+</html>

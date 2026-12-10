@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Unique IDs, Clocks &amp; Ordering</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #ea580c; --c-soft: #ffedd5; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #431407; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select, .form input[type=text] { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .chart { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .bits { display: flex; height: 44px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); margin: 10px 0; font: 600 .78rem Consolas, monospace; }
+  .bits div { display: flex; align-items: center; justify-content: center; color: #fff; text-align: center; line-height: 1.1; padding: 0 2px; }
+  .ids { font: .82rem Consolas, monospace; border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; background: var(--bg); }
+  .ids div { display: flex; justify-content: space-between; gap: 10px; border-bottom: 1px dashed var(--border); padding: 2px 0; flex-wrap: wrap; }
+  .ids span { color: var(--muted); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#ea580c">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🕰️ Unique IDs, clocks &amp; ordering</h1>
+    <p>Part 11 of the System Design series. How to generate IDs across many machines without coordination (UUIDv4, UUIDv7, ULID, Snowflake, ranges), why random keys hurt database indexes, why wall clocks can't order events, and how Lamport clocks, vector clocks, hybrid logical clocks and TrueTime fix it. With a collision calculator, a Snowflake layout designer, an index-locality simulator and a vector-clock playground</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#needs">1. What an ID must do</a>
+    <a href="#options">2. ID generation options</a>
+    <a href="#collide">3. Collision calculator ▶</a>
+    <a href="#snowflake">4. Snowflake layout designer ▶</a>
+    <a href="#locality">5. Random vs ordered keys in a B-tree ▶</a>
+    <a href="#physical">6. Physical clocks and their lies</a>
+    <a href="#logical">7. Logical clocks</a>
+    <a href="#vclock">8. Vector clock playground ▶</a>
+    <a href="#ordering">9. Ordering in practice</a>
+    <a href="#dotnet">10. .NET, SQL &amp; cloud specifics</a>
+    <a href="#incidents">11. Real-world incidents</a>
+    <a href="#qa">12. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="needs">
+    <h2>1. What an ID must do</h2>
+    <p class="lead">"Just use a GUID" is fine until the requirements arrive. Ask which of these matter, because no scheme wins on all of them.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Property</th><th>Why it matters</th><th>Who needs it</th></tr>
+      <tr><td><b>Unique</b> without coordination</td><td>Generate on any node, offline, during partitions, without a central round trip</td><td>Everyone at scale; mobile clients creating records offline</td></tr>
+      <tr><td><b>Roughly time-sortable</b> (k-sorted)</td><td>Index locality, "newest first" without an extra column, cheap time-range pagination</td><td>Feeds, chat messages, logs, orders</td></tr>
+      <tr><td><b>Compact</b></td><td>64-bit fits a <code>bigint</code>, is half a UUID; index size and memory matter at billions of rows</td><td>High-volume tables, URL shorteners</td></tr>
+      <tr><td><b>Unguessable</b></td><td>Sequential IDs leak volumes ("order 10,452") and enable enumeration attacks on IDOR-prone APIs</td><td>Public URLs, invite links, file links</td></tr>
+      <tr><td><b>Strictly ordered / gap-free</b></td><td>Invoice numbers often must be sequential by law; event logs need total order</td><td>Finance, ledgers. Rarely truly needed elsewhere</td></tr>
+    </table></div>
+    <div class="callout info"><b>Separate the internal key from the public ID</b> when the requirements conflict: a compact time-ordered <code>bigint</code> primary key for the database, plus a random opaque token (or an encrypted / HMAC'd form of the key) in URLs.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="options">
+    <h2>2. ID generation options</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Scheme</th><th>Size</th><th>Sortable</th><th>Coordination</th><th>Notes</th></tr>
+      <tr><td><b>Auto-increment / IDENTITY</b></td><td>64 bit</td><td>Yes, strictly</td><td>Single database</td><td>Simplest; a bottleneck and a single point of failure once sharded; leaks counts; gaps on rollback</td></tr>
+      <tr><td><b>Sequence with block allocation (hi/lo)</b></td><td>64 bit</td><td>Roughly</td><td>One call per block of 1,000</td><td>Each app node reserves a range; very fast; Flickr-style "ticket servers" with odd/even</td></tr>
+      <tr><td><b>UUIDv4</b></td><td>128 bit</td><td>No</td><td>None</td><td>122 random bits; unguessable; hurts B-tree locality and is 2× a <code>bigint</code></td></tr>
+      <tr><td><b>UUIDv7</b> (RFC 9562)</td><td>128 bit</td><td>Yes (ms)</td><td>None</td><td>48-bit Unix ms timestamp + 74 random bits; the modern default for database keys</td></tr>
+      <tr><td><b>ULID</b></td><td>128 bit</td><td>Yes (ms)</td><td>None</td><td>Same idea as UUIDv7, Crockford base32 text (26 chars)</td></tr>
+      <tr><td><b>Snowflake</b> (Twitter / X), Sonyflake, Discord</td><td>64 bit</td><td>Yes (ms)</td><td>Unique worker ID per node</td><td>timestamp | worker | sequence; compact and ordered; needs worker-ID assignment and sane clocks</td></tr>
+      <tr><td><b>MongoDB ObjectId</b></td><td>96 bit</td><td>Yes (s)</td><td>None</td><td>timestamp + random + counter</td></tr>
+      <tr><td><b>Content hash</b> (SHA-256)</td><td>256 bit</td><td>No</td><td>None</td><td>Same content → same ID: dedupe, caching, Git, blob storage</td></tr>
+      <tr><td><b>Short codes</b> (base62 of counter or random)</td><td>6–8 chars</td><td>Optional</td><td>Depends</td><td>URL shorteners: 62⁷ ≈ 3.5 trillion; check collisions for random codes</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="collide">
+    <h2>3. Collision calculator ▶</h2>
+    <p class="lead">Random IDs collide by the birthday paradox: with <i>b</i> random bits, you expect the first collision after about 2<sup>b/2</sup> IDs, not 2<sup>b</sup>. Check whether a random scheme is safe at your volume.</p>
+    <div class="form">
+      <label><span>Random bits per ID</span><select id="cl-b"><option value="32">32 (random int)</option><option value="41.7">41.7 (7-char base62 code)</option><option value="47.6">47.6 (8-char base62 code)</option><option value="64">64</option><option value="74">74 (UUIDv7 random part, per ms)</option><option value="80">80 (ULID random part)</option><option value="122" selected>122 (UUIDv4)</option></select></label>
+      <label><span>IDs generated per second <b id="cl-rv"></b></span><input type="range" id="cl-r" min="0" max="8" step="0.5" value="4"></label>
+      <label><span>Over how long <b id="cl-yv"></b></span><input type="range" id="cl-y" min="1" max="100" step="1" value="10"></label>
+      <label><span>Scope</span><select id="cl-s"><option value="all" selected>All IDs ever (one big space)</option><option value="ms">Only IDs in the same millisecond (time-prefixed)</option></select></label>
+    </div>
+    <div class="kpis" id="cl-kpis"></div>
+    <div class="callout info" id="cl-note"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="snowflake">
+    <h2>4. Snowflake layout designer ▶</h2>
+    <p class="lead">A Snowflake-style ID packs <b>time | worker | sequence</b> into 63 bits (the sign bit stays 0 so it's a positive <code>bigint</code>). Every bit you give one field you take from another. Design your own layout, then generate and decode IDs.</p>
+    <div class="form">
+      <label><span>Timestamp bits <b id="sf-tv"></b></span><input type="range" id="sf-t" min="30" max="48" step="1" value="41"></label>
+      <label><span>Worker (machine) bits <b id="sf-wv"></b></span><input type="range" id="sf-w" min="0" max="16" step="1" value="10"></label>
+      <label><span>Time unit</span><select id="sf-u"><option value="1" selected>1 ms</option><option value="10">10 ms (Sonyflake)</option><option value="1000">1 second</option></select></label>
+      <label><span>Custom epoch</span><select id="sf-e"><option value="1288834974657">2010-11-04 (Twitter)</option><option value="1420070400000">2015-01-01 (Discord)</option><option value="1735689600000" selected>2025-01-01</option></select></label>
+    </div>
+    <div class="bits" id="sf-bits"></div>
+    <div class="kpis" id="sf-kpis"></div>
+    <div class="row"><button class="btn" id="sf-gen">Generate 6 IDs on workers 1–3</button> <label style="font-size:.85rem">Decode: <input type="text" id="sf-in" value="" placeholder="paste an ID" style="width:220px"></label></div>
+    <div class="ids" id="sf-out"></div>
+    <div class="callout warn"><b>Operational traps</b>: (1) <b>worker IDs</b> must be unique: assign from a coordinator (ZooKeeper / etcd lease, Kubernetes StatefulSet ordinal, a DB table) and never reuse one while an old instance may still run. (2) <b>Clock going backwards</b> (NTP step) would produce duplicates: refuse to generate (or wait) until the clock passes the last timestamp used. (3) <b>Sequence overflow</b> within one tick: block until the next tick.</div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="locality">
+    <h2>5. Random vs ordered keys in a B-tree ▶</h2>
+    <p class="lead">A clustered index stores rows in key order. With increasing keys every insert lands on the last page: one hot page in memory, pages filled to 100%. With random keys (UUIDv4) every insert lands on a random page: the whole index must stay in memory, pages split in half and stay ~70% full, and the WAL fills with page writes.</p>
+    <div class="form">
+      <label><span>Keys to insert <b id="lo-nv"></b></span><input type="range" id="lo-n" min="5000" max="100000" step="5000" value="40000"></label>
+      <label><span>Rows per page <b id="lo-cv"></b></span><input type="range" id="lo-c" min="20" max="200" step="10" value="100"></label>
+    </div>
+    <div class="tablewrap"><table id="lo-table"></table></div>
+    <div class="callout info" id="lo-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="physical">
+    <h2>6. Physical clocks and their lies</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Quartz drift</b>: ~10–200 ppm, i.e. up to 17 ms per day. NTP corrects it, typically to within 1–10 ms in a data centre, 100 ms+ over the internet. Cloud time services (Azure, AWS Time Sync with PTP) reach microseconds.</li>
+          <li><b>Steps and smears</b>: NTP may step the clock backwards; leap seconds are smeared over hours by Google / AWS / Azure, differently by each.</li>
+          <li><b>Pauses</b>: a VM paused for live migration or a long GC sees time jump forward.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Wall clock vs monotonic clock</b>: <code>DateTime.UtcNow</code> can jump; <code>Stopwatch</code> / <code>Environment.TickCount64</code> / <code>CLOCK_MONOTONIC</code> only move forward. Use monotonic for timeouts, durations and rate limiters; wall clock only for display and approximate timestamps.</li>
+          <li><b>Never order events across machines by wall-clock time</b> when correctness matters: with 50 ms of skew, a later write can carry an earlier timestamp and last-write-wins discards it.</li>
+        </ul>
+      </div>
+    </div>
+<pre><span class="kw">// Durations: monotonic</span>
+long start = Stopwatch.GetTimestamp();
+await DoWorkAsync();
+TimeSpan elapsed = Stopwatch.GetElapsedTime(start);    <span class="kw">// .NET 7+, immune to clock changes</span>
+
+<span class="kw">// Testable time in .NET 8+: inject TimeProvider instead of calling DateTime.UtcNow</span>
+public sealed class TokenService(TimeProvider clock) {
+    public bool IsExpired(DateTimeOffset exp) =&gt; clock.GetUtcNow() &gt;= exp;
+}</pre>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="logical">
+    <h2>7. Logical clocks</h2>
+    <p class="lead">Lamport's insight: what we usually need is not "when" but "<b>happened before</b>": A → B if A and B are on the same process and A came first, or A is a send and B the matching receive, or by transitivity. Everything else is <b>concurrent</b>.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Clock</th><th>Rules</th><th>Gives you</th><th>Can't do</th><th>Used in</th></tr>
+      <tr><td><b>Lamport clock</b></td><td>Counter per node; +1 on each event; on receive, <code>max(local, msg) + 1</code></td><td>If A → B then L(A) &lt; L(B). With node ID as tie-break, a total order consistent with causality</td><td>Can't tell whether L(A) &lt; L(B) means causal or just concurrent</td><td>Total-order broadcast, distributed mutual exclusion</td></tr>
+      <tr><td><b>Vector clock</b></td><td>One counter per node; increment own entry; on receive, element-wise max then increment</td><td>Exact: A → B iff V(A) ≤ V(B); otherwise concurrent → detect conflicts</td><td>Size grows with number of nodes (prune, or use dotted version vectors)</td><td>Dynamo, Riak, conflict detection, CRDT metadata</td></tr>
+      <tr><td><b>Hybrid logical clock (HLC)</b></td><td>(physical ms, logical counter): stays close to wall time, but never goes backwards and respects causality</td><td>Timestamps humans can read that still order causally</td><td>Needs bounded clock skew for its guarantees</td><td>CockroachDB, YugabyteDB, MongoDB cluster time</td></tr>
+      <tr><td><b>TrueTime</b></td><td>GPS + atomic clocks give an interval [earliest, latest] of ~1–7 ms; a commit <b>waits out</b> the uncertainty</td><td>External consistency (real-time order) for a global database</td><td>Requires special hardware</td><td>Google Spanner (AWS / Azure offer similar precise time services)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="vclock">
+    <h2>8. Vector clock playground ▶</h2>
+    <p class="lead">Three processes. Add local events, send messages, and deliver them, in any order. Each event shows its Lamport clock (L) and vector clock [P1,P2,P3]. Then compare two events: the vector clock tells you exactly whether one happened before the other; the Lamport clock alone can't.</p>
+    <div class="row">
+      <button class="btn sec" data-loc="0">Event on P1</button><button class="btn sec" data-loc="1">Event on P2</button><button class="btn sec" data-loc="2">Event on P3</button>
+      &nbsp;<select id="vc-from"><option value="0">P1</option><option value="1">P2</option><option value="2">P3</option></select> →
+      <select id="vc-to"><option value="1">P2</option><option value="2">P3</option><option value="0">P1</option></select>
+      <button class="btn" id="vc-send">Send message</button>
+      <button class="btn" id="vc-deliver">Deliver oldest</button><button class="btn sec" id="vc-deliver2">Deliver newest</button>
+      <button class="btn sec" id="vc-reset">Reset to example</button>
+    </div>
+    <svg id="vc-svg" class="chart" viewBox="0 0 760 230"></svg>
+    <div class="form">
+      <label><span>Compare event</span><select id="vc-a"></select></label>
+      <label><span>with event</span><select id="vc-b"></select></label>
+    </div>
+    <div class="callout info" id="vc-cmp"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="ordering">
+    <h2>9. Ordering in practice</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Total order needs a single sequencer</b>: one leader, one Kafka partition, one database. Scale by ordering <b>per key</b> (per account, per chat, per order) instead of globally: partition by that key.</li>
+          <li><b>Per-entity version numbers</b>: every change increments <code>version</code>; consumers ignore events older than what they've applied (idempotent, order-tolerant projections).</li>
+          <li><b>Out-of-order events</b> in streams: use event time, not arrival time, with watermarks and allowed lateness (streams lesson).</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Exactly-once is an illusion</b>; at-least-once delivery plus <b>idempotency keys</b> is the pattern: the client generates a UUID per logical operation, the server stores processed keys with the result.</li>
+          <li><b>Causal consistency for users</b>: a reply must not appear before its parent. Carry the parent's ID / version and hold back or fetch the dependency.</li>
+          <li><b>Pagination by ID</b>: with time-ordered IDs, <code>WHERE id &lt; @cursor ORDER BY id DESC LIMIT 20</code> is stable and fast (no OFFSET).</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="dotnet">
+    <h2>10. .NET, SQL &amp; cloud specifics</h2>
+<pre><span class="kw">// .NET 9+: time-ordered UUIDv7</span>
+Guid id = Guid.CreateVersion7();                   <span class="kw">// or Guid.CreateVersion7(timeProvider.GetUtcNow())</span>
+
+<span class="kw">// SQL Server sorts uniqueidentifier by the LAST 6 bytes first, so v7 is not ordered there:</span>
+<span class="kw">// use NEWSEQUENTIALID() defaults, a bigint key, or store v7 in binary(16) / as a string-sortable value.</span>
+<span class="kw">// PostgreSQL uuid compares bytes in order, so v7 is ordered (PG 18 has uuidv7()).</span>
+
+<span class="kw">// EF Core HiLo: blocks of keys from a sequence, no round trip per insert</span>
+modelBuilder.Entity&lt;Order&gt;().Property(o =&gt; o.Id).UseHiLo("order_hilo");
+
+<span class="kw">-- SQL Server sequence with a cache: fast, but cached values are lost on crash (gaps)</span>
+CREATE SEQUENCE dbo.OrderNo AS bigint START WITH 1 INCREMENT BY 1 CACHE 1000;</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Need</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Precise time</td><td>Azure host time sync (PTP-backed on newer VMs)</td><td>Amazon Time Sync Service (microsecond with PTP hardware clocks)</td></tr>
+      <tr><td>Unique worker IDs / leases</td><td>Blob leases, Cosmos DB conditional writes, AKS StatefulSet ordinals</td><td>DynamoDB conditional writes, EKS StatefulSet ordinals</td></tr>
+      <tr><td>Ordered log per key</td><td>Event Hubs partitions, Service Bus sessions</td><td>Kinesis shards, SQS FIFO message groups</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="incidents">
+    <h2>11. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>Insert throughput fell 5× as the orders table passed 200 GB</td><td>UUIDv4 clustered primary key; the index no longer fit in memory, every insert a random read + page split</td><td>Time-ordered keys (bigint, UUIDv7 / NEWSEQUENTIALID), or a separate ordered clustering key</td></tr>
+      <tr><td>Duplicate order IDs after a deploy</td><td>Two pods got the same Snowflake worker ID from hostname hashing</td><td>Assign worker IDs via leases; validate uniqueness at startup</td></tr>
+      <tr><td>Duplicate IDs at 03:00 one night</td><td>NTP stepped the clock back 300 ms; the generator reused timestamps</td><td>Detect backwards clocks and wait; monotonic last-timestamp check</td></tr>
+      <tr><td>Comment shown before the post it replied to</td><td>Feed sorted by server timestamps from two regions with skewed clocks</td><td>Causal metadata (parent ID), HLC timestamps, or sort by sequence per conversation</td></tr>
+      <tr><td>Competitor estimated monthly sales from order numbers</td><td>Sequential public IDs</td><td>Opaque public IDs; keep sequential numbers internal</td></tr>
+      <tr><td>Short links collided and overwrote each other</td><td>Random 6-char codes, insert without a uniqueness check, at hundreds of millions of links</td><td>Unique constraint + retry, or counter-based codes; do the birthday maths</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="qa">
+    <h2>12. Interview Q&amp;A</h2>
+    <details><summary>Design a unique ID generator for a distributed system.</summary>Clarify needs: 64-bit or 128-bit, time-sortable, rate (e.g. 100k/s), unguessable? Default answer: Snowflake-style 64-bit: 41 bits of ms since a custom epoch (~69 years), 10 bits worker ID (1,024 workers), 12 bits sequence (4,096 per ms per worker, 4M/s). Worker IDs assigned via leases from etcd / ZooKeeper or StatefulSet ordinals; handle clock going backwards by waiting; block on sequence overflow until the next ms. Alternatives: UUIDv7 if 128 bits is fine and you want zero coordination; ranges from a sequence (hi/lo) for simplicity.</details>
+    <details><summary>Why are UUIDv4 primary keys bad for performance?</summary>They're random, so inserts hit random pages of the clustered index: the whole index becomes the working set (cache misses once it exceeds memory), pages split and stay ~70% full, more WAL / page writes, and secondary indexes carry a 16-byte key. Time-ordered IDs keep inserts on the right edge. UUIDv7 or a bigint keeps uniqueness without coordination and restores locality.</details>
+    <details><summary>Can you use timestamps to order events across servers?</summary>Not for correctness. Clocks drift and step, so a later event can carry an earlier timestamp, and LWW then silently drops data. Use a single sequencer per key (partition, leader), version numbers, or logical clocks: Lamport for a causality-consistent total order, vector clocks to detect concurrency, HLC for human-readable causal timestamps. Spanner-style TrueTime is the exception, because it bounds and waits out uncertainty.</details>
+    <details><summary>Lamport clock vs vector clock?</summary>Lamport: one integer; guarantees causally related events have increasing clocks, but you can't infer causality from the numbers (concurrent events also get ordered). Vector clock: one entry per node; compares exactly: V(A) ≤ V(B) means A happened before B, incomparable means concurrent, which is how Dynamo-style stores detect conflicting writes. The cost is size proportional to the number of writers.</details>
+    <details><summary>How many 7-character base62 random codes can you issue before collisions matter?</summary>62⁷ ≈ 3.5 × 10¹² (41.7 bits). Birthday bound: ~50% chance of at least one collision after about 1.18 × √(3.5 × 10¹²) ≈ 2.2 million codes. So random codes need a uniqueness check and retry well before that, or use a counter / Snowflake ID encoded in base62 instead.</details>
+    <details><summary>How do you make an operation idempotent?</summary>The client generates an idempotency key (UUID) per logical operation and sends it with every retry. The server stores (key → result) atomically with the side effect (same transaction, or a conditional insert), and on a repeat returns the stored result. Keys expire after a window longer than the client's retry horizon. Consumers of at-least-once queues do the same with message IDs or per-entity version numbers.</details>
+    <details><summary>Do invoice numbers need to be gap-free, and how?</summary>Some jurisdictions require sequential numbering. Database sequences and identities leave gaps (rollbacks, caching). For gap-free numbers, allocate from a counter row inside the same transaction that creates the invoice (serialises invoice creation per series), or assign numbers in a later single-threaded step. Keep the series per legal entity to limit contention, and use a separate internal ID as the key.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  const big = v => v >= 1e15 ? v.toExponential(1) : v >= 1e12 ? (v / 1e12).toFixed(1) + ' trillion' : v >= 1e9 ? (v / 1e9).toFixed(1) + ' billion' : v >= 1e6 ? (v / 1e6).toFixed(1) + ' million' : v >= 1e3 ? Math.round(v).toLocaleString() : v.toFixed(v < 10 ? 1 : 0);
+
+  /* ---------- 3. Collision calculator ---------- */
+  function collide(bits, perSec, years, scope) {
+    const space = Math.pow(2, bits), total = perSec * years * 365.25 * 86400;
+    const perMs = perSec / 1000;
+    const pPair = n => -Math.expm1(-n * (n - 1) / (2 * space));
+    let p;
+    if (scope === 'ms') {                                       // collisions only possible inside one ms bucket
+      const msCount = years * 365.25 * 86400 * 1000, n = Math.max(perMs, 0);
+      const perBucket = n * n / (2 * space);                    // expected collisions per ms (Poisson approx)
+      p = -Math.expm1(-perBucket * msCount);
+    } else p = pPair(total);
+    return { total, p, half: 1.1774 * Math.sqrt(space), expected: scope === 'ms' ? perMs * perMs / (2 * space) * years * 365.25 * 86400 * 1000 : total * total / (2 * space) };
+  }
+  const prob = p => p >= 0.999 ? '≈ 100%' : p >= 0.01 ? (p * 100).toFixed(1) + '%' : p > 0 ? '1 in ' + big(1 / p) : '≈ 0';
+  function renderCl() {
+    const bits = +$('cl-b').value, perSec = Math.pow(10, +$('cl-r').value), years = +$('cl-y').value, scope = $('cl-s').value;
+    $('cl-rv').textContent = big(perSec) + '/s'; $('cl-yv').textContent = years + (years === 1 ? ' year' : ' years');
+    const r = collide(bits, perSec, years, scope);
+    $('cl-kpis').innerHTML = [
+      ['IDs generated', big(r.total), '', 'over ' + years + ' years'],
+      ['Chance of any collision', prob(r.p), r.p > 1e-6 ? 'bad' : r.p > 1e-12 ? 'meh' : 'good', scope === 'ms' ? 'only within the same ms' : 'across all IDs'],
+      ['50% collision after', big(r.half) + ' IDs', '', '≈ 1.18 × √(2^' + bits + ')'],
+      ['Expected collisions', r.expected < 0.001 ? r.expected.toExponential(1) : big(r.expected), r.expected > 0.001 ? 'bad' : 'good', 'n² / 2·space']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('cl-note').innerHTML = r.p > 1e-6 ? '<b>Not safe without a check.</b> Add a unique constraint and retry on conflict, add bits, or switch to a coordinated scheme (counter, Snowflake).' :
+      r.p > 1e-12 ? 'Unlikely, but put a unique constraint on the column anyway: it turns a silent overwrite into a retryable error.' :
+      '<b>Safe.</b> You are far more likely to see a disk or memory corruption than a collision. (Assumes a good random source: a weak or forked-seed RNG is the real risk.)';
+    return r;
+  }
+  ['cl-b', 'cl-r', 'cl-y', 'cl-s'].forEach(id => { $(id).oninput = renderCl; $(id).onchange = renderCl; });
+  renderCl();
+
+  /* ---------- 4. Snowflake designer ---------- */
+  function layout(tBits, wBits, unitMs) {
+    const sBits = 63 - tBits - wBits;
+    return { tBits, wBits, sBits, unitMs, lifetimeYears: Math.pow(2, tBits) * unitMs / (365.25 * 86400000), workers: Math.pow(2, wBits), perTick: Math.pow(2, sBits), perSecPerWorker: Math.pow(2, sBits) * 1000 / unitMs };
+  }
+  function makeId(L, epoch, nowMs, worker, seq) {
+    const t = BigInt(Math.floor((nowMs - epoch) / L.unitMs));
+    return (t << BigInt(L.wBits + L.sBits)) | (BigInt(worker) << BigInt(L.sBits)) | BigInt(seq);
+  }
+  function decode(L, epoch, id) {
+    const v = BigInt(id), sMask = (1n << BigInt(L.sBits)) - 1n, wMask = (1n << BigInt(L.wBits)) - 1n;
+    const seq = Number(v & sMask), worker = Number((v >> BigInt(L.sBits)) & wMask), t = Number(v >> BigInt(L.wBits + L.sBits));
+    return { ms: epoch + t * L.unitMs, worker, seq };
+  }
+  let sfIds = [];
+  function curLayout() {
+    let t = +$('sf-t').value, w = +$('sf-w').value;
+    if (63 - t - w < 0) { w = 63 - t; $('sf-w').value = w; }
+    return layout(t, w, +$('sf-u').value);
+  }
+  function renderSf() {
+    const L = curLayout(), epoch = +$('sf-e').value;
+    $('sf-tv').textContent = L.tBits; $('sf-wv').textContent = L.wBits;
+    const seg = (n, col, lbl) => n > 0 ? '<div style="flex:' + n + ';background:' + col + '">' + lbl + '<br>' + n + '</div>' : '';
+    $('sf-bits').innerHTML = seg(1, '#64748b', '0') + seg(L.tBits, '#ea580c', 'time') + seg(L.wBits, '#2563eb', 'worker') + seg(L.sBits, '#16a34a', 'seq');
+    const end = new Date(epoch + L.lifetimeYears * 365.25 * 86400000);
+    $('sf-kpis').innerHTML = [
+      ['Lifetime', L.lifetimeYears >= 1 ? L.lifetimeYears.toFixed(1) + ' years' : (L.lifetimeYears * 365).toFixed(0) + ' days', L.lifetimeYears < 20 ? 'bad' : L.lifetimeYears < 50 ? 'meh' : 'good', 'runs out ' + (isFinite(end.getTime()) && end.getUTCFullYear() < 100000 ? end.getUTCFullYear() : 'far in the future')],
+      ['Workers', big(L.workers), L.workers < 64 ? 'meh' : 'good', L.wBits + ' bits'],
+      ['IDs per tick per worker', big(L.perTick), L.perTick < 256 ? 'bad' : 'good', 'tick = ' + L.unitMs + ' ms'],
+      ['Max IDs / s (all workers)', big(L.perSecPerWorker * L.workers), '', big(L.perSecPerWorker) + ' per worker']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    renderSfIds(L, epoch);
+    return L;
+  }
+  function renderSfIds(L, epoch) {
+    let html = sfIds.map(x => { const d = decode(L, epoch, x.id); return '<div><b>' + x.id.toString() + '</b><span>' + new Date(d.ms).toISOString().replace('T', ' ').replace('Z', '') + ' · worker ' + d.worker + ' · seq ' + d.seq + '</span></div>'; }).join('');
+    const raw = ($('sf-in').value || '').trim();
+    if (raw) {
+      if (/^\d{1,19}$/.test(raw) && BigInt(raw) < (1n << 63n)) { const d = decode(L, epoch, raw); html = '<div><b>' + raw + ' (decoded)</b><span>' + new Date(d.ms).toISOString() + ' · worker ' + d.worker + ' · seq ' + d.seq + '</span></div>' + html; }
+      else html = '<div><b style="color:var(--bad)">Not a positive 63-bit integer</b></div>' + html;
+    }
+    $('sf-out').innerHTML = html || '<div><span>Click Generate. IDs from different workers in the same millisecond still sort by time first.</span></div>';
+  }
+  function generate(L, epoch, nowMs) {
+    const out = [], seqs = {};
+    for (let i = 0; i < 6; i++) {
+      const worker = 1 + (i % 3), t = nowMs + Math.floor(i / 3) * L.unitMs;
+      const key = worker + ':' + Math.floor((t - epoch) / L.unitMs); seqs[key] = (seqs[key] || 0);
+      out.push({ id: makeId(L, epoch, t, worker % L.workers, seqs[key]++ % L.perTick) });
+    }
+    return out.sort((a, b) => (a.id < b.id ? -1 : 1));
+  }
+  $('sf-gen').onclick = () => { const L = curLayout(); sfIds = generate(L, +$('sf-e').value, Date.now()); renderSf(); };
+  ['sf-t', 'sf-w', 'sf-u', 'sf-e'].forEach(id => { $(id).oninput = renderSf; $(id).onchange = renderSf; });
+  $('sf-in').oninput = renderSf;
+  renderSf();
+
+  /* ---------- 5. B-tree locality ---------- */
+  function btree(keys, cap) {
+    const leaves = [[]];   // each leaf a sorted array; leaves in key order
+    const mins = [-Infinity];
+    let splits = 0; const touched = new Array(keys.length);
+    function find(k) { let lo = 0, hi = mins.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (mins[m] <= k) lo = m; else hi = m - 1; } return lo; }
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i], li = find(k), leaf = leaves[li];
+      let pos = leaf.length; while (pos > 0 && leaf[pos - 1] > k) pos--;
+      if (leaf.length < cap) { leaf.splice(pos, 0, k); touched[i] = leaf; continue; }
+      splits++;
+      if (li === leaves.length - 1 && pos === leaf.length) {     // append at the right edge: start a new page
+        leaves.push([k]); mins.push(k); touched[i] = leaves[leaves.length - 1]; continue;
+      }
+      leaf.splice(pos, 0, k);
+      const right = leaf.splice(li === leaves.length - 1 ? Math.floor(cap * 0.9) : leaf.length >> 1);   // rightmost page: keep 90% left (PostgreSQL / SQL Server heuristics)
+      leaves.splice(li + 1, 0, right); mins.splice(li + 1, 0, right[0]);
+      touched[i] = pos < leaf.length ? leaf : right;
+    }
+    const n = keys.length, recent = new Set(touched.slice(Math.max(0, n - 2000)));
+    return { leaves: leaves.length, fill: n / (leaves.length * cap), splits, hot: recent.size, hotPct: recent.size / leaves.length };
+  }
+  function keysFor(kind, n) {
+    const r = rng(5), out = new Array(n);
+    for (let i = 0; i < n; i++) {
+      if (kind === 'seq') out[i] = i;
+      else if (kind === 'v7') out[i] = Math.floor(i / 20) * 1e6 + r() * 1e6;                 // 20 inserts per ms from several servers: ordered by ms, random within it
+      else if (kind === 'skew') out[i] = (i + Math.floor(r() * 4) * 50) * 1e3 + r() * 1e3;    // 4 app servers with clock skew of 0-150 inserts
+      else out[i] = r();
+    }
+    return out;
+  }
+  const KINDS = [['seq', 'IDENTITY / sequence'], ['v7', 'UUIDv7 / Snowflake (ordered per ms)'], ['skew', 'Time-ordered, 4 servers with clock skew'], ['rand', 'UUIDv4 (random)']];
+  function renderLo() {
+    const n = +$('lo-n').value, cap = +$('lo-c').value;
+    $('lo-nv').textContent = n.toLocaleString(); $('lo-cv').textContent = cap;
+    const res = KINDS.map(([k, name]) => ({ k, name, r: btree(keysFor(k, n), cap) }));
+    $('lo-table').innerHTML = '<tr><th>Key type</th><th>Leaf pages</th><th>Average page fill</th><th>Page splits</th><th>Pages touched by the last 2,000 inserts</th></tr>' +
+      res.map(({ name, r }) => '<tr><td><b>' + name + '</b></td><td>' + r.leaves.toLocaleString() + '</td><td class="' + (r.fill > 0.9 ? 'good' : r.fill > 0.8 ? 'meh' : 'bad') + '">' + Math.round(r.fill * 100) + '%</td><td>' + r.splits.toLocaleString() + '</td><td class="' + (r.hotPct < 0.1 ? 'good' : r.hotPct < 0.4 ? 'meh' : 'bad') + '">' + r.hot.toLocaleString() + ' (' + Math.round(r.hotPct * 100) + '% of the index)</td></tr>').join('');
+    const rnd = res[3].r, sq = res[0].r;
+    $('lo-note').innerHTML = 'Random keys need <b>' + Math.round(rnd.leaves / sq.leaves * 100 - 100) + '% more pages</b> for the same rows, and recent inserts touch <b>' + Math.round(rnd.hotPct * 100) + '%</b> of the index instead of a handful of pages. Once the index exceeds the buffer pool, most random inserts become a disk read plus a page split. Ordered-per-ms keys behave almost like a sequence (' + Math.round(res[1].r.fill * 100) + '% fill, tiny working set). With clock skew between servers the working set stays small, but inserts that land just behind the right edge split pages in half and leave them ' + Math.round(res[2].r.fill * 100) + '% full: cheap on memory, costly on space; periodic index rebuilds or a single ID source per shard fix it.';
+    return res;
+  }
+  ['lo-n', 'lo-c'].forEach(id => { $(id).onchange = renderLo; });
+  ['lo-n', 'lo-c'].forEach(id => { $(id).oninput = () => { $('lo-nv').textContent = (+$('lo-n').value).toLocaleString(); $('lo-cv').textContent = $('lo-c').value; }; });
+  renderLo();
+
+  /* ---------- 8. Vector clock playground ---------- */
+  let V;
+  const P = ['P1', 'P2', 'P3'];
+  function vcReset(empty) {
+    V = { L: [0, 0, 0], vc: [[0, 0, 0], [0, 0, 0], [0, 0, 0]], events: [], pending: [], names: [0, 0, 0] };
+    if (!empty) {
+      local(0); send(0, 1); local(2); deliver('oldest'); send(1, 2); local(2); deliver('oldest');
+    }
+    return V;
+  }
+  function stamp(p, type, extra) {
+    V.names[p]++; V.L[p]++; V.vc[p] = V.vc[p].slice(); V.vc[p][p]++;
+    const e = { id: 'abc'[p] + V.names[p], p, type, L: V.L[p], vc: V.vc[p].slice(), ...extra };
+    V.events.push(e); return e;
+  }
+  function local(p) { return stamp(p, 'local'); }
+  function send(from, to) { const e = stamp(from, 'send', { to }); V.pending.push({ from, to, L: e.L, vc: e.vc.slice(), send: e.id }); return e; }
+  function deliver(which) {
+    if (!V.pending.length) return null;
+    const m = which === 'newest' ? V.pending.pop() : V.pending.shift();
+    const p = m.to;
+    V.L[p] = Math.max(V.L[p], m.L); V.vc[p] = V.vc[p].map((v, i) => Math.max(v, m.vc[i]));
+    return stamp(p, 'recv', { from: m.from, sendId: m.send });
+  }
+  function relation(a, b) {
+    const le = a.vc.every((v, i) => v <= b.vc[i]), ge = a.vc.every((v, i) => v >= b.vc[i]);
+    if (le && !ge) return 'before'; if (ge && !le) return 'after'; if (le && ge) return 'same'; return 'concurrent';
+  }
+  function renderVc() {
+    const W = 760, H = 230, X0 = 50, rows = [50, 115, 180], n = V.events.length, step = Math.min(70, (W - X0 - 40) / Math.max(1, n));
+    const pos = {}; V.events.forEach((e, i) => pos[e.id] = { x: X0 + 30 + i * step, y: rows[e.p] });
+    let s = '';
+    P.forEach((p, i) => s += '<line x1="' + X0 + '" x2="' + (W - 10) + '" y1="' + rows[i] + '" y2="' + rows[i] + '" stroke="var(--border)" stroke-width="2"/><text x="10" y="' + (rows[i] + 4) + '" font-size="13" font-weight="700" fill="var(--text)">' + p + '</text>');
+    V.events.filter(e => e.type === 'recv').forEach(e => { const a = pos[e.sendId], b = pos[e.id]; s += '<line x1="' + a.x + '" y1="' + a.y + '" x2="' + b.x + '" y2="' + b.y + '" stroke="var(--c)" stroke-width="1.6" marker-end="url(#vcarr)"/>'; });
+    V.pending.forEach(m => { const a = pos[m.send]; s += '<line x1="' + a.x + '" y1="' + a.y + '" x2="' + (a.x + 30) + '" y2="' + (rows[m.to] + (rows[m.to] > a.y ? -25 : 25)) + '" stroke="var(--warn)" stroke-width="1.6" stroke-dasharray="4 3"/><text x="' + (a.x + 32) + '" y="' + (rows[m.to] + (rows[m.to] > a.y ? -25 : 30)) + '" font-size="10" fill="var(--warn)">in flight → ' + P[m.to] + '</text>'; });
+    V.events.forEach(e => { const q = pos[e.id]; s += '<circle cx="' + q.x + '" cy="' + q.y + '" r="6" fill="' + (e.type === 'local' ? 'var(--muted)' : 'var(--c)') + '"/><text x="' + q.x + '" y="' + (q.y - 11) + '" font-size="11" font-weight="700" text-anchor="middle" fill="var(--text)">' + e.id + '</text><text x="' + q.x + '" y="' + (q.y + 20) + '" font-size="9.5" text-anchor="middle" fill="var(--muted)">L' + e.L + ' [' + e.vc.join(',') + ']</text>'; });
+    $('vc-svg').innerHTML = '<defs><marker id="vcarr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--c)"/></marker></defs>' + s;
+    const opts = V.events.map(e => '<option value="' + e.id + '">' + e.id + ' (' + P[e.p] + ', ' + e.type + ')</option>').join('');
+    const pa = $('vc-a').value, pb = $('vc-b').value;
+    $('vc-a').innerHTML = opts; $('vc-b').innerHTML = opts;
+    const has = id => V.events.some(e => e.id === id);
+    $('vc-a').value = has(pa) ? pa : (V.events.find(e => e.id === 'c1') || V.events[0] || {}).id || '';
+    $('vc-b').value = has(pb) ? pb : (V.events.find(e => e.id === 'b1') || V.events[V.events.length - 1] || {}).id || '';
+    renderCmp();
+    $('vc-deliver').disabled = $('vc-deliver2').disabled = !V.pending.length;
+  }
+  function renderCmp() {
+    const a = V.events.find(e => e.id === $('vc-a').value), b = V.events.find(e => e.id === $('vc-b').value);
+    if (!a || !b) { $('vc-cmp').innerHTML = 'Add some events.'; return; }
+    const rel = relation(a, b);
+    const lam = a.L < b.L ? a.id + ' &lt; ' + b.id : a.L > b.L ? b.id + ' &lt; ' + a.id : 'equal';
+    const txt = rel === 'same' ? 'Same event.' : rel === 'concurrent' ? '<b>' + a.id + ' ∥ ' + b.id + ': concurrent.</b> Neither vector is ≤ the other, so neither could have influenced the other. In a database these would be conflicting writes to resolve.' :
+      '<b>' + (rel === 'before' ? a.id + ' → ' + b.id : b.id + ' → ' + a.id) + ': happened before.</b> Every entry of [' + (rel === 'before' ? a.vc : b.vc).join(',') + '] ≤ [' + (rel === 'before' ? b.vc : a.vc).join(',') + '], so there is a chain of events and messages from one to the other.';
+    $('vc-cmp').innerHTML = txt + '<br>Lamport clocks: L(' + a.id + ')=' + a.L + ', L(' + b.id + ')=' + b.L + ' → order ' + lam + (rel === 'concurrent' && a.L !== b.L ? '. <b>Lamport orders them anyway</b>: it can’t distinguish "caused" from "concurrent". That is what vector clocks add.' : '.');
+  }
+  document.querySelectorAll('[data-loc]').forEach(b => b.onclick = () => { local(+b.dataset.loc); renderVc(); });
+  $('vc-send').onclick = () => { const f = +$('vc-from').value, t = +$('vc-to').value; if (f === t) return; send(f, t); renderVc(); };
+  $('vc-deliver').onclick = () => { deliver('oldest'); renderVc(); };
+  $('vc-deliver2').onclick = () => { deliver('newest'); renderVc(); };
+  $('vc-reset').onclick = () => { vcReset(); $('vc-a').value = ''; renderVc(); };
+  $('vc-a').onchange = renderCmp; $('vc-b').onchange = renderCmp;
+  vcReset(); renderVc();
+
+  window.__idSim = { collide, layout, makeId, decode, generate, btree, keysFor, vc: { reset: vcReset, local, send, deliver, relation, state: () => V } };
+})();
+</script>
+</body>
+</html>

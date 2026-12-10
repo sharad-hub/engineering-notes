@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Design a URL Shortener</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #059669; --c-soft: #d1fae5; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #064e3b; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select, .form input[type=text] { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .chart { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .path { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; font-size: .84rem; }
+  .path span { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); text-align: center; }
+  .path span small { display: block; color: var(--muted); font-size: .72rem; }
+  .path i { color: var(--muted); font-style: normal; }
+  code.big { font-size: .95rem; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#059669">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔗 Design a URL shortener</h1>
+    <p>Part 15 of the System Design series. The classic warm-up design, done properly: requirements and estimates, API, how to generate short codes (counters, hashing, random, key ranges, bijective scrambling), data model, a read path built for a 100:1 read ratio with caching and the edge, 301 vs 302 and analytics, global scale and abuse prevention. With a capacity estimator, a code-generation lab and a cache sizing simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#req">1. Requirements</a>
+    <a href="#est">2. Capacity estimates ▶</a>
+    <a href="#api">3. API</a>
+    <a href="#codes">4. Generating short codes</a>
+    <a href="#codelab">5. Code generation lab ▶</a>
+    <a href="#data">6. Data model &amp; storage</a>
+    <a href="#hld">7. High-level design</a>
+    <a href="#cache">8. Read path &amp; cache sizing ▶</a>
+    <a href="#redirect">9. 301 vs 302 and analytics</a>
+    <a href="#global">10. Global scale &amp; reliability</a>
+    <a href="#abuse">11. Abuse &amp; security</a>
+    <a href="#clouds">12. Azure &amp; AWS reference</a>
+    <a href="#qa">13. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="req">
+    <h2>1. Requirements</h2>
+    <p class="lead">Spend the first five minutes here. The interesting parts of this design (code length, caching, consistency, abuse) all follow from numbers you agree on now.</p>
+    <div class="two">
+      <div>
+        <h3>Functional</h3>
+        <ul>
+          <li>Create a short link for a long URL; optional <b>custom alias</b> and <b>expiry</b>.</li>
+          <li>Redirect <code>sho.rt/Ab3xK9q</code> to the long URL.</li>
+          <li>Owner can disable / delete a link.</li>
+          <li>Click analytics: counts by day, country, referrer, device.</li>
+          <li><i>Out of scope (say so)</i>: link editing history, QR codes, team management.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Non-functional</h3>
+        <ul>
+          <li><b>Read-heavy</b>: ~100 redirects per link created.</li>
+          <li><b>Redirect latency</b>: p99 &lt; 50 ms server-side; links are on the critical path of someone else's page load.</li>
+          <li><b>Availability</b>: redirects 99.99% (a broken link is visible everywhere it was shared); creation 99.9% is acceptable.</li>
+          <li><b>Durability</b>: links never lost; codes never reused for a different URL.</li>
+          <li><b>Not guessable</b> enough that people can't enumerate private links.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="est">
+    <h2>2. Capacity estimates ▶</h2>
+    <div class="form">
+      <label><span>New links per day <b id="es-nv"></b></span><input type="range" id="es-n" min="5" max="9" step="0.1" value="8"></label>
+      <label><span>Redirects per link created <b id="es-rv"></b></span><input type="range" id="es-r" min="1" max="1000" step="1" value="100"></label>
+      <label><span>Keep links for <b id="es-yv"></b></span><input type="range" id="es-y" min="1" max="20" step="1" value="10"></label>
+      <label><span>Bytes per stored link <b id="es-bv"></b></span><input type="range" id="es-b" min="200" max="2000" step="50" value="500"></label>
+      <label><span>Peak / average ratio <b id="es-pv"></b></span><input type="range" id="es-p" min="1" max="10" step="0.5" value="3"></label>
+    </div>
+    <div class="kpis" id="es-kpis"></div>
+    <div class="callout info" id="es-note"></div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="api">
+    <h2>3. API</h2>
+<pre>POST /api/v1/links                          <span class="kw">Authorization: Bearer … ; Idempotency-Key: 6f1c…</span>
+{ "url": "https://example.com/very/long/path?utm=…", "alias": "launch-2026", "expiresAt": "2027-01-01T00:00:00Z" }
+→ 201 Created  { "code": "launch-2026", "shortUrl": "https://sho.rt/launch-2026", "expiresAt": "…" }
+→ 409 Conflict (alias taken)   400 (invalid / blocked URL)   429 (rate limited)
+
+GET /{code}                                 <span class="kw">public, no auth, the hot path</span>
+→ 302 Found   Location: https://example.com/very/long/path?utm=…   Cache-Control: private, max-age=90
+→ 404 (unknown)   410 Gone (expired / disabled)
+
+GET    /api/v1/links/{code}/stats?from=…&amp;to=…&amp;groupBy=day,country
+DELETE /api/v1/links/{code}</pre>
+    <div class="callout info"><b>Idempotency key</b> on create, so a retried POST doesn't create two links. Validate URLs (scheme http/https only, length cap ~2 KB, resolve-and-block private IP ranges if you ever fetch them), and check against malware / phishing lists before saving.</div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="codes">
+    <h2>4. Generating short codes</h2>
+    <p class="lead">With 62 characters (a–z, A–Z, 0–9), 7 characters give 62⁷ ≈ 3.5 trillion codes. The question is how to hand them out uniquely, quickly, and without making them guessable.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Strategy</th><th>How</th><th>Pros</th><th>Cons</th></tr>
+      <tr><td><b>Global counter → base62</b></td><td>Database sequence or Redis INCR, encode</td><td>Unique, short, simple</td><td>Single bottleneck; sequential codes are enumerable and leak volume</td></tr>
+      <tr><td><b>Key ranges (hi/lo)</b></td><td>Each app server reserves a block of 10,000 counter values from a coordinator (DB row, ZooKeeper)</td><td>No per-request coordination; unique</td><td>Still sequential within blocks; lost blocks on crash (harmless gaps)</td></tr>
+      <tr><td><b>Counter → bijective scramble</b></td><td>Pass the counter through a keyed permutation (Feistel network) before base62</td><td>Unique by construction <i>and</i> random-looking; no collision checks</td><td>Secret key must never change; not cryptographically strong unless designed to be</td></tr>
+      <tr><td><b>Random code + check</b></td><td>Generate random 7 chars, insert with a unique constraint, retry on conflict</td><td>Unguessable, stateless</td><td>Retries rise as the space fills; needs conditional insert</td></tr>
+      <tr><td><b>Hash of the URL</b></td><td>First 7 base62 chars of SHA-256(url [+ user])</td><td>Same URL → same code (dedupe)</td><td>Collisions must be detected and resolved (re-hash with salt); dedupe leaks that a URL was shortened before</td></tr>
+      <tr><td><b>Pre-generated key service</b></td><td>Offline job fills a table of unused random codes; servers claim batches</td><td>Fast, unguessable, no runtime collisions</td><td>Another service to run; claimed-but-unused keys</td></tr>
+      <tr><td><b>Snowflake ID → base62</b></td><td>64-bit time-ordered ID encoded (11 chars)</td><td>No coordination beyond worker IDs</td><td>Longer codes; time-ordered (guessable-ish)</td></tr>
+    </table></div>
+<pre><span class="kw">// Base62 encode + a 4-round Feistel scramble over 40 bits (counter &lt; 2^40 ≈ 1.1 trillion)</span>
+static readonly string A = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+static string Base62(ulong v, int len = 7) {
+    var c = new char[len];
+    for (int i = len - 1; i &gt;= 0; i--) { c[i] = A[(int)(v % 62)]; v /= 62; }
+    return new string(c);
+}
+static ulong Scramble(ulong n, uint[] keys) {          <span class="kw">// a bijection on [0, 2^40): unique in, unique out</span>
+    uint l = (uint)(n &gt;&gt; 20) &amp; 0xFFFFF, r = (uint)n &amp; 0xFFFFF;
+    foreach (var k in keys) { var t = l ^ (Round(r, k) &amp; 0xFFFFF); l = r; r = t; }
+    return ((ulong)l &lt;&lt; 20) | r;
+}
+static uint Round(uint x, uint k) { x ^= k; x *= 0x9E3779B1; return x ^ (x &gt;&gt; 15); }</pre>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="codelab">
+    <h2>5. Code generation lab ▶</h2>
+    <p class="lead">Five consecutive links created with each strategy. Then see what random codes cost as the key space fills up: each insert needs on average 1 / (1 − fill) attempts.</p>
+    <div class="form">
+      <label><span>Counter value (links created so far) <b id="cg-cv"></b></span><input type="range" id="cg-c" min="0" max="12" step="0.1" value="6"></label>
+      <label><span>Long URL (for the hash strategy)</span><input type="text" id="cg-u" value="https://example.com/products/trail-shoes?utm_source=newsletter"></label>
+      <label><span>Code length <b id="cg-lv"></b></span><input type="range" id="cg-l" min="5" max="9" step="1" value="7"></label>
+    </div>
+    <div class="tablewrap"><table id="cg-table"></table></div>
+    <svg id="cg-svg" class="chart" viewBox="0 0 760 230"></svg>
+    <div class="callout info" id="cg-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="data">
+    <h2>6. Data model &amp; storage</h2>
+    <div class="two">
+      <div>
+<pre>links
+  code         varchar(16)  PRIMARY KEY      <span class="kw">-- partition key in NoSQL</span>
+  long_url     varchar(2048)
+  owner_id     bigint
+  created_at   timestamp
+  expires_at   timestamp NULL                <span class="kw">-- TTL attribute</span>
+  status       ACTIVE | DISABLED | BLOCKED
+  url_hash     binary(32)                    <span class="kw">-- optional: dedupe per owner</span>
+
+owner_links    (owner_id, created_at DESC) → code   <span class="kw">-- "my links" page</span>
+click_daily    (code, day, country) → count         <span class="kw">-- analytics, separate store</span></pre>
+      </div>
+      <div>
+        <ul>
+          <li><b>Access pattern</b> is one key lookup by code, billions of rows, no joins: a <b>key-value / wide-column store</b> (DynamoDB, Cosmos DB, Cassandra) fits naturally and scales horizontally. A sharded relational database also works.</li>
+          <li><b>Create</b> uses a conditional insert (<code>attribute_not_exists(code)</code>, unique constraint) so a collision or a taken alias is detected atomically.</li>
+          <li><b>Expiry</b>: native TTL deletes in the background; the redirect path also checks <code>expires_at</code> because TTL deletion is lazy.</li>
+          <li><b>Never reuse codes</b>: a recycled code would send old shared links to a new destination. Mark deleted links as tombstones.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="hld">
+    <h2>7. High-level design</h2>
+    <h3>Redirect path (hot)</h3>
+    <div class="path">
+      <span>🌐 Browser</span><i>→</i>
+      <span>CDN / edge<small>cached 302s for hot codes</small></span><i>→</i>
+      <span>Redirect service<small>stateless, many regions</small></span><i>→</i>
+      <span>Redis<small>code → URL, LRU</small></span><i>→ miss →</i>
+      <span>Links DB<small>replica in region</small></span>
+    </div>
+    <h3>Create path</h3>
+    <div class="path">
+      <span>Client</span><i>→</i>
+      <span>API gateway<small>auth, rate limit</small></span><i>→</i>
+      <span>Link service<small>validate, safety check, get code</small></span><i>→</i>
+      <span>Code allocator<small>key ranges</small></span><i>+</i>
+      <span>Links DB<small>conditional insert</small></span>
+    </div>
+    <h3>Analytics path (async)</h3>
+    <div class="path">
+      <span>Redirect service</span><i>→ fire-and-forget →</i>
+      <span>Event stream<small>Kafka / Event Hubs</small></span><i>→</i>
+      <span>Stream aggregation<small>per minute / day</small></span><i>→</i>
+      <span>OLAP store<small>ClickHouse, ADX, Druid</small></span>
+    </div>
+    <div class="callout ok">The redirect service and the create service are <b>separate deployments</b>: different scaling (100:1), different availability targets, and a bad deploy of creation must never break redirects.</div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="cache">
+    <h2>8. Read path &amp; cache sizing ▶</h2>
+    <p class="lead">Clicks follow a power law (Zipf): a small fraction of links get most of the traffic, so a modest cache absorbs most reads. How much cache do you need? It depends on how skewed the traffic is.</p>
+    <div class="form">
+      <label><span>Distinct links receiving clicks <b id="zc-nv"></b></span><input type="range" id="zc-n" min="5" max="10" step="0.1" value="9"></label>
+      <label><span>Skew (Zipf exponent s) <b id="zc-sv"></b></span><input type="range" id="zc-s" min="0.6" max="1.3" step="0.05" value="1"></label>
+      <label><span>Cache holds this share of links <b id="zc-kv"></b></span><input type="range" id="zc-k" min="-4" max="0" step="0.1" value="-2"></label>
+      <label><span>Redirects per second (peak) <b id="zc-rv"></b></span><input type="range" id="zc-r" min="2" max="6" step="0.1" value="5"></label>
+    </div>
+    <div class="kpis" id="zc-kpis"></div>
+    <div class="tablewrap"><table id="zc-table"></table></div>
+    <div class="callout info" id="zc-note"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="redirect">
+    <h2>9. 301 vs 302 and analytics</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Status</th><th>Meaning</th><th>Effect</th><th>Choose when</th></tr>
+      <tr><td><b>301</b> Moved Permanently</td><td>Browsers and proxies may cache forever</td><td>Repeat clicks never reach you: less load, but lost analytics and you can't disable or change the link for those clients</td><td>Pure redirection, no analytics, links never change</td></tr>
+      <tr><td><b>302</b> Found / <b>307</b></td><td>Temporary; cache only as headers allow</td><td>Every click reaches your edge or service; full analytics; links can be disabled</td><td>Almost always (Bitly-style services use 301 + edge analytics or 302)</td></tr>
+    </table></div>
+    <ul>
+      <li><b>Never block the redirect on analytics</b>: emit the click event asynchronously (in-process buffer → stream). Losing a tiny fraction of click events in a crash is acceptable; a slow redirect is not.</li>
+      <li>Enrich downstream: geo from IP, device from User-Agent, bot filtering, deduplicate rapid repeats. Aggregate per minute into the OLAP store; serve dashboards from aggregates.</li>
+      <li>Caching 302s at the CDN for a short time (<code>max-age=60–300</code>) keeps most analytics if the CDN logs requests, and cuts origin load further.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="global">
+    <h2>10. Global scale &amp; reliability</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Redirects everywhere</b>: deploy the redirect service in several regions behind anycast / GeoDNS; each region reads from a local replica of the links table (global tables / multi-region reads).</li>
+          <li><b>Creates anywhere</b>: give each region its own counter range (or region bits in the code) so regions never collide without cross-region coordination.</li>
+          <li><b>Replication lag</b>: a link created in Europe and clicked in Asia 200 ms later may miss the local replica: on a miss, fall back to the home region (encoded in the code or a global lookup) before returning 404.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Failure modes</b>: cache down → DB must survive the full read load (or degrade with a stale-cache fallback); DB down → serve from cache and edge, fail creates; analytics stream down → buffer locally, drop if needed.</li>
+          <li><b>Hot links</b> (a link in a Super Bowl ad): the CDN absorbs them; an in-process LRU in the redirect service protects Redis from a single hot key.</li>
+          <li><b>Cleanup</b>: TTL for expired links; tombstones keep codes from being reused.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="abuse">
+    <h2>11. Abuse &amp; security</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Threat</th><th>Mitigation</th></tr>
+      <tr><td>Phishing / malware links hiding behind your trusted domain</td><td>Check URLs against Safe Browsing / Defender threat intelligence on create and periodically after; block and show an interstitial; report flow</td></tr>
+      <tr><td>Spam bots creating millions of links</td><td>Auth for creation, per-user and per-IP rate limits, CAPTCHA for anonymous use, reputation scores</td></tr>
+      <tr><td>Enumerating private links</td><td>Unguessable codes (scrambled or random), rate-limit 404s per IP, longer codes for sensitive links</td></tr>
+      <tr><td>Alias squatting and offensive words</td><td>Reserved word list, profanity filter on generated codes (or remove vowels from the alphabet)</td></tr>
+      <tr><td>Redirect loops (short link to another short link)</td><td>Detect own domain and known shorteners; limit chain depth</td></tr>
+      <tr><td>Open redirect used in attacks on your own app</td><td>Separate domain for short links; never redirect from your main domain based on user input</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="clouds">
+    <h2>12. Azure &amp; AWS reference</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Component</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Edge, WAF, global routing</td><td>Front Door (with rules engine / caching)</td><td>CloudFront + WAF, Route 53</td></tr>
+      <tr><td>Redirect and API services</td><td>Container Apps / AKS / Functions</td><td>Lambda (+ Lambda@Edge / CloudFront Functions), ECS, EKS</td></tr>
+      <tr><td>Links store</td><td>Cosmos DB (partition key = code, TTL, multi-region)</td><td>DynamoDB (TTL, global tables)</td></tr>
+      <tr><td>Cache</td><td>Azure Managed Redis</td><td>ElastiCache / DAX</td></tr>
+      <tr><td>Click stream and analytics</td><td>Event Hubs → Stream Analytics / ADX</td><td>Kinesis → Firehose → ClickHouse / Redshift / Athena</td></tr>
+      <tr><td>URL safety</td><td>Defender threat intelligence, Web Risk APIs</td><td>Google Safe Browsing / Web Risk API</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="qa">
+    <h2>13. Interview Q&amp;A</h2>
+    <details><summary>How long should the short code be?</summary>Long enough for all links you'll ever create with plenty of headroom. With base62, 7 characters give ~3.5 trillion codes; 100 million links a day for 10 years is ~365 billion, about 10% of the space, which keeps random-code retries rare. Shorter codes are fine for counter-based schemes (no collisions), longer if you need unguessability for private links.</details>
+    <details><summary>Counter or hash: which would you choose?</summary>A counter with key ranges per server, passed through a keyed bijective scramble (Feistel) and base62-encoded: unique by construction (no collision checks, no retries), random-looking, no central bottleneck. Hashing gives natural deduplication, but needs collision handling and makes "same URL, different owners/analytics" awkward. Random codes are simple and unguessable, with a conditional insert and a retry, as long as the space stays mostly empty.</details>
+    <details><summary>How do you make redirects fast and highly available?</summary>Separate, stateless redirect service in multiple regions; CDN caching of 302s for hot codes; Redis (plus a small in-process LRU) in front of a key-value store with local read replicas; asynchronous analytics; no dependency on the create path, auth or the analytics pipeline. Degrade gracefully: if the database is down, cached links still work.</details>
+    <details><summary>Should the same long URL always get the same short code?</summary>Usually not globally: different users want their own analytics, expiry and ability to delete, and global dedupe reveals that someone else shortened a URL. Dedupe per user (index on owner + URL hash) if the product wants it.</details>
+    <details><summary>How do you handle custom aliases?</summary>Same table, conditional insert so two users can't take the same alias; validate characters and length; reserved and profanity lists; aliases share the namespace with generated codes, so generated codes should use a disjoint format (for example a fixed length and character pattern aliases can't take) to avoid future collisions.</details>
+    <details><summary>How would you count clicks accurately at 100k redirects per second?</summary>Don't increment a counter per click in the links table (hot rows, write amplification). Emit click events to a partitioned stream, aggregate in a stream processor per code per minute, and write aggregates to an OLAP store. Use approximate structures (HyperLogLog for unique visitors) where exactness isn't needed. Accept small loss on crashes, or use at-least-once with idempotent aggregation keyed by event ID.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const big = v => v >= 1e12 ? (v / 1e12).toFixed(1) + ' trillion' : v >= 1e9 ? (v / 1e9).toFixed(1) + ' billion' : v >= 1e6 ? (v / 1e6).toFixed(1) + ' million' : v >= 1e3 ? Math.round(v).toLocaleString() : v.toFixed(v < 10 ? 1 : 0);
+  const bytes = b => b >= 1e15 ? (b / 1e15).toFixed(1) + ' PB' : b >= 1e12 ? (b / 1e12).toFixed(1) + ' TB' : b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : (b / 1e6).toFixed(0) + ' MB';
+  const A = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+
+  /* ---------- 2. Estimates ---------- */
+  function estimate(perDay, ratio, years, bytesPer, peak) {
+    const wps = perDay / 86400, rps = wps * ratio, total = perDay * 365 * years;
+    let len = 4; while (Math.pow(62, len) < total * 5) len++;      // keep the space ≤ 20% full
+    return { wps, rps, peakW: wps * peak, peakR: rps * peak, total, storage: total * bytesPer, len, fill: total / Math.pow(62, len), clicksPerDay: perDay * ratio, clickBytesPerDay: perDay * ratio * 100 };
+  }
+  function renderEs() {
+    const n = Math.round(Math.pow(10, +$('es-n').value)), r = +$('es-r').value, y = +$('es-y').value, b = +$('es-b').value, p = +$('es-p').value;
+    $('es-nv').textContent = big(n); $('es-rv').textContent = r + ' : 1'; $('es-yv').textContent = y + ' years'; $('es-bv').textContent = b + ' B'; $('es-pv').textContent = p + '×';
+    const e = estimate(n, r, y, b, p);
+    $('es-kpis').innerHTML = [
+      ['Creates per second', big(e.wps) + ' avg', '', big(e.peakW) + ' at peak'],
+      ['Redirects per second', big(e.rps) + ' avg', e.peakR > 1e6 ? 'meh' : '', big(e.peakR) + ' at peak'],
+      ['Links stored', big(e.total), '', bytes(e.storage) + ' before replication'],
+      ['Code length (base62)', e.len + ' chars', '', 'space ' + (e.fill * 100).toFixed(1) + '% full after ' + y + ' years']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('es-note').innerHTML = 'Click events: ' + big(e.clicksPerDay) + ' per day, ~' + bytes(e.clickBytesPerDay) + '/day raw at ~100 bytes each, so keep raw events short-term and aggregates long-term. ' +
+      (e.peakR > 2e5 ? 'At ' + big(e.peakR) + ' redirects/s, the cache and CDN carry the load; the database should only see misses.' : 'A few cache nodes and a modest database cluster handle this easily; the design challenge is availability and latency, not throughput.');
+    return e;
+  }
+  ['es-n', 'es-r', 'es-y', 'es-b', 'es-p'].forEach(id => { $(id).oninput = renderEs; $(id).onchange = renderEs; });
+  renderEs();
+
+  /* ---------- 5. Code lab ---------- */
+  function base62(v, len) { let s = ''; for (let i = 0; i < len; i++) { s = A[v % 62] + s; v = Math.floor(v / 62); } return s; }
+  const KEYS = [0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c];
+  function round(x, k) { x = (x ^ k) >>> 0; x = Math.imul(x, 0x9E3779B1) >>> 0; return (x ^ (x >>> 15)) >>> 0; }
+  function scramble(n) {                                            // 4-round Feistel over 40 bits
+    let l = Math.floor(n / 1048576) & 0xFFFFF, r = n % 1048576;
+    for (const k of KEYS) { const t = (l ^ (round(r, k) & 0xFFFFF)) >>> 0; l = r; r = t; }
+    return l * 1048576 + r;
+  }
+  function cyrb53(str, seed) { let h1 = 0xdeadbeef ^ seed, h2 = 0x41c6ce57 ^ seed; for (let i = 0; i < str.length; i++) { const ch = str.charCodeAt(i); h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677); } h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909); h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909); return 4294967296 * (2097151 & h2) + (h1 >>> 0); }
+  function rnd(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  function codes(counter, url, len) {
+    const r = rnd(counter + 1), space = Math.pow(62, len);
+    const seq = [], scr = [], ran = [], hsh = [];
+    for (let i = 0; i < 5; i++) {
+      const n = counter + i;
+      seq.push(base62(n % space, len));
+      scr.push(len >= 7 && n < 1099511627776 ? base62(scramble(n), len) : '(needs ≥ 7 chars)');
+      let s = ''; for (let j = 0; j < len; j++) s += A[Math.floor(r() * 62)]; ran.push(s);
+      hsh.push(base62(cyrb53(i ? url + '#' + i : url, 7) % space, len));
+    }
+    return { seq, scr, ran, hsh };
+  }
+  function renderCg() {
+    const counter = Math.floor(Math.pow(10, +$('cg-c').value)), url = $('cg-u').value || 'https://example.com', len = +$('cg-l').value;
+    $('cg-cv').textContent = big(counter); $('cg-lv').textContent = len + ' (' + big(Math.pow(62, len)) + ' codes)';
+    const c = codes(counter, url, len);
+    const row = (name, list, props) => '<tr><td><b>' + name + '</b></td><td>' + list.map(x => '<code class="big">' + x + '</code>').join(' ') + '</td><td>' + props + '</td></tr>';
+    $('cg-table').innerHTML = '<tr><th>Strategy</th><th>Next five codes</th><th>Properties</th></tr>' +
+      row('Counter → base62', c.seq, 'unique · <span style="color:var(--bad)">guessable, leaks volume</span>') +
+      row('Counter → Feistel → base62', c.scr, 'unique · random-looking · no checks') +
+      row('Random', c.ran, 'unguessable · needs uniqueness check') +
+      row('Hash of URL (+ salt on retry)', c.hsh, 'same URL → same first code · collisions need handling');
+    // retries vs fill chart
+    const W = 760, H = 230, X0 = 50, Y0 = 14, PW = W - X0 - 14, PH = H - Y0 - 40;
+    const x = f => X0 + f * PW, y = a => Y0 + PH - Math.min(1, Math.log10(a) / 2) * PH;    // attempts 1..100 on log scale
+    let s = '';
+    [1, 2, 5, 10, 100].forEach(a => s += '<line x1="' + X0 + '" x2="' + (X0 + PW) + '" y1="' + y(a) + '" y2="' + y(a) + '" stroke="var(--border)"/><text x="' + (X0 - 6) + '" y="' + (y(a) + 4) + '" font-size="10" text-anchor="end" fill="var(--muted)">' + a + '×</text>');
+    [0, 0.2, 0.4, 0.6, 0.8, 1].forEach(f => s += '<text x="' + x(f) + '" y="' + (H - 24) + '" font-size="10" text-anchor="middle" fill="var(--muted)">' + f * 100 + '%</text>');
+    s += '<text x="' + (X0 + PW) + '" y="' + (H - 6) + '" font-size="10" text-anchor="end" fill="var(--muted)">share of the code space already used · expected insert attempts for a random code</text>';
+    const pts = []; for (let f = 0; f <= 0.99; f += 0.01) pts.push(x(f).toFixed(1) + ',' + y(1 / (1 - f)).toFixed(1));
+    s += '<polyline fill="none" stroke="var(--c)" stroke-width="2.4" points="' + pts.join(' ') + '"/>';
+    const fill = Math.min(0.99, counter / Math.pow(62, len));
+    s += '<circle cx="' + x(fill) + '" cy="' + y(1 / (1 - fill)) + '" r="6" fill="var(--warn)"/><text x="' + (x(fill) + 10) + '" y="' + (y(1 / (1 - fill)) - 8) + '" font-size="11" fill="var(--text)">you: ' + (fill * 100).toFixed(fill < 0.01 ? 4 : 1) + '% full → ' + (1 / (1 - fill)).toFixed(fill < 0.01 ? 4 : 2) + ' attempts</text>';
+    $('cg-svg').innerHTML = s;
+    $('cg-note').innerHTML = 'With ' + big(counter) + ' links in a ' + len + '-character space the space is ' + (fill * 100).toFixed(fill < 0.01 ? 4 : 1) + '% full. Random codes stay cheap below ~50% (≤ 2 attempts on average) but each attempt is a round trip to the database, so pick a length that keeps the space under ~10% for its whole lifetime. Counter-based schemes never retry. The scrambled codes are a bijection: consecutive counters give unrelated-looking codes that can never collide.';
+    return c;
+  }
+  ['cg-c', 'cg-u', 'cg-l'].forEach(id => { $(id).oninput = renderCg; $(id).onchange = renderCg; });
+  renderCg();
+
+  /* ---------- 8. Zipf cache ---------- */
+  function H(n, s) {                                                 // generalised harmonic number, exact head + Euler-Maclaurin tail
+    const head = Math.min(n, 100000); let sum = 0;
+    for (let i = 1; i <= head; i++) sum += Math.pow(i, -s);
+    if (n > head) {
+      const a = head, tail = Math.abs(s - 1) < 1e-9 ? Math.log(n / a) : (Math.pow(n, 1 - s) - Math.pow(a, 1 - s)) / (1 - s);
+      sum += tail + (Math.pow(n, -s) - Math.pow(a, -s)) / 2;
+    }
+    return sum;
+  }
+  function zipfHit(n, s, k) { k = Math.max(1, Math.min(n, Math.round(k))); return H(k, s) / H(n, s); }
+  function renderZc() {
+    const n = Math.round(Math.pow(10, +$('zc-n').value)), s = +$('zc-s').value, share = Math.pow(10, +$('zc-k').value), rps = Math.pow(10, +$('zc-r').value);
+    $('zc-nv').textContent = big(n); $('zc-sv').textContent = s.toFixed(2); $('zc-kv').textContent = (share * 100).toFixed(share < 0.01 ? 2 : share < 0.1 ? 1 : 0) + '%'; $('zc-rv').textContent = big(rps) + '/s';
+    const k = n * share, hit = zipfHit(n, s, k), mem = k * 300;
+    $('zc-kpis').innerHTML = [
+      ['Cache hit ratio', (hit * 100).toFixed(1) + '%', hit > 0.95 ? 'good' : hit > 0.8 ? 'meh' : 'bad', big(k) + ' links cached'],
+      ['Cache memory', bytes(mem), mem > 5e11 ? 'meh' : '', '~300 bytes per entry incl. overhead'],
+      ['Database reads/s', big(rps * (1 - hit)), rps * (1 - hit) > 2e4 ? 'meh' : 'good', 'of ' + big(rps) + ' redirects/s'],
+      ['Top 1% of links get', (zipfHit(n, s, n * 0.01) * 100).toFixed(0) + '%', '', 'of all clicks']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const shares = [0.0001, 0.001, 0.01, 0.05, 0.2];
+    $('zc-table').innerHTML = '<tr><th>Cache size (share of links)</th>' + shares.map(x => '<th>' + (x * 100) + '%</th>').join('') + '</tr><tr><td><b>Hit ratio</b></td>' + shares.map(x => '<td>' + (zipfHit(n, s, n * x) * 100).toFixed(1) + '%</td>').join('') + '</tr><tr><td><b>Memory</b></td>' + shares.map(x => '<td>' + bytes(n * x * 300) + '</td>').join('') + '</tr>';
+    $('zc-note').innerHTML = 'With Zipf skew ' + s.toFixed(2) + ', caching ' + (share * 100).toFixed(share < 0.01 ? 2 : 1) + '% of links serves ' + (hit * 100).toFixed(1) + '% of redirects. ' + (s < 0.85 ? 'Flatter traffic (lots of long-tail links) needs much bigger caches; the CDN and an in-process LRU still absorb the very top. ' : 'Real link traffic is usually strongly skewed (s ≈ 1 or more), so a few GB of Redis go a long way. ') + 'Use LRU / LFU eviction and short TTLs (minutes) so disabled links stop redirecting quickly; invalidate explicitly on disable.';
+    return { hit, mem };
+  }
+  ['zc-n', 'zc-s', 'zc-k', 'zc-r'].forEach(id => { $(id).oninput = renderZc; $(id).onchange = renderZc; });
+  renderZc();
+
+  window.__urlSim = { estimate, base62, scramble, codes, H, zipfHit };
+})();
+</script>
+</body>
+</html>

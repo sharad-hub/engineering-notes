@@ -1,0 +1,773 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Parallel Programming in C#</title>
+<link rel="stylesheet" href="../style.css">
+<style>
+  :root {
+    --c: #7c3aed; --c-soft: #ede9fe; --ok: #16a34a; --ok-soft: #dcfce7; --bad: #dc2626; --bad-soft: #fee2e2;
+    --warn: #d97706; --warn-soft: #fef3c7; --info: #0284c7; --info-soft: #e0f2fe; --idle: #cbd5e1;
+    --code-bg: #0f172a; --code-text: #e2e8f0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --c-soft: #2e1065; --ok-soft: #052e16; --bad-soft: #450a0a; --warn-soft: #451a03; --info-soft: #082f49; --idle: #475569; --code-bg: #020617; }
+  }
+  .layout { display: grid; grid-template-columns: 220px 1fr; gap: 28px; align-items: start; }
+  .layout > div { min-width: 0; }
+  nav.toc { position: sticky; top: 16px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; font-size: .9rem; max-height: calc(100vh - 32px); overflow-y: auto; }
+  nav.toc b { display: block; margin-bottom: 6px; color: var(--c); }
+  nav.toc a { display: block; padding: 3px 0; text-decoration: none; color: var(--muted); }
+  nav.toc a:hover { color: var(--c); }
+  section { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 22px 24px; margin-bottom: 22px; }
+  section > h2 { margin: 0 0 4px; color: var(--c); font-size: 1.45rem; }
+  section > .lead { margin: 0 0 14px; color: var(--muted); }
+  h3 { margin: 22px 0 6px; font-size: 1.12rem; }
+  pre { background: var(--code-bg); color: var(--code-text); border-radius: 10px; padding: 14px 16px; overflow-x: auto; font: 13.5px/1.55 Consolas, "Cascadia Code", monospace; margin: 10px 0; }
+  code { font-family: Consolas, "Cascadia Code", monospace; font-size: .92em; }
+  p code, li code, td code, h3 code, .callout code, summary code { background: var(--c-soft); padding: 1px 5px; border-radius: 5px; }
+  .kw { color: #c4b5fd; } .ty { color: #5eead4; } .cm { color: #94a3b8; font-style: italic; } .st { color: #fcd34d; }
+  .callout { border-left: 5px solid var(--info); background: var(--info-soft); padding: 10px 14px; border-radius: 8px; margin: 12px 0; }
+  .callout.ok { border-color: var(--ok); background: var(--ok-soft); }
+  .callout.bad { border-color: var(--bad); background: var(--bad-soft); }
+  .callout.warn { border-color: var(--warn); background: var(--warn-soft); }
+  .callout ul, .callout ol { margin: 4px 0 0; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .two > * { min-width: 0; }
+  .tablewrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: .92rem; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { background: var(--c-soft); }
+  svg text { fill: var(--text); font-family: "Segoe UI", system-ui, sans-serif; }
+  .fig { background: var(--bg); border: 1px dashed var(--border); border-radius: 12px; padding: 12px; margin: 12px 0; }
+  .fig figcaption { font-size: .85rem; color: var(--muted); margin-top: 6px; text-align: center; }
+  details { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; margin: 8px 0; background: var(--bg); }
+  details summary { cursor: pointer; font-weight: 600; }
+  details[open] summary { color: var(--c); margin-bottom: 6px; }
+  .y { color: var(--ok); font-weight: 700; } .n { color: var(--bad); font-weight: 700; }
+  .btn { font: inherit; border: none; border-radius: 8px; padding: 7px 14px; cursor: pointer; background: var(--c); color: #fff; font-weight: 600; }
+  .btn.sec { background: transparent; color: var(--c); border: 1px solid var(--c); }
+  .btn:disabled { opacity: .4; cursor: default; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .anim-btn { font: inherit; font-size: .85rem; border: 1px solid var(--c); background: transparent; color: var(--c); border-radius: 8px; padding: 4px 12px; cursor: pointer; }
+  .paused * { animation-play-state: paused !important; }
+
+  /* concurrency vs parallelism */
+  .slice { animation: slicein 8s infinite both; }
+  @keyframes slicein { 0%, 3% { opacity: 0; } 7%, 100% { opacity: 1; } }
+
+  /* race demo */
+  .race { display: grid; grid-template-columns: 1fr 140px 1fr; gap: 12px; align-items: stretch; }
+  .thr { border: 2px solid var(--border); border-radius: 12px; padding: 10px; background: var(--bg); transition: all .25s; }
+  .thr h4 { margin: 0 0 6px; }
+  .thr .op { font-family: Consolas, monospace; font-size: .9rem; padding: 3px 8px; border-radius: 6px; margin: 3px 0; color: var(--muted); }
+  .thr .op.now { background: var(--c); color: #fff; }
+  .thr .op.done { color: var(--text); }
+  .thr .reg { margin-top: 8px; font-size: .85rem; } .thr .reg b { font-family: Consolas, monospace; }
+  .thr.active { border-color: var(--c); box-shadow: 0 0 0 3px var(--c-soft); }
+  .thr.blocked { border-color: var(--bad); background: var(--bad-soft); }
+  .shared { border: 2px dashed var(--warn); border-radius: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; background: var(--warn-soft); padding: 8px; }
+  .shared .val { font-size: 2.6rem; font-weight: 800; font-family: Consolas, monospace; }
+  .shared .lk { font-size: .8rem; margin-top: 4px; }
+  .narr { margin-top: 12px; padding: 10px 14px; border-radius: 10px; background: var(--c-soft); min-height: 3.2em; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+  .tabs button { font: inherit; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); cursor: pointer; }
+  .tabs button.on { background: var(--c); color: #fff; border-color: var(--c); }
+  .sim { margin-top: 14px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .sim > div { border: 1px solid var(--border); border-radius: 10px; padding: 10px; background: var(--bg); text-align: center; }
+  .sim .res { font: 700 1.6rem Consolas, monospace; }
+
+  /* semaphore demo */
+  .sem { display: grid; grid-template-columns: 1fr 1.3fr 1fr; gap: 12px; margin-top: 10px; }
+  .sem .zone { border: 1px solid var(--border); border-radius: 12px; padding: 10px; min-height: 150px; background: var(--bg); }
+  .sem .zone h4 { margin: 0 0 8px; font-size: .85rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .sem .zone.mid { border: 2px solid var(--c); }
+  .slots { display: grid; gap: 6px; }
+  .slot { height: 34px; border-radius: 8px; border: 2px dashed var(--idle); display: flex; align-items: center; padding: 0 8px; font-size: .85rem; position: relative; overflow: hidden; }
+  .slot .fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--ok-soft); z-index: 0; }
+  .slot span { position: relative; z-index: 1; }
+  .slot.busy { border-style: solid; border-color: var(--ok); }
+  .chip { display: inline-block; margin: 3px; padding: 4px 9px; border-radius: 999px; color: #fff; font-size: .8rem; font-weight: 600; animation: pop .35s ease; }
+  .chip.w { background: var(--warn); } .chip.d { background: var(--idle); color: var(--text); }
+  @keyframes pop { from { transform: scale(.3); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+  select { font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); }
+
+  /* deadlock */
+  .dash { stroke-dasharray: 6 6; animation: dashmove 1s linear infinite; }
+  @keyframes dashmove { to { stroke-dashoffset: -12; } }
+  .pulse { animation: pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+  .chunk { animation: chunk 6s infinite both; transform-box: fill-box; transform-origin: left; }
+  @keyframes chunk { 0% { transform: scaleX(0); } 60%, 100% { transform: scaleX(1); } }
+
+  @media (max-width: 860px) {
+    .layout { grid-template-columns: 1fr; }
+    nav.toc { position: static; max-height: none; }
+    .two, .sem { grid-template-columns: 1fr; }
+    .race { grid-template-columns: 1fr 1fr; }
+    .race .shared { grid-column: 1 / -1; order: -1; }
+    .sim { grid-template-columns: 1fr; }
+    section { padding: 18px 16px; }
+  }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0s !important; animation-iteration-count: 1 !important; } }
+</style>
+</head>
+<body style="--accent:#7c3aed">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← .NET / C# topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>⚡ Parallel programming &amp; synchronization in C#</h1>
+    <p>Part 7 of the .NET / C# series. TPL, Parallel.For/ForEachAsync, PLINQ, race conditions, lock, Interlocked, SemaphoreSlim, Mutex, ReaderWriterLockSlim, deadlocks and Channels</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#terms">1. Concurrency vs parallelism vs async</a>
+    <a href="#threads">2. Threads &amp; the ThreadPool</a>
+    <a href="#tpl">3. TPL: Task &amp; Parallel</a>
+    <a href="#foreachasync">4. Parallel.ForEachAsync</a>
+    <a href="#plinq">5. PLINQ</a>
+    <a href="#race">6. Race conditions ▶</a>
+    <a href="#lock">7. lock / Monitor</a>
+    <a href="#interlocked">8. Interlocked &amp; volatile</a>
+    <a href="#semaphore">9. SemaphoreSlim ▶</a>
+    <a href="#others">10. Mutex, RWLock, events, Barrier</a>
+    <a href="#compare">11. Which primitive? 🧭</a>
+    <a href="#deadlock">12. Deadlocks</a>
+    <a href="#pc">13. Producer/consumer: Channels</a>
+    <a href="#distributed">14. Multiple pods: distributed locks</a>
+    <a href="#pitfalls">15. Pitfalls</a>
+    <a href="#qa">16. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="terms">
+    <h2>1. Concurrency vs parallelism vs async</h2>
+    <p class="lead">These three get mixed up all the time. Interviewers often open with this question.</p>
+    <figure class="fig" id="fig-terms">
+      <svg viewBox="0 0 700 250" width="100%" role="img" aria-label="Concurrency interleaves tasks on one core; parallelism runs them simultaneously on many cores; async frees the thread while waiting">
+        <g font-size="12">
+          <text x="0" y="18" font-weight="700">Concurrency: many tasks in progress, taking turns (even on 1 core)</text>
+          <text x="0" y="48" font-size="11">Core 1</text>
+          <g transform="translate(60,32)">
+            <rect class="slice" style="animation-delay:0s"   x="0"   width="70" height="24" rx="4" fill="#0284c7"/>
+            <rect class="slice" style="animation-delay:.3s"  x="72"  width="70" height="24" rx="4" fill="#d97706"/>
+            <rect class="slice" style="animation-delay:.6s"  x="144" width="70" height="24" rx="4" fill="#0284c7"/>
+            <rect class="slice" style="animation-delay:.9s"  x="216" width="70" height="24" rx="4" fill="#16a34a"/>
+            <rect class="slice" style="animation-delay:1.2s" x="288" width="70" height="24" rx="4" fill="#d97706"/>
+            <rect class="slice" style="animation-delay:1.5s" x="360" width="70" height="24" rx="4" fill="#16a34a"/>
+            <text x="445" y="16" font-size="11" style="fill:#64748b">A, B, C interleaved by the scheduler</text>
+          </g>
+
+          <text x="0" y="102" font-weight="700">Parallelism: tasks literally run at the same time on different cores</text>
+          <g transform="translate(0,114)">
+            <text x="0" y="16" font-size="11">Core 1</text><rect class="slice" style="animation-delay:2.2s" x="60" width="215" height="22" rx="4" fill="#0284c7"/>
+            <text x="0" y="44" font-size="11">Core 2</text><rect class="slice" style="animation-delay:2.2s" x="60" y="28" width="215" height="22" rx="4" fill="#d97706"/>
+            <text x="0" y="72" font-size="11">Core 3</text><rect class="slice" style="animation-delay:2.2s" x="60" y="56" width="215" height="22" rx="4" fill="#16a34a"/>
+            <text x="290" y="44" font-size="11" style="fill:#64748b">same work, ~3× faster wall-clock: for CPU-bound work</text>
+          </g>
+
+          <text x="0" y="212" font-weight="700">Async: don't hold a thread while waiting for I/O</text>
+          <g transform="translate(60,220)">
+            <rect class="slice" style="animation-delay:3.4s" x="0" width="60" height="22" rx="4" fill="#0284c7"/>
+            <rect class="slice" style="animation-delay:3.6s" x="62" width="200" height="22" rx="4" fill="none" stroke="#0284c7" stroke-dasharray="4 3"/>
+            <text class="slice" style="animation-delay:3.6s" x="72" y="15" font-size="10.5" style="fill:#0284c7">waiting for DB… thread is free</text>
+            <rect class="slice" style="animation-delay:4s" x="264" width="50" height="22" rx="4" fill="#0284c7"/>
+            <text x="330" y="15" font-size="11" style="fill:#64748b">scalability for I/O-bound work</text>
+          </g>
+        </g>
+      </svg>
+      <figcaption><button class="anim-btn" data-toggle="fig-terms">⏯ Pause / play</button></figcaption>
+    </figure>
+    <div class="tablewrap"><table>
+      <tr><th>Work type</th><th>Goal</th><th>Use</th></tr>
+      <tr><td><b>CPU-bound</b> (image processing, hashing, calculations over big in-memory data)</td><td>Use all cores</td><td><code>Parallel.For/ForEach</code>, PLINQ, <code>Task.Run</code></td></tr>
+      <tr><td><b>I/O-bound</b> (HTTP, DB, files, queues)</td><td>Don't block threads; overlap waits</td><td><code>async/await</code>, <code>Task.WhenAll</code>, <code>Parallel.ForEachAsync</code> with a limit</td></tr>
+      <tr><td><b>Mixed pipelines</b> (read → transform → write)</td><td>Stages running concurrently with back-pressure</td><td><code>Channel&lt;T&gt;</code>, TPL Dataflow</td></tr>
+    </table></div>
+    <p>See also the <a href="async-await.html">async/await deep dive</a>.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="threads">
+    <h2>2. Threads &amp; the ThreadPool</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b><code>Thread</code></b>: an OS thread with a ~1 MB stack. Expensive to create. You rarely create one yourself today. Exceptions: a dedicated long-running loop, or special settings such as STA or priority.</li>
+          <li><b>ThreadPool</b>: a shared set of reusable worker threads. <code>Task.Run</code>, <code>Parallel.*</code>, PLINQ, timers and async continuations all run on it.</li>
+          <li>The pool <b>starts with about one thread per core</b> and adds more gradually (hill climbing) when work queues up. Blocking pool threads therefore leads to <b>starvation</b>.</li>
+        </ul>
+      </div>
+<pre class="hl">// Rarely needed: a dedicated thread
+var t = new Thread(() =&gt; Loop()) { IsBackground = true, Name = "poller" };
+t.Start();
+
+// Normal: queue work to the pool
+Task task = Task.Run(() =&gt; Compute());
+
+// Long-running hint: gets its own thread instead of a pool thread
+Task.Factory.StartNew(Loop, TaskCreationOptions.LongRunning);</pre>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="tpl">
+    <h2>3. TPL: Task Parallel Library</h2>
+    <p class="lead">TPL (<code>System.Threading.Tasks</code>) handles partitioning, scheduling and the thread pool for you. You describe the work; it spreads it across cores.</p>
+    <figure class="fig">
+      <svg viewBox="0 0 700 170" width="100%" role="img" aria-label="Parallel.For partitions a range into chunks processed on different cores">
+        <g font-size="12">
+          <text x="0" y="18" font-weight="700">Parallel.For(0, 1_000_000, …): the range is split into chunks, one worker per core</text>
+          <g transform="translate(0,34)">
+            <text x="0" y="16" font-size="11">Core 1</text><rect class="chunk" x="60" width="130" height="22" rx="4" fill="#0284c7"/><rect class="chunk" style="animation-delay:.3s" x="192" width="110" height="22" rx="4" fill="#0284c7" opacity=".75"/>
+            <text x="0" y="44" font-size="11">Core 2</text><rect class="chunk" x="60" y="28" width="150" height="22" rx="4" fill="#d97706"/><rect class="chunk" style="animation-delay:.4s" x="212" y="28" width="90" height="22" rx="4" fill="#d97706" opacity=".75"/>
+            <text x="0" y="72" font-size="11">Core 3</text><rect class="chunk" x="60" y="56" width="120" height="22" rx="4" fill="#16a34a"/><rect class="chunk" style="animation-delay:.3s" x="182" y="56" width="120" height="22" rx="4" fill="#16a34a" opacity=".75"/>
+            <text x="0" y="100" font-size="11">Core 4</text><rect class="chunk" x="60" y="84" width="140" height="22" rx="4" fill="#7c3aed"/><rect class="chunk" style="animation-delay:.35s" x="202" y="84" width="100" height="22" rx="4" fill="#7c3aed" opacity=".75"/>
+            <text x="320" y="30" font-size="11" style="fill:#64748b">Chunks grow dynamically; a core that finishes</text>
+            <text x="320" y="46" font-size="11" style="fill:#64748b">early takes more (load balancing / work stealing).</text>
+            <text x="320" y="78" font-size="11" style="fill:#64748b">The calling thread also participates, and</text>
+            <text x="320" y="94" font-size="11" style="fill:#64748b">Parallel.For BLOCKS until every chunk is done.</text>
+          </g>
+        </g>
+      </svg>
+    </figure>
+<pre class="hl">// Parallel.For: index-based loop across cores
+Parallel.For(0, images.Length, i =&gt; images[i] = Resize(images[i]));
+
+// Parallel.ForEach with options
+var opts = new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount, CancellationToken = ct };
+Parallel.ForEach(files, opts, file =&gt; Process(file));
+
+// Run a few independent actions in parallel
+Parallel.Invoke(() =&gt; BuildIndex(), () =&gt; WarmCache(), () =&gt; LoadConfig());
+
+// Stop early: Break (finish lower indexes) vs Stop (stop ASAP)
+Parallel.For(0, data.Length, (i, state) =&gt;
+{
+    if (data[i] == target) state.Stop();
+});</pre>
+    <h3>Aggregating results without contention: thread-local state</h3>
+<pre class="hl">// ❌ Every iteration fights over one lock: slower than a plain loop
+long total = 0;
+Parallel.ForEach(numbers, n =&gt; { lock (gate) total += n; });
+
+// ✅ Each worker sums locally, then merges ONCE at the end
+long sum = 0;
+Parallel.ForEach(numbers,
+    localInit: () =&gt; 0L,                                  // per-worker subtotal
+    body: (n, state, subtotal) =&gt; subtotal + n,            // no locking here
+    localFinally: subtotal =&gt; Interlocked.Add(ref sum, subtotal));   // merge once per worker</pre>
+    <div class="callout warn"><b>When parallel makes things slower:</b> very small loop bodies, where the scheduling overhead dominates; shared state behind a lock, which serializes everything; I/O work, which needs async rather than more threads; and <b>inside ASP.NET Core requests</b>, where the cores are already busy serving other requests, so parallelizing one request steals from the others.</div>
+    <div class="callout"><b>Exceptions:</b> <code>Parallel.For/ForEach/Invoke</code> collect the exceptions from all iterations and throw a single <code>AggregateException</code>. Inspect <code>ex.InnerExceptions</code>, or call <code>ex.Flatten()</code>.</div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="foreachasync">
+    <h2>4. <code>Parallel.ForEachAsync</code> (.NET 6+): async work with a limit</h2>
+    <p class="lead">The right tool for "call an API for each of 10,000 items, but no more than 8 at a time".</p>
+<pre class="hl">var opts = new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = ct };
+await Parallel.ForEachAsync(customerIds, opts, async (id, token) =&gt;
+{
+    var profile = await api.GetProfileAsync(id, token);
+    await db.SaveAsync(profile, token);
+});
+// Default MaxDegreeOfParallelism here = Environment.ProcessorCount. For I/O, set it deliberately
+// based on what the downstream API/DB can take, not on the number of cores.</pre>
+    <div class="callout bad"><b>Classic bug: async lambda in <code>Parallel.ForEach</code></b>
+<pre class="hl">// ❌ Parallel.ForEach takes an Action&lt;T&gt;, so the async lambda becomes ASYNC VOID.
+//    The loop "finishes" instantly, the work runs unobserved, and exceptions can crash the process.
+Parallel.ForEach(ids, async id =&gt; await api.CallAsync(id));
+
+// ✅ Parallel.ForEachAsync, or a SemaphoreSlim + Task.WhenAll (section 9)</pre></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="plinq">
+    <h2>5. PLINQ: parallel LINQ</h2>
+<pre class="hl">var primes = numbers
+    .AsParallel()                                  // opt in
+    .WithDegreeOfParallelism(4)                    // optional cap
+    .WithCancellation(ct)
+    .Where(IsPrime)                                // CPU-heavy predicate: a good fit
+    .ToList();                                     // order NOT preserved by default
+
+var ordered = numbers.AsParallel().AsOrdered().Select(Expensive).ToList();   // keeps order, costs extra
+
+numbers.AsParallel().Where(IsPrime).ForAll(p =&gt; bag.Add(p));   // ForAll: consume in parallel, skips the merge step</pre>
+    <div class="two">
+      <div class="callout ok" style="margin:0"><b>Good for:</b> expensive pure functions over large in-memory collections (thousands of items or more, with real CPU work per item).</div>
+      <div class="callout bad" style="margin:0"><b>Bad for:</b> small collections, cheap lambdas, I/O calls, lambdas with side effects or shared state, and EF Core <code>IQueryable</code>s (those execute in the database).</div>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="race">
+    <h2>6. Race conditions ▶</h2>
+    <p class="lead"><code>count++</code> looks like one operation, but it's three: <b>read</b>, <b>add</b>, <b>write</b>. If two threads interleave between those steps, an update is lost.</p>
+    <div class="tabs" id="race-tabs">
+      <button class="on" data-mode="unsafe">❌ No lock: count++</button>
+      <button data-mode="locked">✅ With lock</button>
+    </div>
+    <div class="race">
+      <div class="thr" id="th1"><h4>🧵 Thread 1</h4><div class="ops"></div><div class="reg">local register: <b>–</b></div></div>
+      <div class="shared"><div class="muted" style="font-size:.8rem">shared <code>count</code></div><div class="val" id="cnt">0</div><div class="lk" id="lk">🔓 unlocked</div></div>
+      <div class="thr" id="th2"><h4>🧵 Thread 2</h4><div class="ops"></div><div class="reg">local register: <b>–</b></div></div>
+    </div>
+    <div class="narr" id="narr"></div>
+    <div class="row" style="margin-top:10px">
+      <button class="btn sec" id="r-prev">◀ Prev</button>
+      <button class="btn" id="r-play">▶ Play</button>
+      <button class="btn sec" id="r-next">Next ▶</button>
+      <span class="muted" id="r-count"></span>
+    </div>
+
+    <h3>Run it for real (simulated): 4 threads × 25,000 increments</h3>
+    <p class="muted">The simulation interleaves read, add and write randomly, the way a real scheduler might. Expected total: 100,000.</p>
+    <div class="row"><button class="btn" id="sim-run">Run all three</button></div>
+    <div class="sim">
+      <div><div>❌ <code>count++</code></div><div class="res n" id="sim-a">–</div><div class="muted" id="sim-a2"></div></div>
+      <div><div>✅ <code>lock</code></div><div class="res y" id="sim-b">–</div><div class="muted">read-add-write is exclusive</div></div>
+      <div><div>✅ <code>Interlocked.Increment</code></div><div class="res y" id="sim-c">–</div><div class="muted">one atomic CPU instruction</div></div>
+    </div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="lock">
+    <h2>7. <code>lock</code> / <code>Monitor</code></h2>
+    <p class="lead">Mutual exclusion inside one process: only one thread at a time can be inside the block.</p>
+<pre class="hl">private readonly object _gate = new();          // private, dedicated, readonly
+private readonly Dictionary&lt;string, int&gt; _stock = new();
+
+public bool TryReserve(string sku, int qty)
+{
+    lock (_gate)                                 // check-then-act must be atomic
+    {
+        if (_stock.GetValueOrDefault(sku) &lt; qty) return false;
+        _stock[sku] -= qty;
+        return true;
+    }
+}
+
+// What the compiler generates for lock:
+bool taken = false;
+try { Monitor.Enter(_gate, ref taken); /* body */ }
+finally { if (taken) Monitor.Exit(_gate); }
+
+// .NET 9 / C# 13: a dedicated Lock type (faster, clearer intent)
+private readonly System.Threading.Lock _lock = new();
+lock (_lock) { /* ... */ }</pre>
+    <div class="two">
+      <div class="callout ok" style="margin:0"><b>Rules</b>
+        <ul>
+          <li>Lock on a <b>private readonly</b> object, never on <code>this</code>, <code>typeof(X)</code> or a string (others can lock on those too).</li>
+          <li>Keep the critical section <b>short</b>. No I/O, no calls to unknown code.</li>
+          <li>Protect <b>all</b> reads and writes of the shared state with the <b>same</b> lock.</li>
+        </ul></div>
+      <div class="callout warn" style="margin:0"><b>Facts interviewers check</b>
+        <ul>
+          <li><code>lock</code> is <b>reentrant</b>: the same thread can enter again.</li>
+          <li>It has <b>thread affinity</b>: it must be released by the thread that took it.</li>
+          <li>You <b>can't <code>await</code> inside <code>lock</code></b> (it's a compile error), because the code after the await may run on another thread. Use <code>SemaphoreSlim</code>.</li>
+          <li><code>Monitor.TryEnter(obj, timeout)</code> avoids waiting forever.</li>
+        </ul></div>
+    </div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="interlocked">
+    <h2>8. <code>Interlocked</code> &amp; <code>volatile</code>: lock-free basics</h2>
+<pre class="hl">Interlocked.Increment(ref _requests);                 // atomic ++
+Interlocked.Add(ref _bytes, chunk.Length);
+long old = Interlocked.Exchange(ref _current, 0);     // swap, return the old value (e.g. flush counters)
+
+// Compare-and-swap (CAS): the building block of lock-free code
+// "set to newValue only if it is still what I read; otherwise retry"
+double seen, updated;
+do
+{
+    seen = _maxLatency;
+    updated = Math.Max(seen, latency);
+} while (Interlocked.CompareExchange(ref _maxLatency, updated, seen) != seen);
+
+// Lazy one-time init without a lock
+_instance ??= CreateExpensive();                       // ❌ race: may create twice
+if (_instance is null)
+    Interlocked.CompareExchange(ref _instance, CreateExpensive(), null);   // ✅ only one result is published (extras may be created, then discarded)
+// …or simply: Lazy&lt;T&gt; (thread-safe by default) / LazyInitializer.EnsureInitialized</pre>
+    <div class="callout"><b><code>volatile</code></b> stops the compiler, JIT and CPU from caching or reordering reads and writes of that field. It guarantees <b>visibility, not atomicity</b>: <code>volatile int x; x++;</code> is still a race. Use it for simple flags like <code>volatile bool _stopRequested</code>. For anything else, use <code>Interlocked</code> or a lock.</div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="semaphore">
+    <h2>9. <code>SemaphoreSlim</code>: "at most N at a time" ▶</h2>
+    <p class="lead">A lock lets <b>1</b> thread in. A semaphore lets <b>N</b> in. <code>SemaphoreSlim</code> also supports <b>await</b>, which makes it the standard async lock and throttle.</p>
+    <div class="row">
+      <label>Capacity (initialCount): <select id="sem-cap"><option value="1">1 (= async lock)</option><option value="2">2</option><option value="3" selected>3</option><option value="4">4</option></select></label>
+      <button class="btn" id="sem-add">+ 5 requests</button>
+      <button class="btn sec" id="sem-reset">Reset</button>
+    </div>
+    <div class="sem">
+      <div class="zone"><h4>⏳ Waiting: <code>await WaitAsync()</code></h4><div id="sem-wait"></div></div>
+      <div class="zone mid"><h4>🔐 Inside: CurrentCount = <b id="sem-cc">3</b></h4><div class="slots" id="sem-slots"></div></div>
+      <div class="zone"><h4>✅ Done: <code>Release()</code></h4><div id="sem-done"></div></div>
+    </div>
+<pre class="hl">// 1) Async throttle: at most 5 concurrent calls to a fragile downstream API
+private static readonly SemaphoreSlim _throttle = new(initialCount: 5, maxCount: 5);
+
+var tasks = orderIds.Select(async id =&gt;
+{
+    await _throttle.WaitAsync(ct);
+    try   { return await paymentsApi.GetStatusAsync(id, ct); }
+    finally { _throttle.Release(); }                  // ALWAYS in finally
+});
+var results = await Task.WhenAll(tasks);
+
+// 2) Async lock (capacity 1): protect state across an await
+private readonly SemaphoreSlim _mutex = new(1, 1);
+public async Task RefreshTokenAsync()
+{
+    await _mutex.WaitAsync();
+    try
+    {
+        if (_token.IsValid) return;                   // double-check after acquiring
+        _token = await _auth.GetTokenAsync();         // ✅ await inside is fine
+    }
+    finally { _mutex.Release(); }
+}</pre>
+    <div class="callout warn"><b>SemaphoreSlim gotchas:</b> it's <b>not reentrant</b> (waiting twice on the same flow with capacity 1 deadlocks you), it has <b>no thread affinity</b> (any code can call <code>Release</code>, even by mistake), releasing more than <code>maxCount</code> throws <code>SemaphoreFullException</code>, and it only works <b>within one process</b>.</div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="others">
+    <h2>10. Other primitives: Mutex, Semaphore, ReaderWriterLockSlim, events, Barrier</h2>
+    <h3><code>Mutex</code>: cross-process lock (kernel object)</h3>
+<pre class="hl">// Single-instance app / coordinate processes on the same machine
+using var mutex = new Mutex(initiallyOwned: false, name: @"Global\MyApp.Importer");
+if (!mutex.WaitOne(TimeSpan.Zero)) { Console.WriteLine("Already running"); return; }
+try { RunImport(); }
+finally { mutex.ReleaseMutex(); }       // must be released by the SAME thread → never across await</pre>
+    <p><code>Semaphore</code> (not Slim) is the kernel version of a semaphore and can be named for cross-process use. Named semaphores are supported on Windows only. Both are roughly 10–100× slower than the Slim or Monitor versions, so use them only when you need cross-process behaviour.</p>
+
+    <h3><code>ReaderWriterLockSlim</code>: many readers OR one writer</h3>
+<pre class="hl">private readonly ReaderWriterLockSlim _rw = new();
+public Price Get(string sku)
+{
+    _rw.EnterReadLock();                    // many readers at once
+    try { return _prices[sku]; } finally { _rw.ExitReadLock(); }
+}
+public void Update(string sku, Price p)
+{
+    _rw.EnterWriteLock();                   // exclusive: waits for readers to leave
+    try { _prices[sku] = p; } finally { _rw.ExitWriteLock(); }
+}</pre>
+    <p>Worth it only when reads <b>vastly</b> outnumber writes <b>and</b> the read section isn't trivial. Otherwise a plain <code>lock</code> is often faster. It isn't async-compatible. A common modern alternative is an immutable snapshot swapped with <code>Interlocked.Exchange</code> or <code>Volatile.Write</code>.</p>
+
+    <h3>Signaling &amp; coordination</h3>
+    <div class="tablewrap"><table>
+      <tr><th>Type</th><th>Behaviour</th><th>Example</th></tr>
+      <tr><td><code>ManualResetEventSlim</code></td><td>A gate: <code>Set()</code> opens it for <b>everyone</b> until <code>Reset()</code></td><td>"Wait until the cache is warmed up"</td></tr>
+      <tr><td><code>AutoResetEvent</code></td><td>A turnstile: <code>Set()</code> lets <b>one</b> waiter through, then closes automatically</td><td>Hand off one work item at a time</td></tr>
+      <tr><td><code>CountdownEvent</code></td><td>Waits until it has been signaled N times</td><td>Wait until 10 workers report "done"</td></tr>
+      <tr><td><code>Barrier</code></td><td>N participants wait for each other at the end of each phase</td><td>Phased simulations and iterative algorithms</td></tr>
+      <tr><td><code>TaskCompletionSource</code></td><td>The async-friendly "event": await a Task that you complete manually</td><td>Await a callback or a one-time signal</td></tr>
+      <tr><td><code>SpinLock</code> / <code>SpinWait</code></td><td>Busy-waits instead of sleeping; only for extremely short sections</td><td>Low-level library code. Rarely the right answer.</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="compare">
+    <h2>11. Which primitive should I use? 🧭</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Primitive</th><th>Allows</th><th>await-friendly</th><th>Cross-process</th><th>Reentrant</th><th>Relative cost</th><th>Use for</th></tr>
+      <tr><td><code>Interlocked</code></td><td>Atomic op on one variable</td><td class="y">n/a</td><td class="n">No</td><td>n/a</td><td>⚡ Cheapest</td><td>Counters, flags, CAS</td></tr>
+      <tr><td><code>lock</code> / <code>Lock</code></td><td>1</td><td class="n">No</td><td class="n">No</td><td class="y">Yes</td><td>⚡ Cheap</td><td>Default for sync critical sections</td></tr>
+      <tr><td><code>SemaphoreSlim</code></td><td>N</td><td class="y">Yes</td><td class="n">No</td><td class="n">No</td><td>⚡ Cheap</td><td>Async lock, throttling</td></tr>
+      <tr><td><code>ReaderWriterLockSlim</code></td><td>Many readers or 1 writer</td><td class="n">No</td><td class="n">No</td><td>Optional</td><td>Medium</td><td>Read-heavy shared data</td></tr>
+      <tr><td><code>Mutex</code></td><td>1</td><td class="n">No</td><td class="y">Yes (named)</td><td class="y">Yes</td><td>🐢 Kernel</td><td>Single instance, cross-process</td></tr>
+      <tr><td><code>Semaphore</code></td><td>N</td><td class="n">No</td><td class="y">Yes (Windows)</td><td class="n">No</td><td>🐢 Kernel</td><td>Cross-process throttling</td></tr>
+      <tr><td>Concurrent collections</td><td>Thread-safe data structure</td><td class="y">n/a</td><td class="n">No</td><td>n/a</td><td>Low</td><td>Shared dictionaries and queues: <a href="collections.html#concurrent">see collections</a></td></tr>
+      <tr><td>Distributed lock (Redis, Blob lease, DB)</td><td>1 across machines</td><td class="y">Yes</td><td class="y">Across pods</td><td class="n">No</td><td>🐌 Network</td><td>Multiple pods or instances: section 14</td></tr>
+    </table></div>
+    <div class="callout ok"><b>Decision order:</b> avoid shared mutable state (immutability, message passing) → a concurrent collection → <code>Interlocked</code> → <code>lock</code> → <code>SemaphoreSlim</code> if the critical section contains <code>await</code> → kernel or distributed locks only when you have to cross a process boundary.</div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="deadlock">
+    <h2>12. Deadlocks</h2>
+    <p class="lead">Two threads, each holding one lock and waiting for the other's. Neither can ever continue.</p>
+    <figure class="fig">
+      <svg viewBox="0 0 700 220" width="100%" role="img" aria-label="Thread 1 holds lock A and waits for B; thread 2 holds B and waits for A">
+        <defs><marker id="ad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#dc2626"/></marker>
+              <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#16a34a"/></marker></defs>
+        <g font-size="13">
+          <rect x="40" y="30" width="170" height="56" rx="10" fill="#e0f2fe" stroke="#0284c7" stroke-width="2"/><text x="125" y="63" text-anchor="middle" font-weight="700" style="fill:#1e293b">🧵 Thread 1</text>
+          <rect x="490" y="30" width="170" height="56" rx="10" fill="#fef3c7" stroke="#d97706" stroke-width="2"/><text x="575" y="63" text-anchor="middle" font-weight="700" style="fill:#1e293b">🧵 Thread 2</text>
+          <rect x="40" y="140" width="170" height="50" rx="10" fill="#7c3aed"/><text x="125" y="170" text-anchor="middle" style="fill:#fff" font-weight="700">🔒 Lock A (accounts)</text>
+          <rect x="490" y="140" width="170" height="50" rx="10" fill="#7c3aed"/><text x="575" y="170" text-anchor="middle" style="fill:#fff" font-weight="700">🔒 Lock B (ledger)</text>
+        </g>
+        <g stroke-width="2.5" fill="none">
+          <path d="M125 138 V88" stroke="#16a34a" marker-end="url(#ah)"/><path d="M575 138 V88" stroke="#16a34a" marker-end="url(#ah)"/>
+          <path class="dash" d="M210 70 C350 80 420 120 488 158" stroke="#dc2626" marker-end="url(#ad)"/>
+          <path class="dash" d="M490 70 C350 80 280 120 212 158" stroke="#dc2626" marker-end="url(#ad)"/>
+        </g>
+        <g font-size="11"><text x="132" y="118" style="fill:#16a34a">holds</text><text x="582" y="118" style="fill:#16a34a">holds</text>
+          <text x="258" y="96" style="fill:#dc2626">waits for B</text><text x="392" y="96" style="fill:#dc2626">waits for A</text></g>
+        <text class="pulse" x="350" y="210" text-anchor="middle" font-size="16" font-weight="800" style="fill:#dc2626">🔒 DEADLOCK: both wait forever</text>
+      </svg>
+    </figure>
+    <div class="two">
+<pre class="hl">// ❌ Transfer(a, b) and Transfer(b, a) at the same time
+void Transfer(Account from, Account to, decimal amt)
+{
+    lock (from)
+    lock (to)
+    { from.Balance -= amt; to.Balance += amt; }
+}</pre>
+<pre class="hl">// ✅ Always acquire locks in a global order
+void Transfer(Account from, Account to, decimal amt)
+{
+    var (first, second) = from.Id &lt; to.Id ? (from, to) : (to, from);
+    lock (first)
+    lock (second)
+    { from.Balance -= amt; to.Balance += amt; }
+}</pre>
+    </div>
+    <div class="callout"><b>The four conditions</b> (all four are needed for a deadlock, so break any one): <b>mutual exclusion</b>, <b>hold and wait</b>, <b>no preemption</b>, <b>circular wait</b>. Practical fixes: a consistent lock order, one coarse lock instead of two, timeouts (<code>Monitor.TryEnter</code>, <code>WaitAsync(timeout)</code>), never calling unknown code or raising events while holding a lock, and avoiding sync-over-async (<code>.Result</code>). See the <a href="async-await.html#deadlock">async deadlock</a>.</div>
+    <p><b>Related:</b> a <b>livelock</b> is when threads keep reacting to each other without making progress. <b>Starvation</b> is when a thread never gets the lock, or the thread pool never gets a free thread.</p>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="pc">
+    <h2>13. Producer/consumer with <code>Channel&lt;T&gt;</code></h2>
+    <p class="lead">Often the best way to avoid locks is to <b>not share state at all</b> and pass messages instead.</p>
+<pre class="hl">var channel = Channel.CreateBounded&lt;Order&gt;(new BoundedChannelOptions(1000)
+{
+    FullMode = BoundedChannelFullMode.Wait          // back-pressure: producers wait when full
+});
+
+// Producer
+_ = Task.Run(async () =&gt;
+{
+    await foreach (var order in ReadOrdersAsync(ct))
+        await channel.Writer.WriteAsync(order, ct);
+    channel.Writer.Complete();                      // no more items
+});
+
+// 4 consumers processing concurrently
+var consumers = Enumerable.Range(0, 4).Select(_ =&gt; Task.Run(async () =&gt;
+{
+    await foreach (var order in channel.Reader.ReadAllAsync(ct))
+        await ProcessAsync(order, ct);
+}));
+await Task.WhenAll(consumers);</pre>
+    <p><b>TPL Dataflow</b> (<code>TransformBlock</code>, <code>ActionBlock</code>, <code>BatchBlock</code>, each with <code>MaxDegreeOfParallelism</code> and <code>BoundedCapacity</code>) is a higher-level option for multi-stage pipelines. In ASP.NET Core, run consumers in a <code>BackgroundService</code>.</p>
+  </section>
+
+  <!-- ============ 14 ============ -->
+  <section id="distributed">
+    <h2>14. Multiple pods: in-process locks are not enough</h2>
+    <div class="callout bad"><b>Classic senior-interview trap:</b> "We put a <code>lock</code> around the 'generate invoice number' code, but we still get duplicates." With 3 replicas on AKS, each pod has its <b>own</b> lock, so the lock protects nothing across pods.</div>
+    <div class="tablewrap"><table>
+      <tr><th>Option</th><th>How</th><th>Notes</th></tr>
+      <tr><td><b>Database constraint</b> (preferred)</td><td>Unique index, sequences, <code>rowversion</code> optimistic concurrency</td><td>Simplest and most correct. Let the DB arbitrate.</td></tr>
+      <tr><td>Optimistic concurrency</td><td>EF Core concurrency token → <code>DbUpdateConcurrencyException</code> → retry</td><td>Great when conflicts are rare</td></tr>
+      <tr><td>Redis lock</td><td><code>SET key value NX PX 30000</code>; release only if the value matches; or the RedLock.net library</td><td>Needs a TTL and a fencing token for safety</td></tr>
+      <tr><td>Azure Blob lease</td><td>Acquire a lease (15–60 s, or infinite) on a blob, then renew it</td><td>Good for leader election of a single job runner</td></tr>
+      <tr><td>SQL app lock</td><td><code>sp_getapplock</code></td><td>Already have SQL Server? There's nothing new to run.</td></tr>
+      <tr><td>Avoid the need</td><td>Partitioned queues (Service Bus sessions, Kafka partitions keyed by entity)</td><td>One consumer per key means no lock is needed</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 15 ============ -->
+  <section id="pitfalls">
+    <h2>15. Pitfalls cheat sheet</h2>
+    <div class="tablewrap"><table>
+      <tr><th>❌ Don't</th><th>✅ Do</th><th>Why</th></tr>
+      <tr><td><code>Parallel.ForEach(items, async x =&gt; …)</code></td><td><code>Parallel.ForEachAsync</code></td><td>The async lambda becomes async void, so nothing is awaited</td></tr>
+      <tr><td><code>await</code> inside <code>lock</code> (it won't compile) or <code>Monitor</code>/<code>Mutex</code> held across await</td><td><code>SemaphoreSlim.WaitAsync</code></td><td>Thread affinity: the code may resume on another thread</td></tr>
+      <tr><td><code>lock(this)</code>, <code>lock(typeof(X))</code>, <code>lock("key")</code></td><td><code>private readonly object _gate</code></td><td>Outside code can take the same lock, causing deadlocks</td></tr>
+      <tr><td><code>Task.WhenAll</code> over 10,000 HTTP calls</td><td>A throttle (<code>ForEachAsync</code>, <code>SemaphoreSlim</code>)</td><td>Socket exhaustion, downstream overload, 429s</td></tr>
+      <tr><td><code>Parallel.For</code> inside an ASP.NET Core request</td><td>Usually sequential, or offload to a background job</td><td>Steals cores from other requests and hurts p99 latency</td></tr>
+      <tr><td><code>List&lt;T&gt;.Add</code> from parallel threads</td><td>Thread-local aggregation, a <code>ConcurrentBag</code>, or PLINQ <code>ToList</code></td><td>Corrupts the list and loses items, sometimes with no exception</td></tr>
+      <tr><td><code>volatile</code> for a counter</td><td><code>Interlocked</code></td><td>Visibility is not atomicity</td></tr>
+      <tr><td>Long work or I/O inside a lock</td><td>Copy data out, then release the lock</td><td>Contention and convoys</td></tr>
+      <tr><td>Per-thread counters packed together in an array</td><td>Pad them, or use locals and merge</td><td><b>False sharing</b>: different cores fight over the same 64-byte cache line</td></tr>
+      <tr><td><code>Thread.Sleep</code> to "wait for the other thread"</td><td>Proper signaling (events, TCS, Channels)</td><td>Timing-dependent bugs, wasted threads</td></tr>
+      <tr><td>In-memory <code>lock</code> for correctness across replicas</td><td>DB constraints or a distributed lock</td><td>Each pod has its own lock</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 16 ============ -->
+  <section id="qa">
+    <h2>16. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>Concurrency vs parallelism vs asynchrony?</summary>Concurrency means multiple tasks are in progress over the same period, possibly interleaved on one core. Parallelism means they execute at the same instant on multiple cores, which helps CPU-bound work. Asynchrony means not blocking a thread while waiting, typically for I/O, which helps scalability. Async code can be concurrent without being parallel.</details>
+    <details><summary>Task.Run vs Parallel.ForEach vs Task.WhenAll?</summary><code>Task.Run</code> queues one CPU-bound delegate to the pool. <code>Parallel.ForEach</code> partitions a collection across cores for CPU-bound work and blocks until it's done. <code>Task.WhenAll</code> awaits many already-started tasks, typically I/O, without blocking. For async work over a collection with a limit, use <code>Parallel.ForEachAsync</code>.</details>
+    <details><summary>lock vs SemaphoreSlim vs Mutex?</summary><code>lock</code>: one thread, in-process, reentrant, has thread affinity, can't contain an await. <code>SemaphoreSlim</code>: N holders, in-process, supports WaitAsync, not reentrant, no affinity. Use it for async locks and throttling. <code>Mutex</code>: a kernel object that can be named for cross-process use, with thread affinity, and slow. Use it for single-instance apps.</details>
+    <details><summary>Why can't you await inside a lock?</summary>Monitor has thread affinity: the thread that entered must exit. After an await, the continuation may run on a different thread, so it couldn't release the lock correctly. Holding a lock across a long wait is also a bad idea. The compiler blocks it. Use <code>SemaphoreSlim</code>.</details>
+    <details><summary>What's a race condition? Give an example and fixes.</summary>A race condition is when the result depends on the timing of threads. Examples: <code>count++</code> from two threads losing updates, or check-then-act ("if not exists then add") creating duplicates. Fixes: <code>Interlocked</code> for single variables, <code>lock</code> for compound operations, atomic APIs (<code>ConcurrentDictionary.GetOrAdd</code>), immutability, or DB constraints across processes.</details>
+    <details><summary>How do you prevent deadlocks?</summary>Acquire locks in a consistent global order, hold as few locks as possible for as short as possible, don't call external code or raise events while holding a lock, use timeouts (<code>TryEnter</code>, <code>WaitAsync(timeout)</code>), and never use sync-over-async. A deadlock needs mutual exclusion, hold-and-wait, no preemption and circular wait, so breaking any one prevents it.</details>
+    <details><summary>What does volatile do, and is it enough for a counter?</summary>It ensures that reads and writes go to memory in program order, so other threads see them (visibility and ordering). It doesn't make read-modify-write atomic, so <code>x++</code> on a volatile field still races. Use <code>Interlocked.Increment</code>.</details>
+    <details><summary>How do you aggregate results in Parallel.ForEach efficiently?</summary>Use the <code>localInit</code>/<code>localFinally</code> overload so each worker accumulates a private subtotal without locking, then merge once per worker with <code>Interlocked</code> or a lock. Alternatives: PLINQ <code>Sum</code>/<code>Aggregate</code>, or partition the work and combine.</details>
+    <details><summary>We run 3 replicas and still get duplicate order numbers despite a lock. Why, and how do you fix it?</summary>A C# lock only coordinates threads inside one process, and each pod has its own. Fix it at the shared resource: a DB unique constraint or sequence, optimistic concurrency with retry, or a distributed lock (Redis with a TTL and a fencing token, a Blob lease, <code>sp_getapplock</code>). Or design it out by partitioning work per key.</details>
+    <details><summary>How would you call an external API for 50,000 records as fast as is safe?</summary>Stream the records with <code>Parallel.ForEachAsync</code> or a Channel with N consumers. Choose MaxDegreeOfParallelism from the API's rate limit, not the core count. Use <code>IHttpClientFactory</code> with Polly retry and backoff (respecting 429 Retry-After), a <code>CancellationToken</code>, idempotent writes, checkpointing so you can resume, and metrics on throughput and errors. Consider batch endpoints if the API offers them.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · .NET / C# · Parallel programming deep dive</footer>
+
+<script>
+/* ---------- highlight ---------- */
+document.querySelectorAll('pre.hl').forEach(pre => {
+  const KW = /\b(async|await|var|void|return|new|public|private|static|readonly|using|foreach|while|do|if|try|finally|out|ref|bool|int|long|double|decimal|string|object|null|true|false|lock|in)\b/g;
+  const TY = /\b(Task|Thread|Parallel|ParallelOptions|Environment|Interlocked|Monitor|Lock|SemaphoreSlim|Mutex|ReaderWriterLockSlim|Channel|BoundedChannelOptions|BoundedChannelFullMode|Enumerable|Math|TimeSpan|Console|Dictionary|Account|Price|Order|TaskCreationOptions)\b/g;
+  pre.innerHTML = pre.innerHTML.split('\n').map(line => {
+    const i = line.search(/(?<!:)\/\//);
+    let code = i >= 0 ? line.slice(0, i) : line, cm = i >= 0 ? line.slice(i) : '';
+    code = code.replace(/(@?"[^"]*")/g, '\u0001$1\u0002')
+               .replace(KW, '\u0003$1\u0004').replace(TY, '\u0005$1\u0004')
+               .replace(/\u0001/g, '<span class="st">').replace(/\u0002/g, '</span>')
+               .replace(/\u0003/g, '<span class="kw">').replace(/\u0005/g, '<span class="ty">').replace(/\u0004/g, '</span>');
+    return code + (cm ? '<span class="cm">' + cm + '</span>' : '');
+  }).join('\n');
+});
+document.querySelectorAll('[data-toggle]').forEach(b =>
+  b.addEventListener('click', () => document.getElementById(b.dataset.toggle).classList.toggle('paused')));
+
+/* ---------- race condition stepper ---------- */
+const OPS = ['read count', 'add 1', 'write count'];
+const LOCKOPS = ['lock(_gate)', 'read count', 'add 1', 'write count', 'unlock'];
+// each step: [thread, opIndex, count, reg1, reg2, lockOwner, blocked, narration]
+const MODES = {
+  unsafe: { ops: OPS, steps: [
+    [0, -1, 0, '–', '–', 0, 0, 'Both threads want to run <code>count++</code>. Count starts at 0.'],
+    [1, 0, 0, '0', '–', 0, 0, 'Thread 1 <b>reads</b> count into its register: 0.'],
+    [2, 0, 0, '0', '0', 0, 0, 'The OS switches threads. Thread 2 also <b>reads</b> 0, because Thread 1 hasn\'t written yet.'],
+    [1, 1, 0, '1', '0', 0, 0, 'Thread 1 adds 1 → its register holds 1.'],
+    [2, 1, 0, '1', '1', 0, 0, 'Thread 2 adds 1 → its register holds 1.'],
+    [1, 2, 1, '1', '1', 0, 0, 'Thread 1 <b>writes</b> 1.'],
+    [2, 2, 1, '1', '1', 0, 0, 'Thread 2 <b>writes</b> 1, overwriting Thread 1\'s result.'],
+    [0, 3, 1, '1', '1', 0, 0, '❌ Two increments ran, but count = <b>1</b>. One update was <b>lost</b>. This is a race condition.'],
+  ]},
+  locked: { ops: LOCKOPS, steps: [
+    [0, -1, 0, '–', '–', 0, 0, 'Same two threads, but now the increment is wrapped in <code>lock(_gate)</code>.'],
+    [1, 0, 0, '–', '–', 1, 0, 'Thread 1 acquires the lock.'],
+    [1, 1, 0, '0', '–', 1, 0, 'Thread 1 reads 0.'],
+    [2, 0, 0, '0', '–', 1, 2, 'The OS switches to Thread 2, which tries to lock and <b>blocks</b>: Thread 1 owns it.'],
+    [1, 2, 0, '1', '–', 1, 2, 'Thread 1 adds 1, safely.'],
+    [1, 3, 1, '1', '–', 1, 2, 'Thread 1 writes 1.'],
+    [1, 4, 1, '1', '–', 0, 2, 'Thread 1 releases the lock, which wakes Thread 2.'],
+    [2, 0, 1, '1', '–', 2, 0, 'Thread 2 now acquires the lock.'],
+    [2, 1, 1, '1', '1', 2, 0, 'Thread 2 reads <b>1</b>, the up-to-date value.'],
+    [2, 3, 2, '1', '2', 2, 0, 'Thread 2 adds 1 and writes 2.'],
+    [2, 4, 2, '1', '2', 0, 0, '✅ count = <b>2</b>. The lock made read, add and write one indivisible unit (mutual exclusion).'],
+  ]},
+};
+let mode = 'unsafe', rc = 0, rTimer = null;
+const $ = id => document.getElementById(id);
+function renderRace() {
+  const M = MODES[mode], s = M.steps[rc];
+  const [who, op, cnt, r1, r2, owner, blocked, text] = s;
+  const prog = [-1, -1];   // last op index done per thread
+  for (let k = 0; k <= rc; k++) { const [w, o] = M.steps[k]; if (w) prog[w - 1] = Math.max(prog[w - 1], o); }
+  [1, 2].forEach(t => {
+    const el = $('th' + t);
+    el.className = 'thr' + (who === t ? ' active' : '') + (blocked === t ? ' blocked' : '');
+    el.querySelector('.ops').innerHTML = M.ops.map((name, i) =>
+      `<div class="op ${who === t && i === op ? 'now' : (i <= prog[t - 1] ? 'done' : '')}">${i + 1}. ${name}${blocked === t && i === 0 ? ' ⏳' : ''}</div>`).join('');
+    el.querySelector('.reg b').textContent = t === 1 ? r1 : r2;
+  });
+  $('cnt').textContent = cnt;
+  $('lk').textContent = owner ? '🔒 held by Thread ' + owner : '🔓 unlocked';
+  $('narr').innerHTML = text;
+  $('r-count').textContent = 'Step ' + (rc + 1) + ' / ' + M.steps.length;
+  $('r-prev').disabled = rc === 0;
+}
+function rStop() { clearInterval(rTimer); rTimer = null; $('r-play').textContent = '▶ Play'; }
+$('r-next').onclick = () => { rStop(); rc = (rc + 1) % MODES[mode].steps.length; renderRace(); };
+$('r-prev').onclick = () => { rStop(); if (rc) rc--; renderRace(); };
+$('r-play').onclick = () => {
+  if (rTimer) return rStop();
+  if (rc === MODES[mode].steps.length - 1) rc = 0;
+  $('r-play').textContent = '⏸ Pause'; renderRace();
+  rTimer = setInterval(() => { if (rc < MODES[mode].steps.length - 1) { rc++; renderRace(); } else rStop(); }, 2200);
+};
+document.querySelectorAll('#race-tabs button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('#race-tabs button').forEach(x => x.classList.toggle('on', x === b));
+  mode = b.dataset.mode; rc = 0; rStop(); renderRace();
+});
+renderRace();
+
+/* ---------- simulated 4 x 25,000 increments ---------- */
+function simulate(kind) {
+  const T = 4, N = 25000; let count = 0;
+  const left = Array(T).fill(N), stage = Array(T).fill(0), reg = Array(T).fill(0);
+  let lockOwner = -1, live = T;
+  while (live) {
+    const t = Math.floor(Math.random() * T);
+    if (!left[t]) continue;
+    if (kind === 'interlocked') { count++; if (!--left[t]) live--; continue; }   // atomic: one indivisible step
+    if (kind === 'lock') {
+      if (lockOwner !== -1 && lockOwner !== t) continue;                       // blocked
+      if (stage[t] === 0) { lockOwner = t; reg[t] = count; stage[t] = 1; }
+      else if (stage[t] === 1) { reg[t]++; stage[t] = 2; }
+      else { count = reg[t]; stage[t] = 0; lockOwner = -1; if (!--left[t]) live--; }
+      continue;
+    }
+    if (stage[t] === 0) { reg[t] = count; stage[t] = 1; }                        // read
+    else if (stage[t] === 1) { reg[t]++; stage[t] = 2; }                         // add
+    else { count = reg[t]; stage[t] = 0; if (!--left[t]) live--; }               // write
+  }
+  return count;
+}
+$('sim-run').onclick = () => {
+  const a = simulate('unsafe');
+  $('sim-a').textContent = a.toLocaleString();
+  $('sim-a2').textContent = (100000 - a).toLocaleString() + ' updates lost (changes every run)';
+  $('sim-b').textContent = simulate('lock').toLocaleString();
+  $('sim-c').textContent = simulate('interlocked').toLocaleString();
+};
+
+/* ---------- semaphore demo ---------- */
+let cap = 3, waiting = [], inside = [], done = [], nextId = 1, semTimer = null;
+const COLORS = ['#0284c7', '#d97706', '#16a34a', '#7c3aed', '#db2777', '#0d9488'];
+function semRender() {
+  $('sem-cc').textContent = cap - inside.length;
+  $('sem-wait').innerHTML = waiting.map(r => `<span class="chip w">#${r.id}</span>`).join('') || '<span class="muted">nobody waiting</span>';
+  $('sem-done').innerHTML = done.slice(-18).map(r => `<span class="chip d">#${r.id}</span>`).join('');
+  let html = '';
+  for (let i = 0; i < cap; i++) {
+    const r = inside[i];
+    html += r ? `<div class="slot busy"><div class="fill" style="width:${Math.min(100, r.prog)}%;background:${r.color}33"></div><span>🔐 request #${r.id}: working…</span></div>`
+              : '<div class="slot"><span class="muted">free slot</span></div>';
+  }
+  $('sem-slots').innerHTML = html;
+}
+function semTick() {
+  inside.forEach(r => r.prog += r.speed);
+  const finished = inside.filter(r => r.prog >= 100);
+  inside = inside.filter(r => r.prog < 100);
+  done.push(...finished);                                   // Release()
+  while (inside.length < cap && waiting.length) inside.push(waiting.shift());   // WaitAsync completes
+  semRender();
+  if (!inside.length && !waiting.length) { clearInterval(semTimer); semTimer = null; }
+}
+$('sem-add').onclick = () => {
+  for (let i = 0; i < 5; i++) { const id = nextId++; waiting.push({ id, prog: 0, speed: 3 + Math.random() * 6, color: COLORS[id % COLORS.length] }); }
+  while (inside.length < cap && waiting.length) inside.push(waiting.shift());
+  semRender();
+  if (!semTimer) semTimer = setInterval(semTick, 120);
+};
+$('sem-reset').onclick = () => { clearInterval(semTimer); semTimer = null; waiting = []; inside = []; done = []; nextId = 1; semRender(); };
+$('sem-cap').onchange = e => { cap = +e.target.value; $('sem-reset').onclick(); };
+semRender();
+</script>
+</body>
+</html>

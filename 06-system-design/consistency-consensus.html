@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Consistency, CAP / PACELC, Quorums &amp; Consensus</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #7c3aed; --c-soft: #ede9fe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #2e1065; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .chart { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .ladder { display: flex; flex-direction: column; gap: 6px; margin: 12px 0; }
+  .ladder div { display: grid; grid-template-columns: 190px 1fr; gap: 10px; align-items: center; border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); font-size: .86rem; }
+  .ladder div b { color: var(--c); }
+  .raft { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin: 12px 0; }
+  .node { border: 2px solid var(--border); border-radius: 12px; padding: 8px; background: var(--card); font-size: .8rem; min-height: 150px; }
+  .node.leader { border-color: var(--c); background: var(--c-soft); }
+  .node.candidate { border-color: var(--warn); }
+  .node.down { opacity: .4; border-style: dashed; }
+  .node.sideB { box-shadow: 0 0 0 3px var(--warn) inset; }
+  .node h4 { margin: 0 0 4px; font-size: .9rem; display: flex; justify-content: space-between; }
+  .node .role { font-size: .72rem; padding: 1px 6px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); }
+  .node .log { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 6px; }
+  .node .log span { font: 600 .72rem Consolas, monospace; border: 1px solid var(--c); border-radius: 4px; padding: 2px 4px; background: var(--c); color: #fff; }
+  .node .log span.unc { background: transparent; color: var(--text); border-style: dashed; }
+  .node .log span sub { font-size: .6rem; opacity: .8; }
+  .events { font-size: .84rem; border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; background: var(--bg); max-height: 220px; overflow: auto; }
+  .events div { padding: 3px 0; border-bottom: 1px dashed var(--border); }
+  .events div:first-child { font-weight: 700; }
+  .row .btn { margin: 2px 4px 2px 0; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } .raft { grid-template-columns: repeat(3, 1fr); } .ladder div { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#7c3aed">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🤝 Consistency, CAP / PACELC, quorums &amp; consensus</h1>
+    <p>Part 6 of the System Design series. What "consistent" actually means once data has replicas: the consistency models from linearizable to eventual, what CAP and PACELC really say, how quorum reads and writes trade latency for staleness, and how Raft keeps a replicated log correct through crashes and partitions. With a quorum simulator and a step-by-step Raft cluster</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. Why replicas disagree</a>
+    <a href="#models">2. Consistency models</a>
+    <a href="#cap">3. CAP, precisely</a>
+    <a href="#pacelc">4. PACELC: the everyday trade-off</a>
+    <a href="#quorum">5. Quorums: N, R, W</a>
+    <a href="#qsim">6. Quorum simulator ▶</a>
+    <a href="#consensus">7. Consensus and Raft</a>
+    <a href="#raftsim">8. Raft cluster ▶</a>
+    <a href="#locks">9. Leases, locks &amp; fencing tokens</a>
+    <a href="#conflicts">10. Multi-leader conflicts</a>
+    <a href="#clouds">11. What cloud databases offer</a>
+    <a href="#incidents">12. Real-world incidents</a>
+    <a href="#qa">13. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. Why replicas disagree</h2>
+    <p class="lead">As soon as data lives on more than one machine (for availability, read scaling or locality), every write must travel to every copy. Messages are delayed, reordered or lost, machines pause, and clocks drift. "Consistency" is the contract that says what a reader may observe while the copies catch up.</p>
+    <div class="three">
+      <div class="callout info"><b>Replication lag</b>: an async replica is milliseconds to minutes behind. A user writes, then reads from a replica, and their change is "gone".</div>
+      <div class="callout warn"><b>Partitions</b>: the network splits nodes into groups that can't talk. Each group must choose: keep serving (maybe diverge) or refuse (stay correct).</div>
+      <div class="callout bad"><b>Pauses and clocks</b>: a 30-second GC pause makes a healthy leader look dead; another leader is elected; the first one wakes up and keeps writing. Timestamps from different machines can't be compared exactly.</div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="models">
+    <h2>2. Consistency models, strongest to weakest</h2>
+    <div class="ladder">
+      <div><b>Linearizable (strong)</b><span>The system behaves as if there is one copy and every operation takes effect at one instant between its start and end. Once a write is acknowledged, every later read sees it. Needed for locks, leader election, unique usernames, account balances. Costs a round trip to a quorum or leader on every operation.</span></div>
+      <div><b>Sequential</b><span>All clients see all operations in the same order, consistent with each client's own order, but not necessarily real-time. Rarely offered as a product guarantee.</span></div>
+      <div><b>Bounded staleness</b><span>Reads may lag by at most K versions or T seconds, and the order is global. A practical middle ground for multi-region reads (Cosmos DB).</span></div>
+      <div><b>Causal</b><span>If B was caused by A (a reply to a comment), everyone sees A before B. Concurrent operations may appear in different orders. The strongest model that stays available during partitions.</span></div>
+      <div><b>Session guarantees</b><span>Per client: <b>read-your-writes</b>, <b>monotonic reads</b> (never go back in time), <b>monotonic writes</b>, <b>writes-follow-reads</b>. Cosmos DB "Session" is the default for this reason: it fixes what users notice, cheaply.</span></div>
+      <div><b>Consistent prefix</b><span>You may see an old state, but never an out-of-order one (never the reply without the question).</span></div>
+      <div><b>Eventual</b><span>If writes stop, replicas converge eventually. No ordering promise. Cheapest and most available: counters, likes, view counts, caches.</span></div>
+    </div>
+    <div class="callout info"><b>Don't confuse the two C's.</b> The C in ACID means "constraints hold" (a database property). The C in CAP means linearizability (a replication property). <b>Serializability</b> is about transactions (isolation); <b>linearizability</b> is about single objects in real time. Spanner gives both ("strict serializability").</div>
+<pre><span class="kw">// Read-your-writes with a session token (Cosmos DB .NET SDK)</span>
+var resp = await container.CreateItemAsync(order, new PartitionKey(order.CustomerId));
+string token = resp.Headers.Session;                       <span class="kw">// carry this to the next request (cookie / header)</span>
+var read = await container.ReadItemAsync&lt;Order&gt;(order.Id, new PartitionKey(order.CustomerId),
+    new ItemRequestOptions { SessionToken = token });       <span class="kw">// a replica that has caught up to the token serves it</span>
+
+<span class="kw">// Same idea with SQL read replicas: remember the primary's LSN after the write,</span>
+<span class="kw">// and read from a replica only once pg_last_wal_replay_lsn() &gt;= that LSN (or read the primary for N seconds).</span></pre>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="cap">
+    <h2>3. CAP, precisely</h2>
+    <p class="lead">CAP (Brewer, proved by Gilbert and Lynch): when a network <b>P</b>artition happens, a replicated system must choose between <b>C</b>onsistency (linearizability) and <b>A</b>vailability (every non-failed node answers every request). You can't "choose CA" for a distributed system, because you don't get to opt out of partitions.</p>
+    <div class="two">
+      <div class="callout ok"><b>CP: refuse to diverge.</b> The minority side of a partition stops accepting writes (and linearizable reads). Examples: etcd, ZooKeeper, Consul, Spanner, CockroachDB, a single-primary SQL database with synchronous failover, Cosmos DB with Strong consistency. Right for locks, money, inventory reservations, configuration.</div>
+      <div class="callout warn"><b>AP: keep serving, reconcile later.</b> Both sides accept writes; conflicts are resolved afterwards. Examples: Cassandra / Dynamo-style stores at low consistency levels, DNS, CDNs, shopping carts, multi-leader replication. Right when stale or merged data is better than an error.</div>
+    </div>
+    <div class="callout info"><b>Nuances interviewers like:</b> CAP is per operation, not per product (Cassandra QUORUM vs ONE; DynamoDB strongly vs eventually consistent reads). "Available" in CAP is strict; a CP system with a 5-node majority is still highly available in the everyday sense, it just loses the minority side. And partitions are rare; what you pay <i>every day</i> is latency, which is what PACELC adds.</div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="pacelc">
+    <h2>4. PACELC: the everyday trade-off</h2>
+    <p class="lead">PACELC (Abadi): if there is a <b>P</b>artition, choose <b>A</b> or <b>C</b>; <b>E</b>lse (normal operation), choose <b>L</b>atency or <b>C</b>onsistency. Strong consistency means waiting for a quorum or a leader, possibly in another region, on every request.</p>
+    <div class="tablewrap"><table>
+      <tr><th>System</th><th>On partition</th><th>Else</th><th>Why</th></tr>
+      <tr><td>DynamoDB (default reads), Cassandra (ONE)</td><td>PA</td><td>EL</td><td>Any replica answers; reconcile later</td></tr>
+      <tr><td>Cassandra (QUORUM / LOCAL_QUORUM)</td><td>PC (minority side fails)</td><td>EC-ish</td><td>Waits for a majority of replicas</td></tr>
+      <tr><td>Cosmos DB</td><td colspan="2">Configurable: Strong (PC/EC) → Bounded staleness → Session → Consistent prefix → Eventual (PA/EL)</td><td>Five levels, per account with per-request relaxation</td></tr>
+      <tr><td>Spanner, CockroachDB</td><td>PC</td><td>EC</td><td>Paxos / Raft per range; Spanner uses TrueTime commit wait</td></tr>
+      <tr><td>MongoDB (majority write concern)</td><td>PC</td><td>EC for majority reads, EL for secondary reads</td><td>Primary + Raft-like elections</td></tr>
+      <tr><td>PostgreSQL + async replicas</td><td>PC on primary (failover may lose recent writes)</td><td>EL on replicas</td><td>Sync replication would make it EC at the cost of write latency</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="quorum">
+    <h2>5. Quorums: N, R, W</h2>
+    <p class="lead">In leaderless (Dynamo-style) replication each key lives on <b>N</b> replicas. A write is acknowledged after <b>W</b> replicas confirm; a read asks <b>R</b> replicas and takes the newest version. If <b>R + W &gt; N</b>, every read set overlaps every acknowledged write set, so at least one replica in the read has the latest acknowledged value.</p>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>N=3, W=2, R=2</b>: the classic. Tolerates one replica down for both reads and writes.</li>
+          <li><b>W=N, R=1</b>: fast reads, but any single replica failure blocks writes.</li>
+          <li><b>W=1, R=1</b>: fastest and most available, eventually consistent.</li>
+          <li>Prefer local quorums in multi-region (<code>LOCAL_QUORUM</code>) so you don't pay cross-region latency on each request.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Read repair</b>: a read that sees divergent versions writes the newest back to stale replicas.</li>
+          <li><b>Anti-entropy</b>: background comparison with Merkle trees to find and fix differences cheaply.</li>
+          <li><b>Hinted handoff / sloppy quorum</b>: if home replicas are down, write to a stand-in that hands the data over later. More available, but R + W &gt; N no longer guarantees overlap.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="callout warn"><b>Quorums are not linearizable on their own.</b> With concurrent writes and last-write-wins timestamps, a write can be silently lost; a write that fails (reached fewer than W) may still exist on some replicas and appear later; and two readers can see the new and old value in "wrong" order during a write. For linearizable behaviour you need a consensus protocol or a single leader per key.</div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="qsim">
+    <h2>6. Quorum simulator ▶</h2>
+    <p class="lead">5,000 simulated writes, each followed by a read at a chosen delay after the write was acknowledged. Replicas apply the write after a network delay plus a random replication lag; some can be down. See write and read latency, availability, and the chance a read returns stale data.</p>
+    <div class="tabs" id="qs-pre">
+      <button data-p="3,1,1">ONE / ONE</button>
+      <button class="on" data-p="3,2,2">QUORUM / QUORUM</button>
+      <button data-p="3,3,1">Write ALL, read ONE</button>
+      <button data-p="5,3,3">N=5 majority</button>
+    </div>
+    <div class="form">
+      <label><span>Replicas N</span><select id="qs-n"><option>3</option><option>5</option><option>7</option></select></label>
+      <label><span>Write quorum W <b id="qs-wv"></b></span><input type="range" id="qs-w" min="1" max="3" step="1" value="2"></label>
+      <label><span>Read quorum R <b id="qs-rv"></b></span><input type="range" id="qs-r" min="1" max="3" step="1" value="2"></label>
+      <label><span>Replicas down <b id="qs-fv"></b></span><input type="range" id="qs-f" min="0" max="2" step="1" value="0"></label>
+      <label><span>Network round trip (mean) <b id="qs-tv"></b></span><input type="range" id="qs-t" min="1" max="100" step="1" value="2"></label>
+      <label><span>Replication lag on slow replicas (mean) <b id="qs-lv"></b></span><input type="range" id="qs-l" min="5" max="1000" step="5" value="100"></label>
+    </div>
+    <div class="kpis" id="qs-kpis"></div>
+    <svg id="qs-svg" class="chart" viewBox="0 0 760 230"></svg>
+    <div class="callout info" id="qs-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="consensus">
+    <h2>7. Consensus and Raft</h2>
+    <p class="lead">Consensus gets a group of nodes to agree on a value, and keep agreeing, despite crashes and message loss, as long as a majority is alive and connected. Agreeing on a <b>sequence</b> of values gives a replicated log, and a replicated log fed into identical state machines gives you a fault-tolerant database, lock service or config store.</p>
+    <div class="two">
+      <div>
+        <h3>Raft in five rules</h3>
+        <ol>
+          <li><b>Terms</b>: time is divided into numbered terms, each with at most one leader. Any message with a higher term makes the receiver step down and adopt it.</li>
+          <li><b>Election</b>: a follower that hears no heartbeat for a randomised timeout (150–300 ms) becomes a candidate, increments the term and asks for votes. Each node votes once per term. A majority makes it leader.</li>
+          <li><b>Up-to-date check</b>: a node refuses its vote to a candidate whose log is behind its own. So a new leader always has every committed entry.</li>
+          <li><b>Replication</b>: the leader appends client commands to its log and sends them to followers; followers that disagree are rolled back to match the leader.</li>
+          <li><b>Commit</b>: an entry from the current term is committed once a majority stores it; then it is applied and the client gets success. Committed entries are never lost.</li>
+        </ol>
+      </div>
+      <div>
+        <h3>What it costs and who uses it</h3>
+        <ul>
+          <li>Every write takes a round trip to a majority: ~1–2 ms in one region, 50–150 ms across regions.</li>
+          <li>Throughput limited by the leader; systems shard data into many Raft groups (CockroachDB ranges, TiKV regions, Kafka partitions).</li>
+          <li>5 nodes tolerate 2 failures, 3 tolerate 1. Even numbers add cost without adding tolerance.</li>
+          <li><b>Users</b>: etcd (Kubernetes), Consul, Kafka KRaft, CockroachDB, TiKV, YugabyteDB, MongoDB (Raft-like), RabbitMQ quorum queues. ZooKeeper uses ZAB; Spanner and Chubby use Paxos.</li>
+          <li><b>Byzantine</b> fault tolerance (nodes that lie) needs 3f+1 nodes and is for blockchains, not your data centre.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="callout info"><b>FLP impossibility</b>: in a fully asynchronous network no deterministic protocol can guarantee consensus terminates if even one node may crash. Raft and Paxos stay <b>safe</b> always and rely on timeouts (partial synchrony) for <b>liveness</b>, which is why a flapping network causes election storms rather than wrong answers.</div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="raftsim">
+    <h2>8. Raft cluster ▶</h2>
+    <p class="lead">A five-node cluster you can break. Filled boxes are committed entries (value with term underneath), dashed boxes are not yet committed. Try: write a few values, then partition the leader into the minority and keep writing to it, trigger an election on the majority side, write there, and heal. Watch the old leader's uncommitted writes disappear.</p>
+    <div class="row">
+      <button class="btn" id="rf-write">✍️ Client write</button>
+      <button class="btn sec" id="rf-wold">Write to minority leader</button>
+      <button class="btn sec" id="rf-kill">💥 Crash leader</button>
+      <button class="btn sec" id="rf-part">✂️ Partition leader + 1</button>
+      <button class="btn sec" id="rf-elect">⏱ Election timeout</button>
+      <button class="btn sec" id="rf-heal">🔗 Heal network</button>
+      <button class="btn sec" id="rf-restart">♻️ Restart crashed nodes</button>
+      <button class="btn sec" id="rf-reset">Reset</button>
+    </div>
+    <div class="raft" id="rf-nodes"></div>
+    <div class="events" id="rf-events"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="locks">
+    <h2>9. Leases, locks &amp; fencing tokens</h2>
+    <p class="lead">Most systems don't run consensus themselves; they use a consensus-backed service (etcd, ZooKeeper, Consul) or a strongly consistent store (Azure Blob lease, DynamoDB conditional write, SQL row lock) for leader election and locks. The trap is assuming a lock holder knows it still holds the lock.</p>
+    <div class="two">
+      <div>
+        <h3>The problem</h3>
+        <ol>
+          <li>Worker A takes a lock with a 10 s lease.</li>
+          <li>A has a 15 s GC pause (or a slow disk, or a VM migration).</li>
+          <li>The lease expires; worker B takes the lock and writes.</li>
+          <li>A wakes up, still believes it holds the lock, and writes too. Data corrupted.</li>
+        </ol>
+        <p>Timeouts can't fix this: there is no bound on pauses.</p>
+      </div>
+      <div>
+        <h3>The fix: fencing tokens</h3>
+        <p>The lock service returns a number that increases on every grant (etcd revision, ZooKeeper zxid, a version column). The <b>resource</b> rejects writes with a token lower than one it has seen.</p>
+<pre>UPDATE job SET result = @r, fence = @token
+WHERE id = @id AND fence &lt; @token;      <span class="kw">-- 0 rows: a newer holder exists, abort</span></pre>
+      </div>
+    </div>
+    <div class="callout warn"><b>Redis locks (Redlock)</b> are fine for efficiency (avoid doing work twice) but not for correctness: they rely on bounded clock drift and pauses, and they don't give fencing tokens. For correctness use a consensus store plus fencing, or make the operation idempotent so a duplicate is harmless.</div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="conflicts">
+    <h2>10. Multi-leader conflicts</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Strategy</th><th>How</th><th>Risk / when</th></tr>
+      <tr><td><b>Avoid conflicts</b></td><td>Route all writes for a key (user, tenant) to one "home" region</td><td>Best default; failover needs care</td></tr>
+      <tr><td><b>Last write wins (LWW)</b></td><td>Highest timestamp wins (DynamoDB global tables, Cassandra, Cosmos DB default)</td><td>Silently drops concurrent writes; clock skew picks the "wrong" winner. Fine for idempotent overwrites (profile picture)</td></tr>
+      <tr><td><b>Version vectors + siblings</b></td><td>Detect concurrency, keep both versions, merge on read (Riak, Dynamo paper's cart)</td><td>Application must merge</td></tr>
+      <tr><td><b>CRDTs</b></td><td>Data types whose merges always converge: counters, sets, maps, sequences (Redis Enterprise active-active, Automerge, Yjs)</td><td>Great for counters, carts, collaborative text; see the collaborative editing lesson</td></tr>
+      <tr><td><b>Custom resolver</b></td><td>Stored procedure / function decides (Cosmos DB custom conflict resolution)</td><td>Domain rules, e.g. "the larger reservation wins"</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="clouds">
+    <h2>11. What cloud databases offer</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Service</th><th>Consistency choices</th><th>Notes</th></tr>
+      <tr><td><b>Azure Cosmos DB</b></td><td>Strong, Bounded staleness, Session (default), Consistent prefix, Eventual</td><td>Strong across regions only with single-write-region accounts and adds latency; multi-region writes use LWW or custom conflict resolution</td></tr>
+      <tr><td><b>DynamoDB</b></td><td>Eventually or strongly consistent reads (per request, single region); transactions</td><td>Global tables: multi-region eventual with LWW, or multi-region strong consistency (MRSC)</td></tr>
+      <tr><td><b>Azure SQL / RDS / Aurora</b></td><td>Strong on the primary; replicas lag (async)</td><td>Zone-redundant HA uses synchronous replicas; geo-replicas are async (RPO seconds)</td></tr>
+      <tr><td><b>Spanner / CockroachDB / Aurora DSQL</b></td><td>Strictly serializable across regions</td><td>Write latency includes cross-region consensus</td></tr>
+      <tr><td><b>Azure Storage / S3</b></td><td>Strong read-after-write for objects</td><td>S3 became strongly consistent in 2020; geo-redundant secondaries are eventually consistent</td></tr>
+      <tr><td><b>etcd / Consul / ZooKeeper</b></td><td>Linearizable writes; reads linearizable or serializable (local)</td><td>Use for coordination, not bulk data</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="incidents">
+    <h2>12. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>Users "lost" their profile edits for a few seconds after saving</td><td>Writes to the primary, reads from async replicas behind a load balancer</td><td>Read-your-writes: session tokens / LSN checks, or read the primary for a short window after a write</td></tr>
+      <tr><td>Two job schedulers both ran the nightly billing</td><td>Lock in Redis with TTL; one scheduler paused during a VM live migration</td><td>Fencing tokens on the billing table, idempotent billing runs</td></tr>
+      <tr><td>Database failover lost 40 seconds of orders</td><td>Async replica promoted while behind</td><td>Know your RPO; synchronous replica in another zone for critical data; reconcile from the event log</td></tr>
+      <tr><td>Kubernetes API down after losing two of three control-plane nodes</td><td>etcd lost quorum (needs 2 of 3)</td><td>Spread members across zones; 5 members for higher tolerance; tested etcd backups</td></tr>
+      <tr><td>Inventory went negative during a flash sale</td><td>Multi-region writes with LWW; two regions sold the last units</td><td>Route stock reservations to a single home region or use strong consistency for that entity</td></tr>
+      <tr><td>Cluster kept electing new leaders every few seconds</td><td>Election timeout below network jitter plus disk fsync latency</td><td>Tune heartbeat and election timeouts; fast disks for consensus logs</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="qa">
+    <h2>13. Interview Q&amp;A</h2>
+    <details><summary>Explain CAP. Is your system CP or AP?</summary>During a network partition a replicated system either keeps answering on both sides (available, may diverge) or refuses on at least one side (consistent). Partitions can't be opted out of, so the real choice is what each operation does during one. I decide per operation: payments, inventory reservations and uniqueness are CP; feeds, counters, carts and recommendations are AP with reconciliation. I'd also mention PACELC: day to day the trade-off is latency vs consistency.</details>
+    <details><summary>What is the difference between linearizability and serializability?</summary>Linearizability is a recency guarantee on single objects: once a write completes, all later reads see it, in real time. Serializability is an isolation guarantee for transactions over many objects: the outcome equals some serial order, which need not match real time. Strict serializability combines both (Spanner, CockroachDB, FoundationDB).</details>
+    <details><summary>If R + W &gt; N, is the system strongly consistent?</summary>Not fully. It guarantees an acknowledged write overlaps every later read set, so reads see it in normal operation. But sloppy quorums break the overlap, concurrent writes with last-write-wins lose data, failed writes can resurface, and reads concurrent with a write can go new-then-old. Linearizability needs consensus, a single leader per key, or extra steps like synchronous read repair.</details>
+    <details><summary>How does Raft guarantee a new leader has all committed entries?</summary>An entry is committed only once a majority stores it. A candidate needs votes from a majority, and nodes refuse to vote for a candidate whose log is less up to date (compare last term, then length). Any two majorities overlap, so at least one voter has every committed entry and would reject a candidate without it.</details>
+    <details><summary>Why do consensus clusters have an odd number of nodes?</summary>Tolerance is floor((n-1)/2): 3 nodes tolerate 1 failure, 4 nodes still only 1, 5 tolerate 2. An even member adds cost and one more thing that can fail without adding tolerance, and makes even splits (2-2) possible where neither side has a majority.</details>
+    <details><summary>How would you implement leader election for a set of workers?</summary>Use an existing consistent store: an etcd / Consul lease, a Kubernetes Lease object, an Azure Blob lease, or a DynamoDB conditional write with expiry. The leader renews before expiry; others watch and take over after it lapses. Because a paused leader may not know it lost the lease, protect side effects with fencing tokens or idempotency.</details>
+    <details><summary>A user updates their profile and sees the old version on refresh. Fix it.</summary>That's missing read-your-writes. Options: route that user's reads to the primary for a few seconds after a write; send a session token or LSN with the request and read from a replica only once it has caught up; use a session-consistency level (Cosmos DB); or return the updated object from the write and update the client state.</details>
+    <details><summary>When is eventual consistency acceptable?</summary>When stale data is harmless or self-correcting and the cost of coordination is high: like and view counts, feeds, search indexes, recommendations, caches, analytics, DNS. Not for invariants: balances, stock, uniqueness, permissions revocation. State what the user would see during the stale window and whether that's acceptable to the business.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+  /* ---------- 6. Quorum simulator ---------- */
+  const DELAYS = [0, 5, 20, 50, 100, 200, 500, 1000];
+  function quorum(o) {
+    const { n, w, r, down, rtt, lag } = o, trials = o.trials || 5000, rand = rng(7), exp = m => -Math.log(1 - rand()) * m;
+    const live = n - down, wOk = live >= w, rOk = live >= r;
+    const wl = [], rl = [], staleAt = DELAYS.map(() => 0);
+    let counted = 0;
+    if (!wOk || !rOk) return { wOk, rOk, live, wp50: NaN, wp99: NaN, rp99: NaN, stale: DELAYS.map(() => NaN), delays: DELAYS };
+    for (let k = 0; k < trials; k++) {
+      // apply time per live replica: one-way network + (40% of replicas are "slow" with replication lag)
+      const apply = []; for (let i = 0; i < live; i++) apply.push(exp(rtt / 2) + (rand() < 0.4 ? exp(lag) : exp(1)));
+      const acks = apply.map(a => a + exp(rtt / 2)).sort((a, b) => a - b);
+      const ack = acks[w - 1]; wl.push(ack);
+      DELAYS.forEach((d, di) => {
+        const t = ack + d;
+        // read contacts R random live replicas; each answers with what it had applied when the request arrived
+        const idx = []; while (idx.length < r) { const j = Math.floor(rand() * live); if (!idx.includes(j)) idx.push(j); }
+        const fresh = idx.some(j => apply[j] <= t + exp(rtt / 2));
+        if (!fresh) staleAt[di]++;
+      });
+      const rs = []; for (let i = 0; i < live; i++) rs.push(exp(rtt)); rs.sort((a, b) => a - b); rl.push(rs[r - 1] + 0.2);
+      counted++;
+    }
+    const q = (a, p) => { const s = a.slice().sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
+    return { wOk, rOk, live, wp50: q(wl, 0.5), wp99: q(wl, 0.99), rp99: q(rl, 0.99), stale: staleAt.map(c => c / counted), delays: DELAYS };
+  }
+  const ms = v => isNaN(v) ? '—' : v >= 1000 ? (v / 1000).toFixed(1) + ' s' : v >= 10 ? v.toFixed(0) + ' ms' : v.toFixed(1) + ' ms';
+  const pc = v => isNaN(v) ? '—' : v === 0 ? '0%' : v < 0.001 ? '< 0.1%' : (v * 100).toFixed(v < 0.1 ? 1 : 0) + '%';
+  function renderQs() {
+    const n = +$('qs-n').value;
+    ['qs-w', 'qs-r'].forEach(id => { $(id).max = n; if (+$(id).value > n) $(id).value = n; });
+    $('qs-f').max = n - 1; if (+$('qs-f').value > n - 1) $('qs-f').value = n - 1;
+    const o = { n, w: +$('qs-w').value, r: +$('qs-r').value, down: +$('qs-f').value, rtt: +$('qs-t').value, lag: +$('qs-l').value };
+    $('qs-wv').textContent = o.w; $('qs-rv').textContent = o.r; $('qs-fv').textContent = o.down; $('qs-tv').textContent = o.rtt + ' ms'; $('qs-lv').textContent = o.lag + ' ms';
+    const res = quorum(o), overlap = o.r + o.w > n;
+    $('qs-kpis').innerHTML = [
+      ['Writes', res.wOk ? 'available' : 'FAIL', res.wOk ? 'good' : 'bad', 'need ' + o.w + ' of ' + res.live + ' live; tolerate ' + (n - o.w) + ' down'],
+      ['Reads', res.rOk ? 'available' : 'FAIL', res.rOk ? 'good' : 'bad', 'need ' + o.r + ' of ' + res.live + ' live; tolerate ' + (n - o.r) + ' down'],
+      ['Write latency p50 / p99', ms(res.wp50) + ' / ' + ms(res.wp99), res.wp99 > 200 ? 'bad' : res.wp99 > 50 ? 'meh' : 'good', 'time to ' + o.w + ' acks'],
+      ['Stale reads right after ack', pc(res.stale[0]), res.stale[0] > 0.05 ? 'bad' : res.stale[0] > 0 ? 'meh' : 'good', overlap ? 'R + W > N: sets overlap' : 'R + W ≤ N: no overlap guarantee']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    // chart: stale probability vs delay after ack
+    const W = 760, H = 230, X0 = 50, Y0 = 16, PW = W - X0 - 14, PH = H - Y0 - 40, nD = DELAYS.length;
+    const x = i => X0 + i / (nD - 1) * PW, y = v => Y0 + PH - v * PH;
+    let s = '';
+    [0, 0.25, 0.5, 0.75, 1].forEach(v => s += '<line x1="' + X0 + '" x2="' + (X0 + PW) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="var(--border)"/><text x="' + (X0 - 6) + '" y="' + (y(v) + 4) + '" font-size="10" text-anchor="end" fill="var(--muted)">' + v * 100 + '%</text>');
+    DELAYS.forEach((d, i) => s += '<text x="' + x(i) + '" y="' + (H - 24) + '" font-size="10" text-anchor="middle" fill="var(--muted)">' + (d >= 1000 ? d / 1000 + ' s' : d + ' ms') + '</text>');
+    s += '<text x="' + (X0 + PW) + '" y="' + (H - 6) + '" font-size="10" text-anchor="end" fill="var(--muted)">read issued this long after the write was acknowledged · chance the read is stale</text>';
+    if (res.wOk && res.rOk) {
+      s += '<polyline fill="none" stroke="var(--c)" stroke-width="2.5" points="' + res.stale.map((v, i) => x(i).toFixed(1) + ',' + y(v).toFixed(1)).join(' ') + '"/>';
+      res.stale.forEach((v, i) => s += '<circle cx="' + x(i) + '" cy="' + y(v) + '" r="3.5" fill="var(--c)"/><text x="' + x(i) + '" y="' + (y(v) - 8) + '" font-size="10" text-anchor="middle" fill="var(--text)">' + pc(v) + '</text>');
+    } else s += '<text x="' + (X0 + PW / 2) + '" y="' + (Y0 + PH / 2) + '" font-size="14" text-anchor="middle" fill="var(--bad)">Not enough live replicas: requests fail (this is the C in CP)</text>';
+    $('qs-svg').innerHTML = s;
+    $('qs-note').innerHTML = !(res.wOk && res.rOk) ? 'With ' + o.down + ' replicas down, only ' + res.live + ' are live, fewer than the quorum. A CP configuration refuses rather than risk inconsistency; lower W or R (or use a sloppy quorum) to stay available at the cost of staleness.' :
+      overlap ? '<b>R + W &gt; N</b>: every read overlaps the acknowledged write set, so stale reads are 0% in this model. The price is latency (waiting for the ' + o.w + '-th ack) and availability (only ' + (n - Math.max(o.w, o.r)) + ' failures tolerated). Remember the caveats in section 5: sloppy quorums and concurrent LWW writes can still lose or hide data.' :
+      '<b>R + W ≤ N</b>: a read may hit only replicas the write hasn’t reached yet. Staleness falls as replication catches up; this curve is the "probabilistically bounded staleness" of the system. Many real systems accept this for latency and run read repair plus anti-entropy to converge.';
+    return res;
+  }
+  document.querySelectorAll('#qs-pre button').forEach(b => b.onclick = () => {
+    const [n, w, r] = b.dataset.p.split(',').map(Number);
+    $('qs-n').value = String(n); ['qs-w', 'qs-r'].forEach(id => $(id).max = n); $('qs-w').value = w; $('qs-r').value = r;
+    document.querySelectorAll('#qs-pre button').forEach(x => x.classList.toggle('on', x === b)); renderQs();
+  });
+  ['qs-n', 'qs-w', 'qs-r', 'qs-f', 'qs-t', 'qs-l'].forEach(id => { $(id).onchange = renderQs; });
+  ['qs-w', 'qs-r', 'qs-f'].forEach(id => { $(id).oninput = renderQs; });
+  renderQs();
+
+  /* ---------- 8. Raft cluster ---------- */
+  let R;
+  function raftReset() {
+    R = { nodes: [1, 2, 3, 4, 5].map(i => ({ id: 'n' + i, role: i === 1 ? 'leader' : 'follower', term: 1, log: [], commit: 0, up: true, side: 'A' })), next: 1, events: [] };
+    ev('Cluster started. n1 is leader for term 1. Majority = 3 of 5.');
+    write(R.nodes[0]); write(R.nodes[0]);
+    return R;
+  }
+  function ev(t) { R.events.unshift(t); if (R.events.length > 30) R.events.pop(); }
+  const MAJ = 3;
+  const reach = (a, b) => a.up && b.up && a.side === b.side;
+  const upToDate = (a, b) => { const la = a.log.length ? a.log[a.log.length - 1].term : 0, lb = b.log.length ? b.log[b.log.length - 1].term : 0; return la !== lb ? la > lb : a.log.length >= b.log.length; }; // a at least as up to date as b
+  const leaders = () => R.nodes.filter(n => n.up && n.role === 'leader');
+  function replicate(L) {
+    const peers = R.nodes.filter(f => f !== L && reach(L, f));
+    peers.forEach(f => {
+      if (f.term > L.term) return;
+      const dropped = f.log.length > 0 && f.log.some((e, i) => !L.log[i] || L.log[i].term !== e.term || L.log[i].v !== e.v);
+      if (dropped) ev(f.id + ' discards entries that conflict with leader ' + L.id + '’s log.');
+      f.term = L.term; f.role = 'follower'; f.log = L.log.map(e => ({ ...e }));
+    });
+    const holders = 1 + peers.filter(f => f.log.length >= L.log.length).length;
+    if (L.log.length && holders >= MAJ && L.log[L.log.length - 1].term === L.term) L.commit = L.log.length;
+    peers.forEach(f => { f.commit = Math.min(L.commit, f.log.length); });
+    return holders;
+  }
+  function write(L) {
+    if (!L) { ev('No leader to accept the write: the client gets an error and retries. Trigger an election.'); return false; }
+    const v = 'x' + R.next++;
+    L.log.push({ term: L.term, v });
+    const h = replicate(L);
+    if (h >= MAJ) ev('Write ' + v + ' → leader ' + L.id + ' (term ' + L.term + '), stored on ' + h + ' of 5 → committed, client gets OK.');
+    else ev('Write ' + v + ' → ' + L.id + ' (term ' + L.term + ') reaches only ' + h + ' node(s): not a majority, NOT committed. The client times out (it must not be told OK).');
+    return h >= MAJ;
+  }
+  function mainLeader() { const ls = leaders(); return ls.sort((a, b) => b.term - a.term)[0] || null; }
+  function election() {
+    let acted = false;
+    ['A', 'B'].forEach(side => {
+      const members = R.nodes.filter(n => n.up && n.side === side);
+      if (!members.length) return;
+      if (members.some(n => n.role === 'leader')) return;          // heartbeats still flowing in this group
+      acted = true;
+      // the first to time out is "random": pick the lowest id first so stale nodes sometimes try first
+      const order = members.slice().sort((a, b) => a.id.localeCompare(b.id));
+      for (const c of order) {
+        c.term = Math.max(...R.nodes.filter(n => n.up && n.side === side).map(n => n.term)) + 1; c.role = 'candidate';
+        const voters = members.filter(v => v === c || (v.term <= c.term && upToDate(c, v)));
+        members.forEach(v => { if (v.term < c.term) v.term = c.term; if (v !== c) v.role = 'follower'; });
+        if (voters.length >= MAJ) {
+          c.role = 'leader'; ev(c.id + ' times out, starts term ' + c.term + ', gets ' + voters.length + ' votes (' + voters.map(v => v.id).join(', ') + ') → new leader.');
+          replicate(c); return;
+        }
+        const refused = members.filter(v => !voters.includes(v));
+        ev(c.id + ' times out, starts term ' + c.term + ', gets only ' + voters.length + ' vote(s)' + (refused.length ? ' (' + refused.map(v => v.id).join(', ') + (voters.length + refused.length >= MAJ ? ' refuse: its log is behind' : ' unreachable or refuse') + ')' : '') + '. Stays candidate.');
+        if (members.length < MAJ) break;                            // minority: nobody can win
+      }
+      if (members.length < MAJ) ev('Side with ' + members.map(n => n.id).join(', ') + ' has no majority: terms keep rising, but no leader can be elected. Correct, and unavailable (CP).');
+    });
+    if (!acted) ev('Every connected group still hears heartbeats from a leader; no election happens.');
+  }
+  function crashLeader() { const L = mainLeader(); if (!L) { ev('No live leader to crash.'); return; } L.up = false; ev(L.id + ' (leader, term ' + L.term + ') crashes. Followers stop getting heartbeats.'); }
+  function partition() {
+    const L = mainLeader(); if (!L) { ev('Elect a leader first.'); return; }
+    const buddy = R.nodes.find(n => n !== L && n.up);
+    R.nodes.forEach(n => n.side = (n === L || n === buddy) ? 'B' : 'A');
+    ev('Network partition: {' + L.id + ', ' + buddy.id + '} (minority) | {' + R.nodes.filter(n => n.side === 'A').map(n => n.id).join(', ') + '} (majority). ' + L.id + ' still thinks it is leader.');
+  }
+  function heal() {
+    R.nodes.forEach(n => n.side = 'A');
+    const L = mainLeader();
+    const stale = leaders().filter(n => n !== L);
+    stale.forEach(n => { ev(n.id + ' hears term ' + L.term + ' > its term ' + n.term + ' and steps down to follower.'); n.role = 'follower'; });
+    R.nodes.filter(n => n.role === 'candidate').forEach(n => n.role = 'follower');
+    if (L) { replicate(L); ev('Network healed. ' + L.id + ' (term ' + L.term + ') brings every log in line with its own.'); } else ev('Network healed. No leader yet: trigger an election.');
+  }
+  function restart() {
+    const down = R.nodes.filter(n => !n.up); if (!down.length) { ev('No crashed nodes.'); return; }
+    down.forEach(n => { n.up = true; n.role = 'follower'; });
+    ev(down.map(n => n.id).join(', ') + (down.length > 1 ? ' restart as followers' : ' restarts as a follower') + ' with old logs, then catch up from the leader.');
+    const L = mainLeader(); if (L) replicate(L);
+  }
+  function renderRf() {
+    const parted = R.nodes.some(n => n.side === 'B');
+    $('rf-nodes').innerHTML = R.nodes.map(n => '<div class="node ' + (n.up ? n.role : 'down') + (n.side === 'B' ? ' sideB' : '') + '"><h4>' + n.id + ' <span class="role">' + (n.up ? n.role : 'crashed') + '</span></h4>term ' + n.term + (parted ? ' · ' + (n.side === 'B' ? 'minority' : 'majority') : '') + '<br>committed ' + n.commit + ' / ' + n.log.length +
+      '<div class="log">' + n.log.map((e, i) => '<span class="' + (i < n.commit ? '' : 'unc') + '">' + e.v + '<sub> t' + e.term + '</sub></span>').join('') + '</div></div>').join('');
+    $('rf-events').innerHTML = R.events.map(e => '<div>' + e + '</div>').join('');
+    const minority = leaders().find(l => l.side === 'B' && R.nodes.filter(n => n.up && n.side === 'B').length < MAJ);
+    $('rf-wold').disabled = !minority;
+  }
+  const act = f => () => { f(); renderRf(); };
+  $('rf-write').onclick = act(() => { const L = leaders().filter(l => R.nodes.filter(n => n.up && n.side === l.side).length >= MAJ).sort((a, b) => b.term - a.term)[0]; write(L || null); });
+  $('rf-wold').onclick = act(() => { const L = leaders().find(l => l.side === 'B'); write(L); });
+  $('rf-kill').onclick = act(crashLeader);
+  $('rf-part').onclick = act(partition);
+  $('rf-elect').onclick = act(election);
+  $('rf-heal').onclick = act(heal);
+  $('rf-restart').onclick = act(restart);
+  $('rf-reset').onclick = act(raftReset);
+  raftReset(); renderRf();
+
+  window.__consSim = { quorum, raft: { reset: raftReset, write: L => write(L), election, crashLeader, partition, heal, restart, leaders, mainLeader, state: () => R } };
+})();
+</script>
+</body>
+</html>

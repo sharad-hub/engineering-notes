@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hosting, Configuration, Options and Dependency Injection</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #4d7c0f; --c-soft: #ecfccb; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #1a2e05; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .form .chk { flex-direction: row; align-items: center; gap: 6px; }
+  .src { display: grid; grid-template-columns: 28px 1fr 260px 140px; gap: 8px; align-items: center; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; margin: 4px 0; background: var(--bg); font-size: .86rem; }
+  .src input[type=text] { font: .84rem Consolas, monospace; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); color: var(--text); }
+  .src.win { border-color: var(--c); background: var(--c-soft); }
+  .src small { color: var(--muted); font-family: Consolas, monospace; font-size: .76rem; }
+  .src em { font-style: normal; font-size: .78rem; color: var(--muted); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  table.ids td, table.ids th { text-align: center; font-family: Consolas, monospace; font-size: .84rem; }
+  table.ids td.cap { color: var(--bad); font-weight: 700; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } .src { grid-template-columns: 28px 1fr; } }
+</style>
+</head>
+<body style="--accent:#4d7c0f">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← ASP.NET Core topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🧱 Hosting, configuration, Options and dependency injection</h1>
+    <p>Part 1 of the ASP.NET Core series. The generic host and WebApplication, configuration providers and their precedence, the Options pattern (IOptions, IOptionsSnapshot, IOptionsMonitor) with validation, built-in DI with lifetimes, keyed services and scopes, and secrets per environment. With a configuration precedence simulator and a DI lifetime simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#host">1. The host &amp; WebApplication</a>
+    <a href="#config">2. Configuration providers</a>
+    <a href="#cfgsim">3. Precedence simulator ▶</a>
+    <a href="#options">4. The Options pattern</a>
+    <a href="#di">5. Built-in DI</a>
+    <a href="#disim">6. Lifetime simulator ▶</a>
+    <a href="#scopes">7. Scopes &amp; disposal</a>
+    <a href="#secrets">8. Environments &amp; secrets</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="host">
+    <h2>1. The host &amp; WebApplication</h2>
+<pre>var builder = WebApplication.CreateBuilder(args);     <span class="kw">// config, logging, DI container, Kestrel defaults</span>
+
+builder.Services.AddProblemDetails();
+builder.Services.AddScoped&lt;IOrderService, OrderService&gt;();
+builder.Services.AddOptions&lt;PaymentOptions&gt;().BindConfiguration("Payments").ValidateDataAnnotations().ValidateOnStart();
+
+var app = builder.Build();                             <span class="kw">// container is built: registrations are frozen</span>
+app.UseExceptionHandler();
+app.MapGet("/orders/{id:int}", (int id, IOrderService svc) =&gt; svc.Get(id));
+app.Run();                                             <span class="kw">// starts hosted services + Kestrel, blocks until shutdown</span></pre>
+    <ul>
+      <li>The <b>generic host</b> (<code>IHost</code>) owns configuration, logging, DI, hosted services and the application lifetime (<code>IHostApplicationLifetime</code>: started, stopping, stopped). Kestrel itself is a hosted service.</li>
+      <li><code>WebApplication</code> combines the host and the pipeline/route builder in one object (the "minimal hosting" model since .NET 6). Worker services use <code>Host.CreateApplicationBuilder</code> without HTTP.</li>
+      <li>Startup order: build configuration → register services → <code>Build()</code> → configure middleware and endpoints → <code>Run()</code> starts hosted services, then the server.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="config">
+    <h2>2. Configuration providers</h2>
+    <p>Configuration is a flat set of keys like <code>Payments:TimeoutSeconds</code> merged from several providers. <b>The provider added last wins</b>. Defaults from <code>CreateBuilder</code>, lowest to highest:</p>
+    <ol>
+      <li><code>appsettings.json</code></li>
+      <li><code>appsettings.{Environment}.json</code> (for example Production)</li>
+      <li>User secrets (Development only)</li>
+      <li>Environment variables (<code>Payments__TimeoutSeconds</code>: double underscore for <code>:</code>)</li>
+      <li>Command-line arguments (<code>--Payments:TimeoutSeconds=5</code>)</li>
+    </ol>
+    <p>Providers you add afterwards (Azure Key Vault, Azure App Configuration, AWS Parameter Store / Secrets Manager) override all of these. Arrays bind by index (<code>Hosts:0</code>, <code>Hosts:1</code>); keys are case-insensitive.</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="cfgsim">
+    <h2>3. Precedence simulator ▶</h2>
+    <p class="lead">Key <code>Payments:TimeoutSeconds</code>. Tick the sources that define it and edit the values; the winning source is highlighted. Change the environment or where Key Vault is added.</p>
+    <div class="form">
+      <label><span>Environment (ASPNETCORE_ENVIRONMENT)</span><select id="cf-env"><option>Development</option><option selected>Production</option></select></label>
+      <label><span>Key Vault provider added</span><select id="cf-kv"><option value="after" selected>after defaults (builder.Configuration.AddAzureKeyVault)</option><option value="none">not added</option></select></label>
+    </div>
+    <div id="cf-list"></div>
+    <div class="kpis" id="cf-kpis"></div>
+    <div class="callout info" id="cf-note"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="options">
+    <h2>4. The Options pattern</h2>
+<pre>public sealed class PaymentOptions
+{
+    [Required, Url] public string BaseUrl { get; init; } = "";
+    [Range(1, 60)]  public int TimeoutSeconds { get; init; } = 10;
+}
+
+public class PaymentClient(IOptionsMonitor&lt;PaymentOptions&gt; options)
+{
+    public TimeSpan Timeout =&gt; TimeSpan.FromSeconds(options.CurrentValue.TimeoutSeconds);
+}</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Interface</th><th>Lifetime</th><th>Sees changes?</th><th>Use</th></tr>
+      <tr><td><code>IOptions&lt;T&gt;</code></td><td>Singleton</td><td>No: value computed once</td><td>Settings that never change at runtime</td></tr>
+      <tr><td><code>IOptionsSnapshot&lt;T&gt;</code></td><td>Scoped</td><td>Yes, per request</td><td>Scoped / transient services; can’t inject into singletons</td></tr>
+      <tr><td><code>IOptionsMonitor&lt;T&gt;</code></td><td>Singleton</td><td>Yes, immediately; <code>OnChange</code> callback</td><td>Singletons, background services, feature flags</td></tr>
+    </table></div>
+    <ul>
+      <li><b>Validate at startup</b> with <code>ValidateDataAnnotations()</code> / <code>Validate(o =&gt; …)</code> plus <code>ValidateOnStart()</code>: a missing URL fails the deployment instead of the first payment at 2 a.m.</li>
+      <li><b>Named options</b> (<code>Configure&lt;T&gt;("eu", …)</code>, <code>monitor.Get("eu")</code>) for several instances of the same settings type.</li>
+      <li>Prefer strongly typed options over injecting <code>IConfiguration</code> everywhere: testable, validated, discoverable.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="di">
+    <h2>5. Built-in DI</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Lifetime</th><th>One instance per</th><th>Typical</th></tr>
+      <tr><td><b>Singleton</b></td><td>Application (root container)</td><td>Caches, <code>IHttpClientFactory</code>, configuration objects, stateless thread-safe services</td></tr>
+      <tr><td><b>Scoped</b></td><td>Scope; in ASP.NET Core, one per request</td><td><code>DbContext</code>, unit of work, per-request user/tenant context</td></tr>
+      <tr><td><b>Transient</b></td><td>Every resolution</td><td>Lightweight, stateless helpers</td></tr>
+    </table></div>
+<pre>builder.Services.TryAddSingleton&lt;IClock, SystemClock&gt;();            <span class="kw">// only if not registered yet (libraries)</span>
+builder.Services.AddKeyedSingleton&lt;IStorage, BlobStorage&gt;("blob");   <span class="kw">// .NET 8 keyed services</span>
+public class Exporter([FromKeyedServices("blob")] IStorage storage) { }
+builder.Services.AddScoped(typeof(IRepository&lt;&gt;), typeof(EfRepository&lt;&gt;));   <span class="kw">// open generics</span>
+public class Notifier(IEnumerable&lt;IChannel&gt; channels) { }          <span class="kw">// all registrations of IChannel</span></pre>
+    <ul>
+      <li><b>Rule:</b> a service may only depend on services with the <b>same or a longer</b> lifetime. Singleton → scoped is a <b>captive dependency</b>.</li>
+      <li>Registering the same interface twice: a single injection gets the <b>last</b> registration, <code>IEnumerable&lt;T&gt;</code> gets all of them.</li>
+      <li>The built-in container has no property injection, interception or decorators; add Scrutor for scanning and decoration, or a third-party container if you really need more.</li>
+      <li>Avoid the service locator (<code>IServiceProvider.GetService</code> inside business code): hides dependencies and bypasses validation.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="disim">
+    <h2>6. Lifetime simulator ▶</h2>
+    <p class="lead">The dependency chain is <code>OrderController → IOrderService → IOrderRepository → AppDbContext</code>, and in every request both the controller and an audit filter resolve <code>IOrderService</code>. Choose the lifetimes and simulate two requests. Numbers are instance IDs.</p>
+    <div class="form">
+      <label><span>IOrderService</span><select id="di-s"><option>Singleton</option><option selected>Scoped</option><option>Transient</option></select></label>
+      <label><span>IOrderRepository</span><select id="di-r"><option>Singleton</option><option selected>Scoped</option><option>Transient</option></select></label>
+      <label><span>AppDbContext</span><select id="di-d"><option>Singleton</option><option selected>Scoped</option><option>Transient</option></select></label>
+      <label class="chk"><input type="checkbox" id="di-v" checked> <span>ValidateScopes / ValidateOnBuild (default in Development)</span></label>
+    </div>
+    <div class="tablewrap"><table class="ids" id="di-table"></table></div>
+    <div class="kpis" id="di-kpis"></div>
+    <div class="callout info" id="di-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="scopes">
+    <h2>7. Scopes &amp; disposal</h2>
+<pre>public class CleanupWorker(IServiceScopeFactory scopes) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            await using (var scope = scopes.CreateAsyncScope())         <span class="kw">// one scope per unit of work</span>
+            {
+                var db = scope.ServiceProvider.GetRequiredService&lt;AppDbContext&gt;();
+                await db.Sessions.Where(s =&gt; s.Expired).ExecuteDeleteAsync(ct);
+            }                                                           <span class="kw">// DbContext disposed here</span>
+            await Task.Delay(TimeSpan.FromMinutes(5), ct);
+        }
+    }
+}</pre>
+    <ul>
+      <li>ASP.NET Core creates a scope per request (<code>HttpContext.RequestServices</code>) and disposes it, and every scoped and transient <code>IDisposable</code> it created, when the request ends.</li>
+      <li>Hosted services are singletons: they must create their own scopes for scoped services.</li>
+      <li>Transient disposables resolved from the <b>root</b> provider are kept until the app stops: a memory leak. Resolve them within a scope or use a factory.</li>
+      <li>The container disposes what it created; it doesn’t dispose instances you passed in (<code>AddSingleton(instance)</code>).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="secrets">
+    <h2>8. Environments &amp; secrets</h2>
+    <ul>
+      <li><code>ASPNETCORE_ENVIRONMENT</code> (or <code>DOTNET_ENVIRONMENT</code>) selects Development / Staging / Production and the matching <code>appsettings.{Env}.json</code>; <code>app.Environment.IsDevelopment()</code> gates the developer exception page and Swagger UI.</li>
+      <li><b>No secrets in appsettings or source control.</b> Locally: user secrets. In Azure: Key Vault via managed identity (<code>AddAzureKeyVault(uri, new DefaultAzureCredential())</code>) or Key Vault references in App Service / App Configuration. In AWS: Secrets Manager / Parameter Store with the IAM role of the task or pod.</li>
+      <li>In Kubernetes: environment variables or mounted files from Secrets (ideally synced from Key Vault with the CSI driver); <code>AddKeyPerFile</code> reads mounted files.</li>
+      <li>Rotation: <code>IOptionsMonitor</code> with a reloading provider picks up new values without a restart; cache clients carefully so rotation works.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>Explain the three DI lifetimes and a captive dependency.</summary>Singleton: one instance for the app. Scoped: one per scope, which in ASP.NET Core is one per request. Transient: a new instance each time it is resolved. A captive dependency is a longer-lived service holding a shorter-lived one, for example a singleton with a scoped DbContext: the DbContext then lives forever and is shared across requests and threads. Scope validation detects it at startup.</details>
+    <details><summary>IOptions vs IOptionsSnapshot vs IOptionsMonitor?</summary>IOptions is a singleton computed once and never sees changes. IOptionsSnapshot is scoped and recomputed per request, so it sees reloaded configuration but can’t be used in singletons. IOptionsMonitor is a singleton that always returns the current value and can notify changes; use it in singletons and background services.</details>
+    <details><summary>In which order is configuration applied?</summary>Later providers override earlier ones: appsettings.json, appsettings.{Environment}.json, user secrets in Development, environment variables, command-line arguments, then anything added afterwards such as Key Vault or App Configuration. Environment variables use double underscores in place of colons.</details>
+    <details><summary>How do you use a scoped service from a BackgroundService?</summary>Inject IServiceScopeFactory, create a scope (CreateAsyncScope) for each unit of work, resolve the scoped service from scope.ServiceProvider and dispose the scope at the end. For EF Core you can also use IDbContextFactory.</details>
+    <details><summary>How do you fail fast on bad configuration?</summary>Bind to options classes with validation (data annotations or custom Validate) and call ValidateOnStart so the host throws during startup; in Kubernetes the pod then never becomes ready and the rollout stops instead of failing on the first real request.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 3. Configuration precedence ---------- */
+  const SOURCES = [
+    { id: 'json', name: 'appsettings.json', key: 'Payments:TimeoutSeconds', on: true, val: '10' },
+    { id: 'envjson', name: 'appsettings.{Env}.json', key: 'Payments:TimeoutSeconds', on: true, val: '15' },
+    { id: 'secrets', name: 'User secrets', key: 'Payments:TimeoutSeconds', on: false, val: '3', dev: true },
+    { id: 'envvar', name: 'Environment variable', key: 'Payments__TimeoutSeconds', on: true, val: '30' },
+    { id: 'cli', name: 'Command line', key: '--Payments:TimeoutSeconds=…', on: false, val: '5' },
+    { id: 'kv', name: 'Azure Key Vault', key: 'secret Payments--TimeoutSeconds', on: false, val: '20', kv: true }
+  ];
+  function resolveConfig(srcs, env, kv) {
+    let win = null; const applied = [];
+    srcs.forEach((s, i) => {
+      let active = s.on, why = '';
+      if (s.dev && env !== 'Development') { active = false; why = 'only loaded in Development'; }
+      if (s.kv && kv === 'none') { active = false; why = 'provider not added'; }
+      if (s.id === 'envjson') s.file = 'appsettings.' + env + '.json';
+      if (active) win = i;
+      applied.push({ active, why });
+    });
+    return { win, applied, value: win == null ? null : srcs[win].val };
+  }
+  function renderCf() {
+    const env = $('cf-env').value, kv = $('cf-kv').value;
+    const r = resolveConfig(SOURCES, env, kv);
+    $('cf-list').innerHTML = SOURCES.map((s, i) => '<div class="src' + (i === r.win ? ' win' : '') + '"><input type="checkbox" data-i="' + i + '"' + (s.on ? ' checked' : '') + '><span>' + (i + 1) + '. ' + (s.id === 'envjson' ? s.file : s.name) + '<br><small>' + s.key + '</small></span><input type="text" data-v="' + i + '" value="' + s.val + '"><em>' + (r.applied[i].why || (i === r.win ? '✔ wins' : r.applied[i].active ? 'overridden' : 'not set')) + '</em></div>').join('');
+    const n = Number(r.value), valid = r.value != null && Number.isInteger(n) && n >= 1 && n <= 60;
+    $('cf-kpis').innerHTML = [['Final value', r.value == null ? '(default 10)' : r.value, '', ''], ['Comes from', r.win == null ? 'class default' : (SOURCES[r.win].id === 'envjson' ? SOURCES[r.win].file : SOURCES[r.win].name), '', 'last provider wins'], ['[Range(1, 60)]', r.value == null || valid ? 'valid' : 'INVALID', r.value == null || valid ? 'good' : 'bad', 'ValidateOnStart'], ['Startup', r.value == null || valid ? 'starts' : 'fails fast', r.value == null || valid ? 'good' : 'bad', 'OptionsValidationException']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('cf-note').innerHTML = r.value != null && !valid ? 'The winning value is not a valid timeout. With <code>ValidateOnStart()</code> the app refuses to start and the rollout stops; without it, the first payment call fails at runtime.' :
+      SOURCES[2].on && env !== 'Development' ? 'User secrets are ignored outside Development: production must get the value from environment variables or Key Vault.' :
+      r.win != null && SOURCES[r.win].id === 'envvar' ? 'The environment variable (set by the Kubernetes Deployment or App Service setting) overrides both JSON files. Note the <code>__</code> separator: <code>Payments:TimeoutSeconds</code> is not a valid variable name on Linux.' :
+      'Sources are applied in order and each key takes the value from the last source that defines it.';
+    return r;
+  }
+  $('cf-list').addEventListener('change', e => { const i = e.target.dataset.i; if (i != null) { SOURCES[+i].on = e.target.checked; renderCf(); } });
+  $('cf-list').addEventListener('input', e => { const i = e.target.dataset.v; if (i != null) { SOURCES[+i].val = e.target.value; const r = resolveConfig(SOURCES, $('cf-env').value, $('cf-kv').value); if (r.win === +i) renderCf(); } });
+  $('cf-list').addEventListener('focusout', e => { if (e.target.dataset.v != null) renderCf(); });
+  ['cf-env', 'cf-kv'].forEach(id => { $(id).onchange = renderCf; });
+  renderCf();
+
+  /* ---------- 6. DI lifetimes ---------- */
+  const RANK = { Singleton: 3, Scoped: 2, Transient: 1 };
+  function simulateDi(l, validate) {
+    // chain: service -> repo -> db
+    const chain = [['IOrderService', l.s], ['IOrderRepository', l.r], ['AppDbContext', l.d]];
+    const errors = [], captive = [];
+    for (let i = 0; i < 2; i++) {
+      const [n1, a] = chain[i], [n2, b] = chain[i + 1];
+      if (RANK[a] > RANK[b]) captive.push(n1 + ' (' + a + ') captures ' + n2 + ' (' + b + ')');
+      if (validate && a === 'Singleton') {
+        // singleton resolved from root: any scoped dependency anywhere below it is an error
+        for (let k = i + 1; k < 3; k++) if (chain[k][1] === 'Scoped') { errors.push('Cannot consume scoped service \'' + chain[k][0] + '\' from singleton \'' + n1 + '\'.'); break; }
+      }
+    }
+    if (errors.length) return { error: errors[0], captive, rows: [] };
+    let next = 1; const root = {}, rows = [];
+    for (let req = 1; req <= 2; req++) {
+      const scope = {};
+      const resolve = (i, owner) => {           // owner: the lifetime "container" that holds the parent
+        const [name, life] = chain[i];
+        const cache = life === 'Singleton' ? root : life === 'Scoped' ? (owner === 'root' ? root : scope) : null;
+        if (cache && cache[name]) return cache[name];
+        const inst = { id: next++, deps: i < 2 ? resolve(i + 1, life === 'Singleton' ? 'root' : owner) : null };
+        if (cache) cache[name] = inst;
+        return inst;
+      };
+      const a = resolve(0, 'scope'), b = resolve(0, 'scope');
+      rows.push({ req, ctrl: [a.id, a.deps.id, a.deps.deps.id], filter: [b.id, b.deps.id, b.deps.deps.id] });
+    }
+    return { error: null, captive, rows, created: next - 1 };
+  }
+  function renderDi() {
+    const l = { s: $('di-s').value, r: $('di-r').value, d: $('di-d').value }, v = $('di-v').checked;
+    const r = simulateDi(l, v);
+    if (r.error) {
+      $('di-table').innerHTML = '<tr><td style="color:var(--bad);text-align:left">System.InvalidOperationException at startup: ' + r.error + '</td></tr>';
+    } else {
+      const sharedDb = r.rows[0].ctrl[2] === r.rows[1].ctrl[2];
+      $('di-table').innerHTML = '<tr><th>Request</th><th>Resolved by</th><th>IOrderService</th><th>IOrderRepository</th><th>AppDbContext</th></tr>' +
+        r.rows.flatMap(x => [['controller', x.ctrl], ['audit filter', x.filter]].map(([w, ids], k) => '<tr>' + (k === 0 ? '<td rowspan="2">#' + x.req + '</td>' : '') + '<td>' + w + '</td>' + ids.map((id, j) => '<td class="' + (j === 2 && sharedDb ? 'cap' : '') + '">' + id + '</td>').join('') + '</tr>')).join('');
+    }
+    const sharedAcross = !r.error && r.rows[0].ctrl[2] === r.rows[1].ctrl[2];
+    const splitInRequest = !r.error && r.rows[0].ctrl[2] !== r.rows[0].filter[2];
+    $('di-kpis').innerHTML = [['Instances created', r.error ? '—' : r.created, '', 'over 2 requests'], ['DbContext shared across requests', r.error ? '—' : sharedAcross ? 'YES' : 'no', sharedAcross ? 'bad' : 'good', 'not thread-safe'], ['Same DbContext within a request', r.error ? '—' : splitInRequest ? 'no' : 'yes', splitInRequest ? 'meh' : 'good', 'one unit of work?'], ['Captive dependencies', r.captive.length, r.captive.length ? 'bad' : 'good', r.captive[0] || 'none']]
+      .map(([lb, val, c, i]) => '<div class="kpi ' + c + '"><small>' + lb + '</small><b>' + val + '</b><i>' + i + '</i></div>').join('');
+    $('di-note').innerHTML = r.error ? 'Scope validation caught the captive dependency at startup (in Development by default, or always with <code>ValidateOnBuild</code> / <code>ValidateScopes</code>). Turn validation off to see what happens in production.' :
+      sharedAcross ? 'One DbContext instance (red) serves every request: concurrent requests will hit “A second operation was started on this context instance”, and tracked entities pile up forever. ' + (v ? '' : 'Validation is off, so nothing warned you.') :
+      splitInRequest ? 'Transient DbContext: the controller and the filter work with different contexts in the same request, so changes saved by one are not in the other’s unit of work, and more connections are used.' :
+      r.captive.length ? 'A longer-lived service holds a shorter-lived one: ' + r.captive.join('; ') + '. It works but the inner service no longer has the lifetime you registered.' :
+      'Each request gets its own DbContext, shared by everything in that request: the intended unit-of-work behavior.';
+    return r;
+  }
+  ['di-s', 'di-r', 'di-d', 'di-v'].forEach(id => { $(id).onchange = renderDi; });
+  renderDi();
+
+  window.__hostSim = { resolveConfig, simulateDi, SOURCES };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,720 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rate Limiting, Multi-Tenancy &amp; Noisy Neighbours</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #db2777; --c-soft: #fce7f3; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #500724; } }
+  .ctl { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 16px; margin: 10px 0; font-size: .88rem; }
+  .ctl label { display: flex; flex-direction: column; gap: 3px; }
+  .ctl input[type=range] { accent-color: var(--c); }
+  .chart { background: var(--bg); border: 1px solid var(--border); border-radius: 12px; padding: 6px; }
+  .chart svg { display: block; width: 100%; height: auto; }
+  .chart .grid line { stroke: var(--border); }
+  .chart text { fill: var(--muted); font-size: 10px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: .82rem; margin: 6px 4px 0; }
+  .legend i { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+  .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .sub { font-size: .8rem; color: var(--muted); margin: 4px 0 0; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#db2777">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Microservices topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🚦 Rate limiting, multi-tenancy &amp; noisy neighbours</h1>
+    <p>Part 9 of the Scaling &amp; Production series. Rate-limiting algorithms side by side, the ASP.NET Core rate limiter, distributed limits with Redis, APIM and Front Door, being a well-behaved client, multi-tenant isolation models, and keeping one tenant from taking down everyone else</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. Why limit &amp; where</a>
+    <a href="#algos">2. The algorithms</a>
+    <a href="#sim1">3. Algorithm simulator ▶</a>
+    <a href="#aspnet">4. ASP.NET Core rate limiter</a>
+    <a href="#dist">5. Distributed limits</a>
+    <a href="#client">6. Being a good client</a>
+    <a href="#tenancy">7. Multi-tenancy models</a>
+    <a href="#sim2">8. Noisy-neighbour simulator ▶</a>
+    <a href="#tiers">9. Tiers, quotas &amp; cost-based limits</a>
+    <a href="#beyond">10. Noisy neighbours beyond the API</a>
+    <a href="#incidents">11. Real-world incidents</a>
+    <a href="#qa">12. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. Why limit, and where</h2>
+    <p class="lead">A rate limit is a promise about <b>how much</b> one caller can take from a shared system. It exists for four reasons: <b>protection</b> (stay inside capacity), <b>fairness</b> (one caller can't starve the others), <b>cost control</b> (expensive downstreams, LLM tokens, per-call third-party fees) and <b>product</b> (Free vs Pro vs Enterprise plans).</p>
+    <div class="tablewrap"><table>
+      <tr><th>Term</th><th>What it is</th><th>Typical response</th></tr>
+      <tr><td><b>Rate limit</b></td><td>Max requests (or cost units) per caller per short window: 100 req/s, 600/min</td><td><code>429 Too Many Requests</code> + <code>Retry-After</code></td></tr>
+      <tr><td><b>Quota</b></td><td>Max usage over a long period: 1M calls/month, 50M tokens/day. Billing and plan enforcement</td><td><code>429</code> or <code>403</code> until the period renews; upsell</td></tr>
+      <tr><td><b>Concurrency limit</b></td><td>Max requests <i>in flight</i>, regardless of rate. Best protection for slow, heavy endpoints</td><td><code>429</code> / <code>503</code>, or a short queue</td></tr>
+      <tr><td><b>Load shedding</b></td><td>The <i>server</i> drops work because <i>it</i> is overloaded, whoever the caller is (see <a href="resilience.html">part 2</a>)</td><td><code>503</code> + <code>Retry-After</code></td></tr>
+      <tr><td><b>Throttling</b></td><td>Often used loosely for all of the above; sometimes means slowing callers (delaying) rather than rejecting</td><td>Delay, or 429</td></tr>
+      <tr><td><b>Back-pressure</b></td><td>The consumer signals the producer to slow down: bounded queues, pull-based consumption (see <a href="event-driven.html">part 7</a>)</td><td>Producer blocks or slows</td></tr>
+    </table></div>
+
+    <h3>Enforce in layers</h3>
+    <figure class="fig">
+      <svg viewBox="0 0 740 170" width="100%" role="img" aria-label="Layers of rate limiting from the edge to the dependency">
+        <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>
+        <g font-size="11" text-anchor="middle">
+          <rect x="6" y="40" width="88" height="50" rx="8" fill="#94a3b8" opacity=".25"/><text x="50" y="62">Clients</text><text x="50" y="77" font-size="9.5">tenants, bots</text>
+          <rect x="128" y="40" width="120" height="50" rx="8" fill="#db2777" opacity=".22"/><text x="188" y="60">Front Door WAF</text><text x="188" y="75" font-size="9.5">per IP, coarse, DDoS</text>
+          <rect x="282" y="40" width="120" height="50" rx="8" fill="#db2777" opacity=".32"/><text x="342" y="60">APIM / gateway</text><text x="342" y="75" font-size="9.5">per key / tenant, quotas</text>
+          <rect x="436" y="40" width="130" height="50" rx="8" fill="#db2777" opacity=".42"/><text x="501" y="60">Service</text><text x="501" y="75" font-size="9.5">per tenant + concurrency</text>
+          <rect x="600" y="40" width="134" height="50" rx="8" fill="#db2777" opacity=".52"/><text x="667" y="60">Dependency calls</text><text x="667" y="75" font-size="9.5">outbound limit, bulkhead</text>
+          <line x1="94" y1="65" x2="126" y2="65" stroke="#64748b" marker-end="url(#ar)"/>
+          <line x1="248" y1="65" x2="280" y2="65" stroke="#64748b" marker-end="url(#ar)"/>
+          <line x1="402" y1="65" x2="434" y2="65" stroke="#64748b" marker-end="url(#ar)"/>
+          <line x1="566" y1="65" x2="598" y2="65" stroke="#64748b" marker-end="url(#ar)"/>
+          <text x="188" y="118" font-size="10">cheapest rejection</text>
+          <text x="342" y="118" font-size="10">knows the subscription / plan</text>
+          <text x="501" y="118" font-size="10">knows the real cost of a request</text>
+          <text x="667" y="118" font-size="10">protects others' quotas</text>
+          <text x="370" y="150" font-size="10.5" fill="#db2777">reject as early as possible ← … → limit as precisely as possible</text>
+        </g>
+      </svg>
+    </figure>
+    <div class="callout"><b>Rule of thumb:</b> coarse, cheap limits at the edge (stop floods before they cost you anything); identity-aware limits and quotas at the gateway; cost- and concurrency-aware limits in the service, which is the only layer that knows a report export costs 500× a GET.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="algos">
+    <h2>2. The algorithms</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Algorithm</th><th>How it works</th><th>Bursts</th><th>Memory</th><th>Gotcha</th></tr>
+      <tr><td><b>Fixed window</b></td><td>Counter per caller per window (e.g. per minute); reset at the boundary</td><td>Up to <b>2× the limit</b> across a boundary</td><td>1 counter</td><td>Boundary burst; synchronized "thundering herd" at each reset</td></tr>
+      <tr><td><b>Sliding log</b></td><td>Store each request timestamp; count those in the last window</td><td>Exact</td><td>O(limit) per caller</td><td>Memory at high limits (Redis sorted sets)</td></tr>
+      <tr><td><b>Sliding window counter</b></td><td>Current window count + previous window × the fraction of it still in range (or N segments)</td><td>Approximately exact</td><td>2 counters (or N segments)</td><td>Assumes the previous window was evenly spread</td></tr>
+      <tr><td><b>Token bucket</b></td><td>Bucket of capacity B refills at rate r; each request takes a token</td><td>Allows bursts up to B, then rate r</td><td>2 numbers</td><td>Choosing B: too high lets a burst through to the backend</td></tr>
+      <tr><td><b>Leaky bucket (queue)</b></td><td>Requests enter a queue drained at a constant rate; full queue → reject</td><td>Smooths to a constant output rate</td><td>Queue</td><td>Adds latency; queued requests may time out at the client</td></tr>
+      <tr><td><b>Concurrency limit</b></td><td>Max N requests in flight; release when done</td><td>N/A: limits work, not arrivals</td><td>1 counter</td><td>Doesn't cap the rate of cheap requests; leaked permits if not released</td></tr>
+      <tr><td><b>GCRA</b></td><td>Token bucket expressed as "theoretical arrival time"; one timestamp per key</td><td>Like a token bucket</td><td>1 number</td><td>Used by redis-cell, Stripe-style limiters; harder to explain</td></tr>
+    </table></div>
+    <div class="callout info"><b>Interview default:</b> token bucket per caller for request rate (tolerates natural bursts, cheap, easy to make distributed), a concurrency limit on expensive endpoints, and a quota for billing. Use the sliding window when the contract must be strictly "N per window" (login attempts, OTP sends).</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="sim1">
+    <h2>3. Algorithm simulator ▶</h2>
+    <p class="lead">One caller with a limit of <b>10 requests/s</b>. Pick a traffic pattern and an algorithm. Top row: arrivals (green accepted, red rejected). Middle row: when accepted requests actually reach the backend. Bottom: how many requests the backend received in the <i>trailing 1 second</i>. That's the number your downstream feels.</p>
+    <div class="tabs" id="a-algo">
+      <button class="on" data-a="fixed">Fixed window</button>
+      <button data-a="log">Sliding log</button>
+      <button data-a="counter">Sliding counter</button>
+      <button data-a="token">Token bucket</button>
+      <button data-a="leaky">Leaky bucket (queue)</button>
+      <button data-a="conc">Concurrency</button>
+    </div>
+    <div class="ctl">
+      <label>Traffic pattern: <select id="a-pat">
+        <option value="boundary">Boundary attack: 10 just before + 10 just after each second</option>
+        <option value="burst">Bursty client: 5/s with bursts of 30 and 20</option>
+        <option value="steady">Steady overload: 15/s</option>
+        <option value="random">Realistic clumpy traffic (~10/s average)</option>
+      </select></label>
+      <label>Token bucket capacity (burst): <span><input type="range" id="a-b" min="1" max="30" value="10"> <b id="a-bv"></b></span></label>
+      <label>Leaky bucket queue size: <span><input type="range" id="a-q" min="0" max="30" value="10"> <b id="a-qv"></b></span></label>
+      <label>Concurrency permits (300 ms per request): <span><input type="range" id="a-n" min="1" max="10" value="3"> <b id="a-nv"></b></span></label>
+    </div>
+    <div class="chart">
+      <svg id="a-chart" viewBox="0 0 740 250" role="img" aria-label="Arrivals, backend deliveries and trailing one second count over six seconds"></svg>
+      <div class="legend">
+        <span><i style="background:#16a34a"></i>Accepted</span>
+        <span><i style="background:#dc2626"></i>Rejected (429)</span>
+        <span><i style="background:#f59e0b"></i>Queued (leaky bucket delay)</span>
+        <span><i style="background:#db2777"></i>Backend requests in trailing 1 s</span>
+        <span><i style="background:#64748b"></i>Limit (10/s)</span>
+      </div>
+    </div>
+    <div class="kpis" id="a-kpis"></div>
+    <div class="callout info" id="a-story"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="aspnet">
+    <h2>4. The ASP.NET Core rate limiter (.NET 7+)</h2>
+<pre class="hl">builder.Services.AddRateLimiter(o =&gt;
+{
+    o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    o.OnRejected = async (ctx, ct) =&gt;
+    {
+        if (ctx.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retry))
+            ctx.HttpContext.Response.Headers.RetryAfter = ((int)Math.Ceiling(retry.TotalSeconds)).ToString();
+        // log + metric with tenant id: "who is being limited" is the first question in every incident
+        await ctx.HttpContext.Response.WriteAsJsonAsync(
+            new ProblemDetails { Status = 429, Title = "Rate limit exceeded", Detail = "Slow down and retry after the Retry-After period." }, ct);
+    };
+
+    // Global limiter: runs for every request. Partition = tenant (from the token), else client IP.
+    o.GlobalLimiter = PartitionedRateLimiter.Create&lt;HttpContext, string&gt;(http =&gt;
+    {
+        var tenantId = http.User.FindFirst("tid")?.Value;
+        if (tenantId is null)
+            return RateLimitPartition.GetFixedWindowLimiter(
+                "ip:" + (http.Connection.RemoteIpAddress?.ToString() ?? "unknown"),   // needs ForwardedHeaders behind a proxy
+                _ =&gt; new FixedWindowRateLimiterOptions { PermitLimit = 30, Window = TimeSpan.FromMinutes(1) });
+
+        var plan = http.RequestServices.GetRequiredService&lt;ITenantPlans&gt;().Get(tenantId);   // cached lookup
+        // ⚠ the factory runs once per KEY and the limiter is cached: put the plan in the key,
+        //   or an upgrade from Free to Pro won't take effect until the partition is evicted.
+        return RateLimitPartition.GetTokenBucketLimiter($"t:{tenantId}:{plan.Name}", _ =&gt; new TokenBucketRateLimiterOptions
+        {
+            TokenLimit = plan.Burst,                 // e.g. Free 20, Pro 200
+            TokensPerPeriod = plan.RatePerSecond,    // e.g. Free 5, Pro 50
+            ReplenishmentPeriod = TimeSpan.FromSeconds(1),
+            QueueLimit = 0,                          // reject, don't hold requests (and threads) in memory
+            AutoReplenishment = true
+        });
+    });
+
+    // Named policies for specific endpoints
+    o.AddPolicy("login", http =&gt; RateLimitPartition.GetSlidingWindowLimiter(
+        http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ =&gt; new SlidingWindowRateLimiterOptions { PermitLimit = 5, Window = TimeSpan.FromMinutes(1), SegmentsPerWindow = 6 }));
+
+    o.AddConcurrencyLimiter("reports", c =&gt;     // ONE shared partition: max 4 exports in flight per instance
+    {
+        c.PermitLimit = 4;
+        c.QueueLimit = 10;
+        c.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+    });
+});
+
+var app = builder.Build();
+app.UseAuthentication();        // before UseRateLimiter when partitioning by user / tenant claims
+app.UseAuthorization();
+app.UseRateLimiter();
+
+app.MapPost("/auth/login", Login).RequireRateLimiting("login");
+app.MapPost("/reports/export", Export).RequireRateLimiting("reports");
+app.MapHealthChecks("/healthz").DisableRateLimiting();</pre>
+    <div class="two">
+      <div class="callout warn"><b>Gotchas that bite in production</b>
+        <ul>
+          <li><b>It's in-memory, per instance.</b> 6 pods × 50/s = 300/s for a tenant, and the effective limit changes every time the HPA scales. Fine for protecting each pod; wrong for a contractual limit. See section 5.</li>
+          <li><b><code>AddFixedWindowLimiter("x", …)</code> is a single partition</b>: every caller shares it. For per-user limits use <code>AddPolicy</code> with a partition key.</li>
+          <li><b>Partition keys from untrusted input</b> (raw <code>X-Forwarded-For</code>, a header the client sets) let an attacker get a fresh bucket per request. Partition on authenticated identity, or on IPs resolved by trusted ForwardedHeaders.</li>
+          <li><b>Middleware order:</b> placed before authentication, <code>http.User</code> is empty and everyone lands in the IP bucket. (See the <a href="../02-aspnet-core/request-pipeline.html">request pipeline</a> deep dive.)</li>
+        </ul>
+      </div>
+      <div class="callout info"><b>Good practice</b>
+        <ul>
+          <li>Return <code>Retry-After</code> on every 429, and consider the IETF <code>RateLimit</code> / <code>RateLimit-Policy</code> headers so clients can pace themselves <i>before</i> hitting the limit.</li>
+          <li>Use 429 for "<i>you</i> are over your limit" and 503 for "<i>we</i> are overloaded". Clients and dashboards treat them differently.</li>
+          <li>Emit a metric <code>ratelimit.rejected{tenant_tier, policy}</code> (bounded labels) and log the tenant id. Alert when a top tenant is being limited: it's often their bug and your churn risk.</li>
+          <li><code>PartitionedRateLimiter.CreateChained(perTenant, perIp)</code> stacks limits; a request needs a permit from all of them.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="dist">
+    <h2>5. Distributed limits: making "100/s per tenant" true across 20 pods</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Approach</th><th>How</th><th>Accuracy</th><th>Cost / risk</th></tr>
+      <tr><td><b>Local, divided</b></td><td>Each pod enforces limit ÷ N</td><td>Poor: uneven load balancing, N changes with autoscaling, sticky clients get less</td><td>Zero latency, no dependency. OK as a protective limit</td></tr>
+      <tr><td><b>Central store (Redis)</b></td><td>Atomic check-and-decrement per request in Redis (Lua script or <code>INCR</code> + <code>EXPIRE</code>)</td><td>Exact</td><td>+0.3–1 ms per request; Redis becomes a hard dependency: decide <b>fail-open</b> vs fail-closed</td></tr>
+      <tr><td><b>Hybrid: lease tokens</b></td><td>Pods take batches of tokens (e.g. 20) from Redis and spend them locally</td><td>Good: overshoot ≤ pods × batch</td><td>Far fewer Redis calls; more code</td></tr>
+      <tr><td><b>Gateway</b></td><td>APIM <code>rate-limit-by-key</code> / <code>quota-by-key</code>, Front Door WAF rate rules, Envoy/Istio global rate limit service</td><td>Good (APIM counters are approximate across gateway instances and per region)</td><td>No code; only knows what the gateway can see (key, headers, claims), not request cost</td></tr>
+    </table></div>
+    <h3>Redis token bucket: atomic, using Redis time (no clock skew between pods)</h3>
+<pre>-- KEYS[1] = "rl:{tenantId}"   ARGV[1] = capacity   ARGV[2] = refill per second   ARGV[3] = cost of this request
+local cap, rate, cost = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+local t   = redis.call('TIME')
+local now = t[1] * 1000 + math.floor(t[2] / 1000)                  -- ms
+
+local b      = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(b[1]) or cap
+local ts     = tonumber(b[2]) or now
+tokens = math.min(cap, tokens + math.max(0, now - ts) / 1000 * rate) -- refill since last call
+
+local allowed = 0
+if tokens &gt;= cost then tokens = tokens - cost; allowed = 1 end
+redis.call('HSET', KEYS[1], 'tokens', tostring(tokens), 'ts', now)
+redis.call('PEXPIRE', KEYS[1], math.ceil(cap / rate * 1000) + 1000) -- idle keys disappear once full again
+
+local retryMs = 0
+if allowed == 0 then retryMs = math.ceil((cost - tokens) / rate * 1000) end
+return { allowed, retryMs }</pre>
+<pre class="hl">var r = (RedisResult[])(await db.ScriptEvaluateAsync(TokenBucketLua,
+            new RedisKey[] { $"rl:{{{tenantId}}}" },               // {hash tag}: one slot in Redis Cluster
+            new RedisValue[] { plan.Burst, plan.RatePerSecond, cost }))!;
+if ((int)r[0] == 0) return Results.Problem(statusCode: 429, title: "Rate limit exceeded",
+                                          extensions: new Dictionary&lt;string, object?&gt; { ["retryAfterMs"] = (long)r[1] });
+// Redis down? Wrap in a short timeout + circuit breaker and FAIL OPEN to the local limiter:
+// a rate limiter must never be the reason the API is down.</pre>
+    <h3>At the gateway: Azure API Management</h3>
+<pre>&lt;inbound&gt;
+  &lt;base /&gt;
+  &lt;!-- burst control: per subscription (one subscription = one tenant/app) --&gt;
+  &lt;rate-limit-by-key calls="600" renewal-period="60"
+      counter-key="@(context.Subscription.Id)"
+      remaining-calls-header-name="x-ratelimit-remaining"
+      retry-after-header-name="Retry-After" /&gt;
+  &lt;!-- monthly plan quota --&gt;
+  &lt;quota-by-key calls="1000000" renewal-period="2592000" counter-key="@(context.Subscription.Id)" /&gt;
+  &lt;!-- LLM backends: limit TOKENS per minute, not calls --&gt;
+  &lt;azure-openai-token-limit counter-key="@(context.Subscription.Id)" tokens-per-minute="50000"
+      estimate-prompt-tokens="true" remaining-tokens-header-name="x-remaining-tokens" /&gt;
+&lt;/inbound&gt;</pre>
+    <p class="sub">Products in APIM map neatly to plans: Free / Pro / Enterprise each with their own policies; a subscription key identifies the tenant. Front Door WAF custom rules add a per-IP rate rule (per 1 or 5 minutes) in front of everything to absorb floods and scrapers cheaply.</p>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="client">
+    <h2>6. Being a good client (outbound limits)</h2>
+    <p class="lead">Half the rate-limit incidents in microservices are <b>outbound</b>: your 20 pods share one third-party quota (payment provider, Azure OpenAI TPM, Graph API, a partner's 100 req/s), and nobody coordinates.</p>
+<pre class="hl">builder.Services.AddHttpClient&lt;PartnerClient&gt;()
+    .AddResilienceHandler("partner", b =&gt;
+    {
+        // 1. Stay under OUR share of their limit (partner allows 100/s; 20 pods → budget per pod, or use the Redis bucket)
+        b.AddRateLimiter(new SlidingWindowRateLimiter(new SlidingWindowRateLimiterOptions
+            { PermitLimit = 5, Window = TimeSpan.FromSeconds(1), SegmentsPerWindow = 4, QueueLimit = 20 }));
+
+        // 2. Honour 429 / Retry-After: back off with jitter, don't hammer
+        b.AddRetry(new HttpRetryStrategyOptions
+        {
+            MaxRetryAttempts = 4,
+            BackoffType = DelayBackoffType.Exponential,
+            UseJitter = true,
+            ShouldRetryAfterHeader = true            // default true: waits for the server's Retry-After
+        });
+        b.AddTimeout(TimeSpan.FromSeconds(5));
+    });</pre>
+    <div class="callout warn"><b>Retry storms against a limiter:</b> a 429 without <code>Retry-After</code>, plus clients retrying immediately, means rejected requests come straight back, the limiter rejects more, and the useful throughput drops. This is the same amplification as in <a href="resilience.html">part 2</a>. For batch work, prefer a queue drained at the partner's rate (leaky bucket) over hundreds of retrying callers.</div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="tenancy">
+    <h2>7. Multi-tenancy models</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Model</th><th>What's shared</th><th>Isolation</th><th>Cost per tenant</th><th>Use for</th></tr>
+      <tr><td><b>Silo</b></td><td>Nothing: dedicated app + DB (a <b>deployment stamp</b> per tenant)</td><td>Strongest: blast radius = 1 tenant</td><td>High; fleet management overhead</td><td>Regulated / enterprise customers, data residency, "bring your own key"</td></tr>
+      <tr><td><b>Bridge</b></td><td>Shared compute, dedicated data (DB or schema per tenant)</td><td>Strong data isolation; shared compute noisy neighbours</td><td>Medium; Azure SQL elastic pools help</td><td>B2B SaaS with hundreds to thousands of tenants</td></tr>
+      <tr><td><b>Pool</b></td><td>Everything; rows carry <code>TenantId</code></td><td>Logical only: one missing filter leaks data</td><td>Lowest</td><td>Many small tenants, freemium</td></tr>
+      <tr><td><b>Tiered mix</b></td><td>Free/Pro pooled, Enterprise siloed on its own stamp</td><td>Matched to what customers pay for</td><td>Balanced</td><td>Most real SaaS products</td></tr>
+    </table></div>
+    <div class="two">
+      <div>
+        <h3>Resolve the tenant once, propagate everywhere</h3>
+        <ul>
+          <li><b>Source of truth:</b> a claim in the validated token (<code>tid</code>), never a header the client can set. Host name (<code>contoso.app.com</code>) is fine for routing, but must match the token.</li>
+          <li><b>Propagate</b> to downstream calls and messages (header + message property, or OTel baggage), and add <code>tenant.id</code> to logs and traces. Metrics: tier only, or the top-N tenants, to bound cardinality.</li>
+          <li><b>Route</b> by tenant to the right stamp and the right connection string (a tenant catalog, cached).</li>
+          <li><b>Everything is tenant-scoped:</b> cache keys (<code>t:{id}:…</code>), blob containers, queue messages, background jobs, search indexes.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Pool model: make the filter impossible to forget</h3>
+<pre class="hl">public class AppDb(DbContextOptions&lt;AppDb&gt; o, ITenantContext tenant) : DbContext(o)
+{
+    string CurrentTenant =&gt; tenant.TenantId;   // evaluated per query
+
+    protected override void OnModelCreating(ModelBuilder b)
+    {
+        b.Entity&lt;Order&gt;().HasQueryFilter(x =&gt; x.TenantId == CurrentTenant);
+        b.Entity&lt;Order&gt;().HasIndex(x =&gt; new { x.TenantId, x.CreatedAt });
+    }
+
+    public override Task&lt;int&gt; SaveChangesAsync(CancellationToken ct = default)
+    {
+        foreach (var e in ChangeTracker.Entries&lt;ITenantOwned&gt;().Where(e =&gt; e.State == EntityState.Added))
+            e.Entity.TenantId = CurrentTenant;
+        return base.SaveChangesAsync(ct);
+    }
+}</pre>
+      </div>
+    </div>
+    <p>Defence in depth: SQL Server <b>row-level security</b> enforces the same rule in the database, so raw SQL, <code>IgnoreQueryFilters()</code> and reporting tools can't leak across tenants. Set the tenant per connection (an EF connection interceptor runs this on every open, which matters with pooling):</p>
+<pre>CREATE FUNCTION sec.fn_tenant(@TenantId uniqueidentifier)
+  RETURNS TABLE WITH SCHEMABINDING
+AS RETURN SELECT 1 AS ok WHERE @TenantId = CAST(SESSION_CONTEXT(N'TenantId') AS uniqueidentifier);
+
+CREATE SECURITY POLICY sec.TenantPolicy
+  ADD FILTER PREDICATE sec.fn_tenant(TenantId) ON dbo.Orders,
+  ADD BLOCK  PREDICATE sec.fn_tenant(TenantId) ON dbo.Orders AFTER INSERT
+  WITH (STATE = ON);
+
+-- per connection:  EXEC sp_set_session_context @key = N'TenantId', @value = @tenant, @read_only = 1;</pre>
+    <div class="callout info"><b>Cosmos DB:</b> <code>tenantId</code> as the partition key (or hierarchical <code>/tenantId/userId</code> so a big tenant can exceed 20 GB per logical partition). See <a href="data-tier-scaling.html">part 5</a> for the skew this creates. Big tenants can get their own container or account with dedicated RU/s.</div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="sim2">
+    <h2>8. Noisy-neighbour simulator ▶</h2>
+    <p class="lead">A pooled service with capacity <b>1,000 req/s</b> serves five tenants. B–E send about 450 req/s between them. Tenant <b>A</b> normally sends 200 req/s, but from <b>20 s to 50 s</b> a bug in A's integration (a retry loop) sends a spike. Clients time out after <b>3 s</b>. Which protection keeps B–E healthy?</p>
+    <div class="tabs" id="n-pol">
+      <button class="on" data-p="none">① No protection (FIFO)</button>
+      <button data-p="global">② Global limit only</button>
+      <button data-p="static">③ Static per-tenant limit</button>
+      <button data-p="fair">④ Fair share</button>
+      <button data-p="silo">⑤ Move A to its own stamp</button>
+    </div>
+    <div class="ctl">
+      <label>Tenant A spike: <span><input type="range" id="n-s" min="500" max="4000" step="100" value="2500"> <b id="n-sv"></b></span></label>
+      <label>Static per-tenant limit (③): <span><input type="range" id="n-l" min="100" max="800" step="50" value="300"> <b id="n-lv"></b></span></label>
+    </div>
+    <div class="row"><button class="btn" id="n-run">▶ Run 90 s</button></div>
+    <div class="chart">
+      <svg id="n-chart" viewBox="0 0 740 260" role="img" aria-label="Successful throughput per tenant, tenant A demand and latency over 90 seconds"></svg>
+      <div class="legend">
+        <span><i style="background:#db2777;height:8px;opacity:.7"></i>Tenant A goodput</span>
+        <span><i style="background:#0ea5e9;height:8px;opacity:.7"></i>Tenants B–E goodput</span>
+        <span><i style="background:#db2777"></i>A's demand (dashed)</span>
+        <span><i style="background:#64748b"></i>Capacity 1,000 / limit 900</span>
+        <span><i style="background:#dc2626"></i>B–E latency (right axis)</span>
+      </div>
+    </div>
+    <div class="kpis" id="n-kpis"></div>
+    <div class="callout info" id="n-story"></div>
+    <p style="color:var(--muted);font-size:.82rem">Model: 0.5 s ticks. Capacity 1,000 req/s; limiters admit at most 900 (90%). Latency = 50 ms ÷ (1 − utilization) for admitted work; in ① a FIFO queue holds up to 5 s of work and requests that wait longer than the 3 s client timeout are served but wasted. "Goodput" counts only responses the client was still waiting for. Fair share is max-min (water-filling): tenants under their share get everything they ask for and the rest is split evenly. B–E demand wobbles ±10%.</p>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="tiers">
+    <h2>9. Tiers, quotas &amp; cost-based limits</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Plan</th><th>Rate (burst)</th><th>Concurrency</th><th>Monthly quota</th><th>Isolation</th><th>Priority when overloaded</th></tr>
+      <tr><td>Free</td><td>5/s (20)</td><td>2</td><td>100k calls</td><td>Pool</td><td>Shed first</td></tr>
+      <tr><td>Pro</td><td>50/s (200)</td><td>10</td><td>5M calls</td><td>Pool, separate queue</td><td>Normal</td></tr>
+      <tr><td>Enterprise</td><td>Contract (e.g. 500/s)</td><td>50</td><td>Contract / overage billing</td><td>Own stamp or dedicated node pool + DB</td><td>Shed last</td></tr>
+    </table></div>
+    <div class="two">
+      <div>
+        <h3>Limit cost, not just calls</h3>
+        <ul>
+          <li><b>Weighted tokens:</b> a GET costs 1, a search 5, an export 100. The Redis script above takes <code>cost</code> as an argument.</li>
+          <li><b>GraphQL:</b> limit by computed query complexity / depth, not request count (one query can fan out into 10,000 resolvers).</li>
+          <li><b>LLMs:</b> tokens per minute (prompt + completion), with the prompt estimated up front and the completion reconciled afterwards.</li>
+          <li><b>Cosmos DB:</b> charge tenants by RU consumed (from the response's request charge) against a per-tenant RU budget.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Adaptive limits</h3>
+        <ul>
+          <li><b>Adaptive concurrency</b> (AIMD / gradient, as in Netflix's concurrency-limits): raise the in-flight limit while latency stays low, cut it when latency rises. It finds the real capacity without a hand-tuned number.</li>
+          <li><b>Priority shedding:</b> under overload, shed Free before Pro before Enterprise, and batch/background before interactive. Checkout before recommendations.</li>
+          <li><b>Static limits are a contract; adaptive limits are protection.</b> You usually want both.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="beyond">
+    <h2>10. Noisy neighbours beyond the API</h2>
+    <p class="lead">Request-rate limits only protect the front door. A tenant with 1/100th of the requests can still consume most of a shared resource.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Shared resource</th><th>How one tenant hurts everyone</th><th>Isolation</th></tr>
+      <tr><td><b>Database</b></td><td>An unindexed report scanning 50M rows; a huge tenant's hot partition; long transactions holding locks</td><td>Query timeouts and per-tenant concurrency for heavy queries; read replica for reporting; elastic pool per-DB min/max; Cosmos dedicated container / RU budget; move whales to their own DB</td></tr>
+      <tr><td><b>Message queues</b></td><td>A 2M-message bulk import ahead of everyone's real-time orders in one FIFO queue</td><td>Separate queues per tier or for bulk; per-tenant fair consumers (round-robin across tenant sessions); a per-tenant in-flight cap</td></tr>
+      <tr><td><b>Background jobs</b></td><td>One tenant schedules 10,000 exports at midnight</td><td>Per-tenant job concurrency, a fair scheduler, quotas on job count</td></tr>
+      <tr><td><b>Cache</b></td><td>One tenant's huge keys evict everyone's hot set</td><td>Per-tenant key prefixes + size limits; separate cache for big tenants</td></tr>
+      <tr><td><b>Compute (AKS)</b></td><td>CPU-heavy tenant work on shared pods raises everyone's latency</td><td>Dedicated deployments / node pools per tier; <code>ResourceQuota</code> + <code>LimitRange</code> per namespace; <code>PriorityClass</code> so critical pods preempt batch</td></tr>
+      <tr><td><b>Outbound quotas</b></td><td>One tenant's sync job burns the shared partner / OpenAI quota</td><td>Sub-allocate the outbound quota per tenant (section 6)</td></tr>
+    </table></div>
+    <div class="callout"><b>You can't fix what you can't see:</b> track usage per tenant for every shared resource (requests, DB CPU time or RU, queue messages, job minutes, tokens). The "top 10 tenants by consumption" dashboard is the first thing you open in a noisy-neighbour incident, and it's also your cost-allocation and pricing input.</div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="incidents">
+    <h2>11. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>Tenant limit "100/s" let through 600/s; the partner API banned us</td><td>In-memory ASP.NET limiter on 6 pods (per-instance limits)</td><td>Redis token bucket for contractual limits; the in-memory limiter remains as per-pod protection</td></tr>
+      <tr><td>Every customer's login rate-limited at 9 a.m.</td><td><code>AddSlidingWindowLimiter("login")</code>: a single global partition shared by all users</td><td><code>AddPolicy</code> partitioned by IP + username</td></tr>
+      <tr><td>All traffic in the "unknown" bucket; constant 429s</td><td><code>RemoteIpAddress</code> was the ingress controller's IP; ForwardedHeaders not configured</td><td>Configure ForwardedHeaders with known proxies; partition on authenticated identity where possible</td></tr>
+      <tr><td>API down for 40 minutes; the cause was the rate limiter</td><td>Redis failover; the limiter threw on every request (fail-closed)</td><td>Short timeout + circuit breaker around Redis; fail open to a local limiter</td></tr>
+      <tr><td>p99 for all tenants ×8 every night at 00:00 UTC</td><td>One tenant's scheduled bulk export ran on the same pods and DB</td><td>Separate job workers, per-tenant job concurrency, reporting on a replica</td></tr>
+      <tr><td>Customer upgraded to Pro, still limited at Free rates for hours</td><td>Partition key was the tenant id; the cached limiter kept the old options</td><td>Include the plan in the partition key</td></tr>
+      <tr><td>Data from tenant X visible to tenant Y</td><td>A raw SQL report query bypassed the EF global query filter</td><td>Row-level security in the database; tenant-isolation tests in CI</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="qa">
+    <h2>12. Interview Q&amp;A</h2>
+    <details><summary>Design a rate limiter for a public API running on 20 pods.</summary>Identify the caller (API key or tenant from the token; IP for anonymous). Layered enforcement: a coarse per-IP rule at Front Door, per-subscription limits and quotas in APIM, and in the service a token bucket per tenant stored in Redis (atomic Lua script using Redis time, hash-tagged keys) plus concurrency limits on expensive endpoints. Return 429 with Retry-After and RateLimit headers. Redis behind a short timeout and circuit breaker, failing open to a local in-memory limiter. Emit metrics and logs on rejections per tier and tenant. Limits come from the tenant's plan, cached, with the plan name in the key.</details>
+    <details><summary>Token bucket vs sliding window: when would you use each?</summary>The token bucket allows controlled bursts up to the bucket size while enforcing the average rate. That suits API traffic, which is naturally bursty, and costs two numbers per key. The sliding window enforces a strict "N per window" with no bursts beyond it, which suits security-sensitive limits (login attempts, OTP, password reset) and contracts phrased per window. A fixed window is simplest but allows 2× the limit across a boundary.</details>
+    <details><summary>Rate limiting vs load shedding vs back-pressure?</summary>Rate limiting enforces a per-caller budget whatever the server's state (429: you are over your limit). Load shedding drops work when the server itself is overloaded, ideally by priority (503: we are overloaded). Back-pressure propagates "slow down" from consumer to producer, typically via bounded queues or pull-based consumption, so work waits instead of being dropped. A robust system uses all three.</details>
+    <details><summary>How do you stop one tenant from affecting others in a multi-tenant SaaS?</summary>Measure per-tenant consumption on every shared resource first. Then: per-tenant rate limits and quotas by plan; fair scheduling (per-tenant concurrency caps, fair queues) instead of global FIFO; heavy work moved off the request path to separate queues and workers; database protections (timeouts, replicas for reporting, per-tenant RU budgets); and for large or sensitive tenants, physical isolation on a dedicated stamp, DB or node pool. Note that fair sharing protects success rate, but latency isolation needs capacity isolation.</details>
+    <details><summary>Silo vs pool multi-tenancy: how do you choose?</summary>By isolation requirements, tenant count and cost. A silo (stamp per tenant) gives the strongest security, performance isolation, data residency and per-tenant maintenance windows, at high cost and operational overhead. A pool is cheapest and simplest to operate for many small tenants but relies on logical isolation and fairness controls. Most SaaS products use a mix: pool for Free and Pro, silo for Enterprise, with a tenant catalog that routes each tenant to its stamp and supports moving a tenant between them.</details>
+    <details><summary>How do you guarantee tenant data isolation in a shared database?</summary>Tenant id from the validated token only; EF Core global query filters plus automatic stamping of TenantId on insert; row-level security in SQL Server via SESSION_CONTEXT as defence in depth; tenant-leading composite indexes; tenant-scoped cache keys and storage containers; automated tests that try cross-tenant access; and auditing. For higher-assurance tenants, a database per tenant or a silo.</details>
+    <details><summary>Your service calls a partner API limited to 100 req/s, and you run 20 pods with autoscaling. How do you stay within it?</summary>Either a shared distributed limiter (Redis token bucket at 100/s that every pod draws from), or route all partner calls through a queue drained by a fixed-rate worker (leaky bucket). Per-pod limits of 100 ÷ N break when the HPA changes N. Also honour 429 and Retry-After with jittered backoff, cap retries, and alert when you approach the partner limit.</details>
+    <details><summary>What should a client do when it receives a 429?</summary>Wait at least Retry-After (or use exponential backoff with jitter if it's absent), retry only idempotent operations, cap the attempts, and reduce its own sending rate rather than queueing up more retries. For batch work, pace proactively using the RateLimit headers and process through a queue at the allowed rate.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= Algorithm simulator ================= */
+  const L = 10, SPAN = 6000, SVC = 300;
+  function rng(seed) { let s = seed >>> 0; return () => (s = (s * 1664525 + 1013904223) >>> 0) / 4294967296; }
+  function arrivals(pat) {
+    const a = [];
+    if (pat === 'steady') for (let t = 0; t < SPAN; t += 1000 / 15) a.push(Math.round(t));
+    else if (pat === 'burst') {
+      for (let t = 100; t < SPAN; t += 200) a.push(t);
+      for (let i = 0; i < 30; i++) a.push(2000 + i * 3);
+      for (let i = 0; i < 20; i++) a.push(4000 + i * 5);
+    } else if (pat === 'boundary') {
+      for (const k of [1, 3, 5]) for (let i = 0; i < 10; i++) { a.push(k * 1000 - 95 + i * 9); a.push(k * 1000 + 5 + i * 9); }
+    } else {
+      const r = rng(7), rate = t => (t > 1500 && t < 2500) || (t > 4200 && t < 4700) ? 30 : 6;
+      let t = 0;
+      while (true) { t += -Math.log(1 - r()) * 1000 / 30; if (t >= SPAN) break; if (r() < rate(t) / 30) a.push(Math.round(t)); }
+    }
+    return a.sort((x, y) => x - y);
+  }
+  function limit(algo, arr, p) {
+    const out = [];
+    if (algo === 'fixed') {
+      const cnt = {};
+      arr.forEach(t => { const w = Math.floor(t / 1000); cnt[w] = cnt[w] || 0; const ok = cnt[w] < L; if (ok) cnt[w]++; out.push({ t, ok, at: t }); });
+    } else if (algo === 'log') {
+      const acc = [];
+      arr.forEach(t => { const n = acc.filter(x => x > t - 1000).length; const ok = n < L; if (ok) acc.push(t); out.push({ t, ok, at: t }); });
+    } else if (algo === 'counter') {
+      const cnt = {};
+      arr.forEach(t => {
+        const w = Math.floor(t / 1000), frac = (t % 1000) / 1000;
+        const est = (cnt[w - 1] || 0) * (1 - frac) + (cnt[w] || 0);
+        const ok = est < L; if (ok) cnt[w] = (cnt[w] || 0) + 1; out.push({ t, ok, at: t });
+      });
+    } else if (algo === 'token') {
+      let tokens = p.b, last = 0;
+      arr.forEach(t => { tokens = Math.min(p.b, tokens + (t - last) * L / 1000); last = t; const ok = tokens >= 1; if (ok) tokens -= 1; out.push({ t, ok, at: t }); });
+    } else if (algo === 'leaky') {
+      let nextFree = 0; const deps = [];
+      arr.forEach(t => {
+        const waiting = deps.filter(d => d > t).length;          // still queued (not yet sent to backend)
+        const at = Math.max(t, nextFree);
+        const ok = at === t ? true : waiting < p.q;               // can go straight through, or there is room in the queue
+        if (ok) { deps.push(at); nextFree = at + 1000 / L; }
+        out.push({ t, ok, at: ok ? at : t });
+      });
+    } else {
+      const ends = [];
+      arr.forEach(t => { const busy = ends.filter(e => e > t).length; const ok = busy < p.n; if (ok) ends.push(t + SVC); out.push({ t, ok, at: t }); });
+    }
+    return out;
+  }
+  function stats(out) {
+    const acc = out.filter(o => o.ok).map(o => o.at).sort((x, y) => x - y);
+    let peak = 0, j = 0, peak100 = 0, k = 0;
+    for (let i = 0; i < acc.length; i++) {
+      while (acc[i] - acc[j] >= 1000) j++;
+      while (acc[i] - acc[k] >= 100) k++;
+      peak = Math.max(peak, i - j + 1); peak100 = Math.max(peak100, i - k + 1);
+    }
+    const maxDelay = Math.max(0, ...out.filter(o => o.ok).map(o => o.at - o.t));
+    return { total: out.length, accepted: acc.length, rejected: out.length - acc.length, peak, peak100, maxDelay, acc };
+  }
+  const AX = t => 40 + t / SPAN * 670;
+  function drawAlgo(out, st) {
+    let g = '<g class="grid">';
+    for (let s = 0; s <= 6; s++) g += '<line x1="' + AX(s * 1000) + '" x2="' + AX(s * 1000) + '" y1="14" y2="226"/>';
+    g += '</g>';
+    for (let s = 0; s <= 6; s++) g += '<text x="' + (AX(s * 1000) - 6) + '" y="240">' + s + 's</text>';
+    g += '<text x="2" y="44">arrive</text><text x="2" y="96">backend</text>';
+    out.forEach(o => {
+      const x = AX(o.t).toFixed(1);
+      g += '<line x1="' + x + '" x2="' + x + '" y1="24" y2="58" stroke="' + (o.ok ? '#16a34a' : '#dc2626') + '" stroke-width="1.4"/>';
+      if (o.ok) {
+        const xa = AX(o.at).toFixed(1);
+        if (o.at > o.t + 1) g += '<line x1="' + x + '" y1="58" x2="' + xa + '" y2="80" stroke="#f59e0b" stroke-width="1" opacity=".7"/>';
+        g += '<line x1="' + xa + '" x2="' + xa + '" y1="80" y2="110" stroke="#16a34a" stroke-width="1.4"/>';
+      }
+    });
+    // trailing 1 s count of backend deliveries
+    const yMax = Math.max(25, Math.ceil(st.peak / 5) * 5), Y = v => 220 - v / yMax * 95;
+    const acc = st.acc; let pts = [], j = 0, i = 0;
+    for (let t = 0; t <= SPAN; t += 20) {
+      while (i < acc.length && acc[i] <= t) i++;
+      while (j < i && acc[j] <= t - 1000) j++;
+      pts.push(AX(t).toFixed(1) + ',' + Y(i - j).toFixed(1));
+    }
+    g += '<line x1="40" x2="710" y1="' + Y(L) + '" y2="' + Y(L) + '" stroke="#64748b" stroke-dasharray="5 4"/><text x="714" y="' + (Y(L) + 3) + '">10/s</text>';
+    g += '<line x1="40" x2="710" y1="' + Y(2 * L) + '" y2="' + Y(2 * L) + '" stroke="#dc2626" stroke-dasharray="2 4" opacity=".6"/><text x="714" y="' + (Y(2 * L) + 3) + '">20</text>';
+    g += '<text x="2" y="' + (Y(yMax) + 8) + '">' + yMax + '</text><text x="2" y="' + Y(0) + '">0</text>';
+    g += '<polyline fill="none" stroke="#db2777" stroke-width="2" points="' + pts.join(' ') + '"/>';
+    $('a-chart').innerHTML = g;
+  }
+  const ALGO_NOTE = {
+    fixed: 'Fixed window: one counter per calendar second. Cheap and easy, but the counter resets at each boundary, so 10 requests at 0.95 s and 10 at 1.05 s are both "within limit": 20 in about 100 ms.',
+    log: 'Sliding log: exact. A request is allowed only if fewer than 10 were accepted in the previous 1,000 ms, so the backend never sees more than 10 in any second. The price is storing a timestamp per request.',
+    counter: 'Sliding window counter: estimates the trailing second from two counters (previous window weighted by how much of it still overlaps). Close to the sliding log for the cost of a fixed window. This is what ASP.NET\'s SlidingWindowRateLimiter approximates with segments.',
+    token: 'Token bucket: refills at 10 tokens/s up to the capacity. A caller that was idle can burst up to the bucket size, then is held to the rate. Try capacity 1 vs 30 on the bursty pattern.',
+    leaky: 'Leaky bucket as a queue: requests leave at a steady 10/s, so the backend sees a perfectly smooth stream. Bursts become latency (amber lines) instead of rejections, until the queue is full.',
+    conc: 'Concurrency limit: caps requests in flight, not arrivals. With 300 ms per request, 3 permits ≈ 10/s. If the backend slows down, the same permits automatically admit fewer requests per second; that\'s why it\'s the best guard for heavy endpoints.'
+  };
+  let algo = 'fixed';
+  const aParams = () => ({ b: +$('a-b').value, q: +$('a-q').value, n: +$('a-n').value });
+  function runAlgo() {
+    $('a-bv').textContent = $('a-b').value; $('a-qv').textContent = $('a-q').value; $('a-nv').textContent = $('a-n').value + ' (≈' + Math.round($('a-n').value * 1000 / SVC) + '/s)';
+    const out = limit(algo, arrivals($('a-pat').value), aParams()), st = stats(out);
+    drawAlgo(out, st);
+    const k = [
+      ['Arrived', st.total, ''],
+      ['Accepted', st.accepted, ''],
+      ['Rejected (429)', st.rejected, st.rejected ? 'meh' : 'good'],
+      ['Peak in any 1 s at backend', st.peak + (st.peak > L ? ' (' + (st.peak / L).toFixed(1) + '×)' : ''), st.peak > 1.5 * L ? 'bad' : st.peak > L ? 'meh' : 'good'],
+      [algo === 'leaky' ? 'Max queueing delay' : 'Peak in any 100 ms', algo === 'leaky' ? Math.round(st.maxDelay) + ' ms' : st.peak100, algo === 'leaky' ? (st.maxDelay > 1000 ? 'bad' : st.maxDelay > 300 ? 'meh' : 'good') : (st.peak100 > 5 ? 'meh' : 'good')]
+    ];
+    $('a-kpis').innerHTML = k.map(([l, v, c]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+    let obs = '';
+    if (st.peak >= 2 * L - 1) obs = ' <b>Here:</b> the backend received ' + st.peak + ' requests within one second, about 2× the limit.';
+    else if (st.peak > L) obs = ' <b>Here:</b> the backend saw ' + st.peak + ' in one second: the burst allowance let the excess through.';
+    else if (algo === 'leaky' && st.maxDelay > 0) obs = ' <b>Here:</b> nothing exceeded 10/s, but some requests waited ' + Math.round(st.maxDelay) + ' ms in the queue.';
+    else obs = ' <b>Here:</b> the backend never saw more than ' + st.peak + ' requests in any second.';
+    $('a-story').innerHTML = ALGO_NOTE[algo] + obs;
+    return st;
+  }
+  document.querySelectorAll('#a-algo button').forEach(b => b.onclick = () => {
+    algo = b.dataset.a; document.querySelectorAll('#a-algo button').forEach(x => x.classList.toggle('on', x === b)); runAlgo();
+  });
+  ['a-b', 'a-q', 'a-n'].forEach(id => $(id).oninput = runAlgo); $('a-pat').onchange = runAlgo;
+  runAlgo();
+
+  /* ================= Noisy-neighbour simulator ================= */
+  const DT = 0.5, END = 90, CAP = 1000, GL = 900, TIMEOUT = 3, QMAX = 5 * CAP, BASE = 0.05;
+  const SMALL = [150, 120, 100, 80];
+  function demand(t, spike) {
+    const a = t >= 20 && t < 50 ? spike : 200;
+    return [a, ...SMALL.map((d, i) => d * (1 + 0.1 * Math.sin(t / 3 + i * 1.7)))];
+  }
+  function waterfill(d, cap) {
+    const idx = d.map((_, i) => i).sort((x, y) => d[x] - d[y]), out = d.map(() => 0);
+    let rem = cap;
+    idx.forEach((i, k) => { const share = rem / (idx.length - k); out[i] = Math.min(d[i], share); rem -= out[i]; });
+    return out;
+  }
+  const lat = rho => BASE / (1 - Math.min(rho, 0.98));
+  function simulateNN(pol, spike, lim) {
+    let Q = 0; const series = [];
+    let dSmall = 0, gSmall = 0, dA = 0, gA = 0, worstLat = 0, utilSum = 0, utilN = 0, wasteSum = 0;
+    for (let i = 0; i < END / DT; i++) {
+      const t = i * DT, d = demand(t, spike), tot = d.reduce((x, y) => x + y, 0);
+      let good, latSmall, served;
+      if (pol === 'none') {
+        const servedQ = Math.min(Q, CAP * DT); Q -= servedQ;
+        const spare = CAP * DT - servedQ, arr = tot * DT;
+        const acc = Math.min(arr, QMAX - Q + spare), direct = Math.min(acc, spare);
+        Q += acc - direct;
+        const f = acc / arr, l = BASE + Q / CAP;
+        latSmall = l; served = (servedQ + direct) / DT;
+        good = d.map(x => (l > TIMEOUT ? 0 : x * f));
+      } else if (pol === 'global') {
+        const f = Math.min(1, GL / tot); good = d.map(x => x * f);
+        served = tot * f; latSmall = lat(served / CAP);
+      } else if (pol === 'static') {
+        let s = d.map(x => Math.min(x, lim)); const st = s.reduce((x, y) => x + y, 0);
+        if (st > GL) s = s.map(x => x * GL / st);
+        good = s; served = s.reduce((x, y) => x + y, 0); latSmall = lat(served / CAP);
+      } else if (pol === 'fair') {
+        good = waterfill(d, GL); served = good.reduce((x, y) => x + y, 0); latSmall = lat(served / CAP);
+      } else {   // silo: A on its own stamp, B–E share the pooled stamp
+        const a = Math.min(d[0], GL), rest = d.slice(1), rt = rest.reduce((x, y) => x + y, 0), f = Math.min(1, GL / rt);
+        good = [a, ...rest.map(x => x * f)]; served = rt * f; latSmall = lat(served / CAP);
+      }
+      const ds = tot - d[0], gs = good.slice(1).reduce((x, y) => x + y, 0);
+      dSmall += ds; gSmall += gs; dA += d[0]; gA += good[0]; worstLat = Math.max(worstLat, latSmall);
+      if (t >= 20 && t < 50) {
+        utilSum += served / CAP; utilN++;
+        const rejecting = good.some((g, k) => g < d[k] - 1e-6);
+        if (rejecting && pol !== 'none' && pol !== 'silo') wasteSum += Math.max(0, GL - served);
+      }
+      series.push({ t, a: good[0], s: gs, dA: d[0], lat: latSmall });
+    }
+    return { series, smallOk: gSmall / dSmall, aOk: gA / dA, worstLat, util: utilSum / utilN, waste: wasteSum / utilN };
+  }
+  const NX = t => 40 + t / END * 650;
+  function drawNN(sim, upTo) {
+    const yMax = 1500, Y = v => 225 - Math.min(v, yMax) / yMax * 205;
+    const lMax = 6, YL = v => 225 - Math.min(v, lMax) / lMax * 205;
+    let g = '<rect x="' + NX(20) + '" y="20" width="' + (NX(50) - NX(20)) + '" height="205" fill="#94a3b8" opacity=".12"/><text x="' + (NX(20) + 4) + '" y="32">A spike</text>';
+    g += '<g class="grid">' + [0, 500, 1000, 1500].map(v => '<line x1="40" x2="690" y1="' + Y(v) + '" y2="' + Y(v) + '"/>').join('') + '</g>';
+    g += [0, 500, 1000, 1500].map(v => '<text x="2" y="' + (Y(v) + 3) + '">' + v + '</text>').join('');
+    g += [0, 2, 4, 6].map(v => '<text x="696" y="' + (YL(v) + 3) + '">' + v + 's</text>').join('');
+    g += [0, 15, 30, 45, 60, 75, 90].map(v => '<text x="' + (NX(v) - 6) + '" y="240">' + v + 's</text>').join('');
+    g += '<line x1="40" x2="690" y1="' + Y(CAP) + '" y2="' + Y(CAP) + '" stroke="#64748b" stroke-width="1.5"/>';
+    g += '<line x1="40" x2="690" y1="' + Y(GL) + '" y2="' + Y(GL) + '" stroke="#64748b" stroke-dasharray="4 4"/>';
+    const pts = sim.series.filter(p => p.t <= upTo);
+    if (pts.length) {
+      const last = pts[pts.length - 1].t + DT;
+      const sTop = pts.map(p => NX(p.t + DT).toFixed(1) + ',' + Y(p.s).toFixed(1)).join(' ');
+      const aTop = pts.map(p => NX(p.t + DT).toFixed(1) + ',' + Y(p.s + p.a).toFixed(1)).join(' ');
+      const sBack = pts.slice().reverse().map(p => NX(p.t + DT).toFixed(1) + ',' + Y(p.s).toFixed(1)).join(' ');
+      g += '<polygon fill="#0ea5e9" opacity=".55" points="' + NX(DT) + ',' + Y(0) + ' ' + sTop + ' ' + NX(last) + ',' + Y(0) + '"/>';
+      g += '<polygon fill="#db2777" opacity=".5" points="' + aTop + ' ' + sBack + '"/>';
+      g += '<polyline fill="none" stroke="#db2777" stroke-width="1.6" stroke-dasharray="5 3" points="' + pts.map(p => NX(p.t + DT).toFixed(1) + ',' + Y(p.dA).toFixed(1)).join(' ') + '"/>';
+      g += '<polyline fill="none" stroke="#dc2626" stroke-width="2" points="' + pts.map(p => NX(p.t + DT).toFixed(1) + ',' + YL(p.lat).toFixed(1)).join(' ') + '"/>';
+      const peakA = Math.max(...pts.map(p => p.dA));
+      if (peakA > yMax) g += '<text x="' + (NX(35) - 50) + '" y="16" fill="#db2777">A demand: ' + peakA.toLocaleString() + ' req/s ↑</text>';
+    }
+    $('n-chart').innerHTML = g;
+  }
+  const pct = v => (v * 100).toFixed(v > 0.995 ? 1 : 0) + '%';
+  function kpisNN(sim) {
+    const k = [
+      ['B–E success rate', pct(sim.smallOk), sim.smallOk > 0.99 ? 'good' : sim.smallOk > 0.9 ? 'meh' : 'bad'],
+      ['B–E worst latency', sim.worstLat >= 1 ? sim.worstLat.toFixed(1) + ' s' : Math.round(sim.worstLat * 1000) + ' ms', sim.worstLat > 3 ? 'bad' : sim.worstLat > 0.3 ? 'meh' : 'good'],
+      ['Tenant A success rate', pct(sim.aOk), ''],
+      ['Shared utilization in spike', pct(sim.util), sim.util > 0.95 ? 'meh' : ''],
+      ['Headroom unused while rejecting', Math.round(sim.waste) + ' req/s', sim.waste > 50 ? 'meh' : 'good']
+    ];
+    $('n-kpis').innerHTML = k.map(([l, v, c]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+  }
+  const STORY = {
+    none: 'No protection: A\'s spike fills the shared FIFO queue. Within seconds the queue holds more than 3 s of work, so <b>every</b> tenant\'s requests time out at the client even though the server is 100% busy: goodput collapses to zero for everyone. And it stays broken after the spike ends, until the backlog drains. One tenant\'s bug became a full outage.',
+    global: 'Global limit only: the server is protected (no queue, bounded latency), but the limiter rejects requests in proportion to traffic. A causes the overload, yet B–E lose the same share of their requests as A does. The system is up, but every customer sees 429s for a problem they didn\'t cause.',
+    static: 'Static per-tenant limit: B–E are untouched and A is capped. The cost is wasted headroom: A is rejected while capacity sits idle, and a legitimately busy tenant is capped even on a quiet day. Raise the limit slider to 800 and watch it turn into the global-limit picture.',
+    fair: 'Fair share (max-min): tenants under their fair share get everything they ask for, and A gets all the remaining capacity, so no headroom is wasted. Success rates are protected, but <b>latency is not</b>: the pool runs at 90% during the spike, so B–E latency rises from about 140 ms to 500 ms. Fair sharing isolates throughput, not performance.',
+    silo: 'Separate stamp for A: B–E keep their low latency and full success, and A gets a whole stamp\'s capacity. This is the only option that isolates both throughput and latency, at the cost of running (and paying for) another stamp. That\'s why it\'s reserved for the biggest or most sensitive tenants.'
+  };
+  let pol = 'none', animNN = null;
+  function runNN(animate) {
+    clearInterval(animNN);
+    $('n-sv').textContent = (+$('n-s').value).toLocaleString() + ' req/s'; $('n-lv').textContent = $('n-l').value + ' req/s';
+    const sim = simulateNN(pol, +$('n-s').value, +$('n-l').value);
+    $('n-story').innerHTML = STORY[pol];
+    if (!animate) { drawNN(sim, END); kpisNN(sim); return sim; }
+    $('n-kpis').innerHTML = ''; let t = 0;
+    animNN = setInterval(() => { t += 1.5; drawNN(sim, t); if (t >= END) { clearInterval(animNN); kpisNN(sim); } }, 40);
+    return sim;
+  }
+  document.querySelectorAll('#n-pol button').forEach(b => b.onclick = () => {
+    pol = b.dataset.p; document.querySelectorAll('#n-pol button').forEach(x => x.classList.toggle('on', x === b)); runNN(true);
+  });
+  ['n-s', 'n-l'].forEach(id => $(id).oninput = () => runNN(false));
+  $('n-run').onclick = () => runNN(true);
+  runNN(false);
+
+  window.__rlSim = { arrivals, limit, stats, simulateNN, waterfill, runAlgo, setAlgo: a => { algo = a; } };
+})();
+</script>
+</body>
+</html>

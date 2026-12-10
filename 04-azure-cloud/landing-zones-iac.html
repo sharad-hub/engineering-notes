@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Landing Zones, Governance &amp; Infrastructure as Code: Bicep vs Terraform (and AWS Control Tower)</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #9333ea; --c-soft: #f3e8ff; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #3b0764; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .plan { font: .82rem/1.5 Consolas, monospace; background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 10px 14px; margin: 10px 0; }
+  .plan .create { color: #4ade80; } .plan .update { color: #facc15; } .plan .replace { color: #fb923c; } .plan .delete { color: #f87171; } .plan .ignore { color: #94a3b8; } .plan .error { color: #f87171; font-weight: 700; }
+  .plan small { color: #94a3b8; display: block; margin-left: 22px; font-family: "Segoe UI", sans-serif; }
+  .tree { font: .84rem/1.6 Consolas, monospace; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; white-space: pre; overflow-x: auto; }
+  .drill { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; background: var(--bg); }
+  .drill .q { font-weight: 600; margin-bottom: 8px; }
+  .drill .opts { display: flex; flex-wrap: wrap; gap: 6px; }
+  .drill .opts button { font-size: .8rem; }
+  .drill .res { margin-top: 8px; font-size: .88rem; }
+  .drill .res.ok b { color: var(--ok); } .drill .res.no b { color: var(--bad); }
+  .score { font-size: .82rem; color: var(--muted); margin-top: 6px; }
+</style>
+</head>
+<body style="--accent:#9333ea">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure Cloud topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🗂️ Landing zones, governance &amp; IaC</h1>
+    <p>Part 16 of the Azure &amp; AWS Cloud series. What a landing zone is, the management group hierarchy, subscriptions as units of scale and subscription vending, policy-driven governance, Bicep vs Terraform (state, drift, what-if and plan, deployment stacks, verified modules), IaC pipelines, and AWS Control Tower. With a landing zone placement drill and an IaC plan simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#what">1. What a landing zone is</a>
+    <a href="#hierarchy">2. Management groups &amp; subscriptions</a>
+    <a href="#gov">3. Policy-driven governance</a>
+    <a href="#drill">4. Placement drill ▶</a>
+    <a href="#iac">5. Bicep vs Terraform</a>
+    <a href="#plansim">6. IaC plan simulator ▶</a>
+    <a href="#pipelines">7. IaC pipelines</a>
+    <a href="#aws">8. The AWS side</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="what">
+    <h2>1. What a landing zone is</h2>
+    <p>A <b>landing zone</b> is a pre-configured, governed environment that application teams deploy into: subscriptions already connected to the network, with identity, policies, logging and security baselines in place. It comes from the Microsoft <b>Cloud Adoption Framework</b> (CAF), whose Azure landing zone (ALZ) architecture is the reference most enterprises adapt.</p>
+    <ul>
+      <li><b>Platform landing zones</b> are run by a central platform team: identity, management (logging, monitoring, automation), and connectivity (hub networks, firewalls, DNS, ExpressRoute/VPN).</li>
+      <li><b>Application landing zones</b> are subscriptions handed to workload teams, who own what they deploy inside the guardrails.</li>
+      <li>Design areas: Entra tenant and billing, identity and access, resource organization, network topology, security, management, governance, platform automation and DevOps.</li>
+      <li>Delivered as code: ALZ Bicep / Terraform accelerators (built on Azure Verified Modules) or the portal accelerator for a first deployment.</li>
+    </ul>
+    <p>The goal is <b>speed with safety</b>: a team gets a ready subscription in hours rather than raising tickets for network, firewall and logging every time, and the organization knows every subscription meets the baseline.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="hierarchy">
+    <h2>2. Management groups &amp; subscriptions</h2>
+    <div class="tree">Tenant root group
+└─ Contoso (intermediate root: assign org-wide policies here, not at tenant root)
+   ├─ Platform
+   │  ├─ Identity        (domain controllers, Entra Domain Services)
+   │  ├─ Management      (Log Analytics, Automation, Sentinel)
+   │  └─ Connectivity    (hub VNets or Virtual WAN, Azure Firewall, private DNS zones, gateways)
+   ├─ Landing zones
+   │  ├─ Corp            (internal apps, connected to the hub, no public endpoints)
+   │  └─ Online          (internet-facing apps, may be connected to the hub)
+   ├─ Sandbox            (experiments, no corp connectivity, budgets and auto-cleanup)
+   └─ Decommissioned     (subscriptions waiting to be deleted, everything denied)</div>
+    <ul>
+      <li>Management groups organize subscriptions for <b>policy and RBAC inheritance</b>. Keep the hierarchy shallow (3–4 levels) and based on <b>governance needs</b> (corp vs online), not on the org chart, which changes.</li>
+      <li><b>Subscriptions are units of scale, isolation and billing</b>: separate per workload and environment (orders-prod, orders-nonprod). This keeps quotas, RBAC and cost clean and limits blast radius.</li>
+      <li><b>Subscription vending</b>: a request form or pull request triggers automation that creates the subscription, places it in the right management group, peers its spoke VNet to the hub with an IP range from IPAM, assigns RBAC and budgets, and hands it to the team.</li>
+      <li><b>Hub-and-spoke</b> or <b>Virtual WAN</b> for connectivity (see the <a href="networking.html">networking lesson</a>); private DNS zones for private endpoints live centrally in Connectivity.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="gov">
+    <h2>3. Policy-driven governance</h2>
+    <p>Azure Policy is how a landing zone enforces its guardrails at scale. Assign policies and initiatives at management group level so every current and future subscription inherits them.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Effect</th><th>Example</th></tr>
+      <tr><td><b>Deny</b></td><td>No public IPs in Corp; only allowed regions; storage must disable public network access</td></tr>
+      <tr><td><b>Audit</b> / AuditIfNotExists</td><td>Report VMs without backup; report SQL without Entra-only auth (start here before denying)</td></tr>
+      <tr><td><b>DeployIfNotExists</b></td><td>Create diagnostic settings to the central workspace; register private endpoints in central private DNS zones; enable Defender plans</td></tr>
+      <tr><td><b>Modify</b></td><td>Add or inherit tags (costCenter, owner) from the resource group</td></tr>
+      <tr><td><b>DenyAction</b></td><td>Block deletion of critical resources</td></tr>
+    </table></div>
+    <ul>
+      <li>Group policies into <b>initiatives</b> (policy sets); manage <b>exemptions</b> with expiry dates for justified exceptions.</li>
+      <li>Roll out new deny policies in audit mode first, check compliance, then switch to deny, otherwise you break deployments without warning.</li>
+      <li>Combine with <b>RBAC</b> (custom roles, PIM for privileged access), <b>budgets</b> and alerts, <b>Defender for Cloud</b> regulatory compliance dashboards, and resource <b>locks</b> on platform resources.</li>
+      <li>Keep policies as code (EPAC, Enterprise Policy as Code, or the ALZ modules) and deploy them through a pipeline.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="drill">
+    <h2>4. Placement drill ▶</h2>
+    <p class="lead">Where in the hierarchy above does each item belong?</p>
+    <div class="drill">
+      <div class="q" id="pd-q"></div>
+      <div class="opts" id="pd-opts"></div>
+      <div class="res" id="pd-res"></div>
+      <div class="score" id="pd-score"></div>
+      <div style="margin-top:8px"><button id="pd-next">Next item →</button></div>
+    </div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="iac">
+    <h2>5. Bicep vs Terraform</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Bicep</th><th>Terraform (azurerm / azapi)</th></tr>
+      <tr><td>Scope</td><td>Azure only (plus Microsoft Graph resources via the extension)</td><td>Multi-cloud and SaaS (GitHub, Datadog, Entra ID, Kubernetes)</td></tr>
+      <tr><td>State</td><td><b>No state file</b>: Azure is the state; deployments are recorded in Azure</td><td><b>State file</b> (remote backend: Azure Storage with locking, or HCP Terraform); must be protected, it contains secrets</td></tr>
+      <tr><td>Preview</td><td><code>what-if</code></td><td><code>plan</code> (more reliable, compares against state and refreshes)</td></tr>
+      <tr><td>Deleting removed resources</td><td>Incremental mode leaves them; <b>deployment stacks</b> track and delete or detach them</td><td>Removing from code destroys them on apply</td></tr>
+      <tr><td>New Azure features</td><td>Day-zero for every API version</td><td>azurerm lags behind; <b>azapi</b> provider gives day-zero access</td></tr>
+      <tr><td>Modules</td><td>Registries, Azure Verified Modules (AVM)</td><td>Registry, Azure Verified Modules (AVM)</td></tr>
+      <tr><td>Drift</td><td>Re-deploying re-applies specified properties</td><td><code>plan</code> shows drift for managed attributes</td></tr>
+      <tr><td>Choose when</td><td>Azure-only shop, no state management wanted</td><td>Multi-cloud, existing Terraform skills, managing non-Azure resources too</td></tr>
+    </table></div>
+<pre><span class="kw">// Bicep: a storage account from an Azure Verified Module</span>
+module st 'br/public:avm/res/storage/storage-account:0.14.3' = {   <span class="kw">// pin the module version</span>
+  params: {
+    name: 'storders${env}'
+    location: location
+    skuName: 'Standard_ZRS'
+    allowSharedKeyAccess: false
+    publicNetworkAccess: 'Disabled'
+  }
+}
+
+<span class="kw"># Terraform: the same, guarded against accidental destruction</span>
+resource "azurerm_storage_account" "orders" {
+  name                            = "storders${var.env}"
+  resource_group_name             = azurerm_resource_group.rg.name
+  location                        = var.location
+  account_tier                    = "Standard"
+  account_replication_type        = "ZRS"
+  shared_access_key_enabled       = false
+  public_network_access_enabled   = false
+  lifecycle { prevent_destroy = true }
+}</pre>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="plansim">
+    <h2>6. IaC plan simulator ▶</h2>
+    <p class="lead">An environment has a resource group with a storage account (holding data), an AKS cluster with a user node pool, and a Key Vault. Pick the tool, then the changes that happened since the last deployment, and read the plan.</p>
+    <div class="form">
+      <label><span>Tool</span><select id="ip-tool"><option value="tf">Terraform (plan / apply)</option><option value="bicep">Bicep, incremental deployment</option><option value="stack">Bicep deployment stack (deleteResources)</option></select></label>
+      <label class="ck"><input type="checkbox" id="ip-drift" checked> Someone changed the Key Vault network rules in the portal</label>
+      <label class="ck"><input type="checkbox" id="ip-add"> A new Service Bus namespace was added to the code</label>
+      <label class="ck"><input type="checkbox" id="ip-removed"> The Key Vault was removed from the code</label>
+      <label class="ck"><input type="checkbox" id="ip-rename"> The storage account name was changed in the code</label>
+      <label class="ck"><input type="checkbox" id="ip-vm"> The node pool VM size was changed in the code</label>
+      <label class="ck"><input type="checkbox" id="ip-oob"> A test VM was created in the portal, not in code</label>
+      <label class="ck"><input type="checkbox" id="ip-state"> The Terraform state file was lost</label>
+      <label class="ck"><input type="checkbox" id="ip-guard"> Safeguards: prevent_destroy / locks / deny settings</label>
+    </div>
+    <div class="plan" id="ip-plan"></div>
+    <div class="callout info" id="ip-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="pipelines">
+    <h2>7. IaC pipelines</h2>
+    <ul>
+      <li><b>Pull request</b>: lint and validate (bicep build, terraform validate, tflint), static analysis (PSRule for Azure, Checkov), then run <code>what-if</code> / <code>plan</code> and post the result to the PR for review.</li>
+      <li><b>Merge</b>: apply the reviewed plan (Terraform: save the plan file and apply exactly that) to dev, then promote to test and prod through environments with approvals.</li>
+      <li><b>Authentication</b>: workload identity federation (OIDC) from GitHub Actions or Azure DevOps, separate identities per environment with least privilege (no Owner on prod for the pipeline unless it manages RBAC).</li>
+      <li><b>State</b> (Terraform): one state per environment and component, in a storage account with versioning, soft delete, locking (blob lease) and private access. Small states mean fast plans and a smaller blast radius.</li>
+      <li><b>Drift</b>: run a scheduled plan or what-if and alert on differences; lock down portal write access in production (Reader for humans, PIM for break-glass).</li>
+      <li><b>Testing</b>: deploy to ephemeral environments, run smoke tests, tear down; Terratest or Pester for modules.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="aws">
+    <h2>8. The AWS side</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Azure</th><th>AWS</th><th>Notes</th></tr>
+      <tr><td>Azure landing zone (CAF)</td><td>AWS Control Tower landing zone, Landing Zone Accelerator</td><td></td></tr>
+      <tr><td>Management groups</td><td>AWS Organizations organizational units (OUs)</td><td></td></tr>
+      <tr><td>Subscriptions</td><td>Accounts</td><td>AWS accounts are the strongest isolation boundary</td></tr>
+      <tr><td>Subscription vending</td><td>Control Tower Account Factory, Account Factory for Terraform (AFT)</td><td></td></tr>
+      <tr><td>Azure Policy deny</td><td>Service control policies (SCPs), resource control policies, Control Tower preventive controls</td><td>SCPs limit permissions; they don’t deploy anything</td></tr>
+      <tr><td>Azure Policy audit / DeployIfNotExists</td><td>AWS Config rules, conformance packs, remediation; Control Tower detective and proactive controls</td><td></td></tr>
+      <tr><td>Bicep / ARM</td><td>CloudFormation / CDK</td><td>CloudFormation stacks track resources like deployment stacks</td></tr>
+      <tr><td>Deployment stacks deny settings</td><td>Stack policies, termination protection</td><td></td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>What is an Azure landing zone and why would a company need one?</summary>A pre-built, governed environment (management groups, subscriptions, hub networking, identity, logging, security and policy baselines) that application teams deploy into. Without it, every team builds its own network and security setup, nobody knows if subscriptions are compliant, and onboarding a new workload takes weeks of tickets. With it, subscription vending provides a compliant, connected subscription quickly, and policies keep it compliant.</details>
+    <details><summary>Bicep or Terraform?</summary>Bicep if you are Azure-only and want no state to manage, day-zero API support and deployment stacks for lifecycle. Terraform if you manage several clouds or SaaS providers, already have Terraform skills and modules, or want plan-based workflows across everything; use azapi for features azurerm lacks. Both have Azure Verified Modules. The bigger risk is doing IaC inconsistently, not the tool choice.</details>
+    <details><summary>How do you organize subscriptions?</summary>By workload and environment (orders-prod, orders-nonprod), placed in management groups by governance need (Corp, Online, Sandbox). Subscriptions isolate quotas, RBAC, cost and blast radius. Shared platform services live in platform subscriptions. Use subscription vending to create them consistently.</details>
+    <details><summary>A developer changed a production setting in the portal and the next Terraform apply reverted it, causing an outage. What do you change?</summary>Process: production changes only through code and pipelines, humans get Reader with PIM elevation for emergencies, and emergency fixes are back-ported to code immediately. Detection: a scheduled plan to detect drift and alert. Review: plans posted to PRs and reviewed for unexpected updates or destroys. Guardrails: lifecycle ignore_changes only for attributes legitimately managed elsewhere (like autoscaled node counts).</details>
+    <details><summary>What happens if you rename a storage account in Terraform? In Bicep?</summary>The name is immutable, so Terraform plans a replace: destroy the old account (and its data) and create a new one, which prevent_destroy or a lock would stop. Bicep in incremental mode creates a new, empty account and leaves the old one untouched and unmanaged; a deployment stack with deleteResources would delete the old one. Either way, data isn’t migrated: renames of stateful resources need a migration plan, or a moved block when only the Terraform address changes.</details>
+    <details><summary>How do you enforce that every resource sends logs to the central workspace?</summary>A DeployIfNotExists policy initiative (the ALZ set includes one per resource type) assigned at the landing zones management group, with a managed identity allowed to create diagnostic settings, plus remediation tasks for existing resources. Compliance shows in Azure Policy and Defender for Cloud.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  const MG = { id: 'Platform / Identity', mgmt: 'Platform / Management', conn: 'Platform / Connectivity', corp: 'Landing zones / Corp', online: 'Landing zones / Online', sandbox: 'Sandbox', decom: 'Decommissioned' };
+  const ITEMS = [
+    { q: 'The hub VNet with Azure Firewall and the ExpressRoute gateway', a: 'conn', why: 'Shared network infrastructure is owned by the platform team in the Connectivity subscription; spokes peer to it.' },
+    { q: 'The central Log Analytics workspace and Microsoft Sentinel', a: 'mgmt', why: 'Central logging, monitoring and security operations live in the Management subscription.' },
+    { q: 'Domain controllers for applications that still need Active Directory', a: 'id', why: 'Identity infrastructure that many workloads depend on goes in the Identity subscription, with strict access.' },
+    { q: 'An internal HR application used only from the corporate network', a: 'corp', why: 'Internal, hub-connected workloads with no public endpoints belong in Corp, where policies deny public IPs.' },
+    { q: 'A public e-commerce website behind Front Door', a: 'online', why: 'Internet-facing workloads go in Online, where public endpoints are allowed (with WAF and other guardrails).' },
+    { q: 'A developer trying out a new AI service with a credit card budget of $200', a: 'sandbox', why: 'Sandboxes allow experimentation with relaxed policies but no connectivity to corporate networks, plus budgets.' },
+    { q: 'Private DNS zones such as privatelink.blob.core.windows.net', a: 'conn', why: 'Private endpoint DNS zones are shared, linked to the hub, and populated by policy from every spoke: Connectivity.' },
+    { q: 'The subscription of an application retired last month', a: 'decom', why: 'Move it to Decommissioned, where policies deny new resources, keep it for the retention period, then cancel it.' }
+  ];
+  function drill(i, choice) { const it = ITEMS[i]; return { ok: choice === it.a, answer: it.a, why: it.why }; }
+
+  function plan(o) {
+    const out = [];
+    const add = (action, res, note, risk) => out.push({ action, res, note, risk: risk || 'low' });
+    const tf = o.tool === 'tf', stack = o.tool === 'stack';
+    if (tf && o.state) {
+      add('create', 'azurerm_resource_group.rg', 'Terraform no longer knows anything exists, so it plans to create every resource.', 'high');
+      add('error', 'azurerm_storage_account.orders', 'Apply fails: “a resource with the ID … already exists - to be managed via Terraform this resource needs to be imported”.', 'high');
+      add('error', 'azurerm_kubernetes_cluster.aks', 'Same error. Recover the state from blob versioning, or use import blocks for each resource.', 'high');
+      return summarize(out, o);
+    }
+    // storage account
+    if (o.rename) {
+      if (tf) add(o.guard ? 'error' : 'replace', 'storage account storders → storordersv2', 'The name forces a new resource: destroy the old account (and all its blobs), then create an empty one.' + (o.guard ? ' prevent_destroy stops the plan with an error.' : ''), o.guard ? 'low' : 'high');
+      else if (stack) add(o.guard ? 'error' : 'replace', 'storage account storders → storordersv2', 'The new account is created; the old one is no longer in the template, so the stack deletes it with its data.' + (o.guard ? ' A delete lock / deny settings block the deletion.' : ''), o.guard ? 'low' : 'high');
+      else add('create', 'storage account storordersv2', 'Incremental mode creates a new, empty account. The old one is left running and unmanaged, still holding the data and costing money.', 'medium');
+    } else add('nochange', 'storage account storders', '');
+    // AKS node pool
+    if (o.vm) {
+      if (tf) add('replace', 'node pool user (Standard_D4s_v5 → Standard_D8s_v5)', 'VM size forces a new node pool: pods are evicted while it is destroyed and recreated. Safer: add a new pool, drain the old one, then remove it.', 'high');
+      else add('error', 'node pool user', 'Deployment fails: the VM size of an existing node pool can’t be changed. Create a new pool and migrate workloads.', 'medium');
+    } else add('nochange', 'AKS cluster + node pool', '');
+    // key vault
+    if (o.removed) {
+      if (tf) add(o.guard ? 'error' : 'delete', 'key vault kv-orders', 'Removed from code means destroyed on apply (soft delete keeps it recoverable for the retention period).' + (o.guard ? ' prevent_destroy / the delete lock stops it.' : ''), o.guard ? 'low' : 'high');
+      else if (stack) add(o.guard ? 'error' : 'delete', 'key vault kv-orders', 'The stack deletes resources it no longer manages (with actionOnUnmanage deleteResources).' + (o.guard ? ' Deny settings / lock stop it.' : ''), o.guard ? 'low' : 'high');
+      else add('ignore', 'key vault kv-orders', 'Incremental mode ignores resources not in the template: the vault stays, unmanaged.', 'medium');
+    } else if (o.drift) {
+      add('update', 'key vault kv-orders (networkAcls)', (tf ? 'Plan shows the drift and apply reverts the portal change.' : 'What-if shows Modify and the deployment re-applies the template’s network rules.') + ' Good if the change was unauthorized; an outage if it was an emergency fix nobody back-ported.', 'medium');
+    } else add('nochange', 'key vault kv-orders', '');
+    if (o.add) add('create', 'service bus namespace sb-orders', 'New resource created.', 'low');
+    if (o.oob) add('ignore', 'virtual machine vm-test (created in portal)', tf ? 'Not in state, so Terraform ignores it: unmanaged cost and an unpatched VM.' : stack ? 'Not part of the stack, so it is left alone (deny settings could stop people creating it in the first place).' : 'Not in the template, so it is ignored.', 'medium');
+    return summarize(out, o);
+  }
+  function summarize(out, o) {
+    const count = a => out.filter(x => x.action === a).length;
+    const high = out.filter(x => x.risk === 'high').length;
+    return { items: out, creates: count('create'), updates: count('update'), replaces: count('replace'), deletes: count('delete'), errors: count('error'), ignored: count('ignore'), high };
+  }
+
+  // ---------- rendering ----------
+  let cur = 0, right = 0, tried = 0, answered = false;
+  function showItem() {
+    answered = false;
+    $('pd-q').textContent = (cur + 1) + '/' + ITEMS.length + '. ' + ITEMS[cur].q;
+    $('pd-opts').innerHTML = Object.keys(MG).map(k => '<button data-k="' + k + '">' + MG[k] + '</button>').join('');
+    $('pd-res').innerHTML = ''; $('pd-res').className = 'res';
+    $('pd-opts').querySelectorAll('button').forEach(b => b.onclick = () => answer(b.dataset.k));
+  }
+  function answer(k) {
+    if (answered) return; answered = true;
+    const r = drill(cur, k); tried++; if (r.ok) right++;
+    $('pd-res').className = 'res ' + (r.ok ? 'ok' : 'no');
+    $('pd-res').innerHTML = (r.ok ? '<b>Correct.</b> ' : '<b>Answer: ' + MG[r.answer] + '.</b> ') + r.why;
+    $('pd-score').textContent = 'Score: ' + right + ' of ' + tried;
+  }
+  $('pd-next').onclick = () => { cur = (cur + 1) % ITEMS.length; showItem(); };
+
+  const SYM = { create: '+', update: '~', replace: '-/+', delete: '-', ignore: '?', error: '✗', nochange: '=' };
+  function renderPlan() {
+    const o = { tool: $('ip-tool').value, drift: $('ip-drift').checked, add: $('ip-add').checked, removed: $('ip-removed').checked, rename: $('ip-rename').checked, vm: $('ip-vm').checked, oob: $('ip-oob').checked, state: $('ip-state').checked, guard: $('ip-guard').checked };
+    $('ip-state').disabled = o.tool !== 'tf';
+    const r = plan(o);
+    $('ip-plan').innerHTML = r.items.map(x => '<div class="' + x.action + '">' + SYM[x.action].padEnd(4, ' ').replace(/ /g, '&nbsp;') + x.res + (x.note ? '<small>' + x.note + '</small>' : '') + '</div>').join('') +
+      '<div style="margin-top:6px;color:#94a3b8">' + (o.tool === 'tf' ? 'Plan' : 'What-if') + ': ' + r.creates + ' to create, ' + r.updates + ' to change, ' + r.replaces + ' to replace, ' + r.deletes + ' to delete' + (r.errors ? ', ' + r.errors + ' will fail' : '') + (r.ignored ? ', ' + r.ignored + ' unmanaged' : '') + '</div>';
+    const notes = [];
+    if (o.state && o.tool === 'tf') notes.push('Bicep has no state file to lose; with Terraform, protect state with blob versioning, soft delete and restricted access, and know how to import.');
+    if (r.high) notes.push(r.high + ' high-risk change' + (r.high > 1 ? 's' : '') + ' in this plan: this is exactly why plans are reviewed in pull requests before apply.');
+    if (o.rename && o.tool === 'bicep') notes.push('Incremental Bicep never deletes, which is safe but leaves orphans; deployment stacks or complete mode clean up, with the matching risk.');
+    if (!o.guard && (o.rename || o.removed) && o.tool !== 'bicep') notes.push('Turn on safeguards: prevent_destroy for stateful resources, CanNotDelete locks, or stack deny settings.');
+    if (o.oob) notes.push('Resources created outside IaC are invisible to plans: use policy, deny settings or RBAC to stop portal creation in production.');
+    if (!notes.length) notes.push('A clean, low-risk plan.');
+    $('ip-note').innerHTML = notes.join(' ');
+    return r;
+  }
+  ['ip-tool', 'ip-drift', 'ip-add', 'ip-removed', 'ip-rename', 'ip-vm', 'ip-oob', 'ip-state', 'ip-guard'].forEach(id => { $(id).onchange = renderPlan; });
+  showItem(); renderPlan();
+
+  window.__lzSim = { plan, drill, ITEMS };
+})();
+</script>
+</body>
+</html>

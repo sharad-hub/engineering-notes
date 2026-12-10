@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kubernetes Cluster Security</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #b91c1c; --c-soft: #fee2e2; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #450a0a; } }
+  .ctrls { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 6px; margin: 10px 0; }
+  .ctrls label { display: flex; gap: 8px; align-items: flex-start; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; background: var(--card); font-size: .86rem; cursor: pointer; }
+  .ctrls label small { display: block; color: var(--muted); font-size: .76rem; }
+  .chain { display: grid; gap: 6px; margin: 10px 0; }
+  .stp { display: grid; grid-template-columns: 34px 1fr 150px; gap: 10px; align-items: start; border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; background: var(--card); font-size: .88rem; }
+  .stp .n { font: 700 1rem Consolas, monospace; text-align: center; border-radius: 8px; padding: 4px 0; }
+  .stp.win .n { background: var(--bad-soft); color: var(--bad); }
+  .stp.block .n { background: var(--ok-soft); color: var(--ok); }
+  .stp.skip .n { background: var(--bg); color: var(--muted); }
+  .stp.skip { opacity: .6; }
+  .stp .res { font-weight: 700; font-size: .82rem; text-align: right; }
+  .stp.win .res { color: var(--bad); } .stp.block .res { color: var(--ok); } .stp.skip .res { color: var(--muted); }
+  .stp .det { display: inline-block; margin-top: 3px; font-size: .78rem; background: var(--warn-soft); color: var(--warn); border-radius: 6px; padding: 1px 6px; }
+  .stp .hind { display: inline-block; margin-top: 3px; font-size: .78rem; background: var(--info-soft); color: var(--info); border-radius: 6px; padding: 1px 6px; }
+  .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .radius { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+  .radius span { border-radius: 99px; padding: 2px 10px; font-size: .8rem; border: 1px solid var(--border); }
+  .radius span.hit { background: var(--bad-soft); border-color: var(--bad); color: var(--bad); font-weight: 600; }
+  .radius span.safe { background: var(--ok-soft); color: var(--ok); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr; } .stp { grid-template-columns: 30px 1fr; } .stp .res { grid-column: 2; text-align: left; } }
+</style>
+</head>
+<body style="--accent:#b91c1c">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Kubernetes &amp; Docker topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🛡️ Kubernetes cluster security</h1>
+    <p>Part 6 of the Kubernetes &amp; Docker series. Defence in depth for AKS and EKS: who can reach and change the cluster, RBAC and its dangerous permissions, Pod Security Standards, admission policies, supply chain, runtime detection and node hardening, with an attack-path simulator showing how one compromised pod escalates and which control stops each step</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#layers">1. Layers &amp; threat model</a>
+    <a href="#access">2. Access to the cluster</a>
+    <a href="#rbac">3. Kubernetes RBAC</a>
+    <a href="#pss">4. Pod Security</a>
+    <a href="#admission">5. Admission policies</a>
+    <a href="#attack">6. Attack path simulator ▶</a>
+    <a href="#runtime">7. Runtime detection &amp; audit</a>
+    <a href="#nodes">8. Cluster &amp; node hardening</a>
+    <a href="#tenancy">9. Isolation between tenants</a>
+    <a href="#incidents">10. Real-world incidents</a>
+    <a href="#qa">11. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="layers">
+    <h2>1. Layers &amp; threat model</h2>
+    <p class="lead">Kubernetes is <b>not secure by default</b>: all pods can talk to each other, containers may run as root, service-account tokens are mounted automatically, and any image can run. Security is layered: Cloud → Cluster → Container → Code, and an attacker only needs one gap per layer.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Layer</th><th>Main threats</th><th>Key controls</th></tr>
+      <tr><td><b>Cloud / control plane</b></td><td>Public API server, leaked kubeconfig, over-privileged node identity, stolen cloud credentials via instance metadata</td><td>Private API server / authorized IPs, Entra ID / IAM auth, no local accounts, workload identity, minimal node identity</td></tr>
+      <tr><td><b>Cluster</b></td><td>Excessive RBAC, flat network, unsafe workloads admitted</td><td>Least-privilege RBAC, network policies, Pod Security Admission, admission policies</td></tr>
+      <tr><td><b>Container</b></td><td>Root, privileged, hostPath, vulnerable or malicious images</td><td>Restricted security context, minimal signed images, read-only root filesystem</td></tr>
+      <tr><td><b>Code</b></td><td>RCE, SSRF (to metadata endpoints!), injection, secrets in code</td><td>Secure coding, dependency scanning, secrets in a vault (<a href="secrets-management.html">part 5</a>)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="access">
+    <h2>2. Access to the cluster (humans and pipelines)</h2>
+    <div class="two">
+      <div>
+        <h3>AKS</h3>
+<pre class="sh"># Entra ID authentication + Azure RBAC for Kubernetes authorization, no static admin credentials
+$ az aks update -g rg-shop -n aks-shop --enable-aad --enable-azure-rbac --disable-local-accounts
+$ az role assignment create --role "Azure Kubernetes Service RBAC Writer" \
+    --assignee "$TEAM_ORDERS_GROUP_ID" --scope "$AKS_ID/namespaces/shop"
+# private API server or authorized IP ranges
+$ az aks update -g rg-shop -n aks-shop --api-server-authorized-ip-ranges 203.0.113.0/24</pre>
+        <ul>
+          <li>Disabling local accounts removes the all-powerful <code>clusterAdmin</code> certificate that never expires.</li>
+          <li>Just-in-time admin via Entra PIM group membership; break-glass account monitored and alerted on.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>EKS</h3>
+<pre class="sh"># Access entries replace the fragile aws-auth ConfigMap
+$ aws eks create-access-entry --cluster-name shop \
+    --principal-arn arn:aws:iam::123456789012:role/team-orders
+$ aws eks associate-access-policy --cluster-name shop \
+    --principal-arn arn:aws:iam::123456789012:role/team-orders \
+    --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSEditPolicy \
+    --access-scope type=namespace,namespaces=shop</pre>
+        <ul>
+          <li>Set the authentication mode to API (access entries) and remove the cluster creator's implicit admin where possible.</li>
+          <li>Private endpoint access; CI/CD runners inside the VPC.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="callout info"><b>Humans should rarely touch production directly.</b> Deployments go through GitOps or pipelines with federated identities; humans get read-only access by default and time-boxed elevation for incidents. Every <code>kubectl exec</code> into production should be a logged, alerted event.</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="rbac">
+    <h2>3. Kubernetes RBAC</h2>
+    <div class="two">
+<pre class="yml">apiVersion: rbac.authorization.k8s.io/v1
+kind: Role                                   # namespaced; ClusterRole for cluster-wide
+metadata: { name: app-deployer, namespace: shop }
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch"]
+  # deliberately absent: secrets, pods/exec, create pods, roles/bindings
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: team-orders-deployers, namespace: shop }
+subjects:
+  - kind: Group
+    name: 3f2a9c1e-7d4b-4e8a-9c2f-1a2b3c4d5e6f     # Entra ID group object ID
+    apiGroup: rbac.authorization.k8s.io
+roleRef: { kind: Role, name: app-deployer, apiGroup: rbac.authorization.k8s.io }</pre>
+      <div>
+        <h3>Permissions that are really "admin"</h3>
+        <div class="tablewrap"><table>
+          <tr><th>Permission</th><th>Why it's dangerous</th></tr>
+          <tr><td><code>get/list secrets</code></td><td>Every credential in the namespace</td></tr>
+          <tr><td><code>create pods</code> (or deployments, jobs…)</td><td>Run any image as any service account in the namespace, and mount its secrets</td></tr>
+          <tr><td><code>pods/exec</code>, <code>pods/attach</code></td><td>A shell inside running workloads, with their identities</td></tr>
+          <tr><td><code>escalate</code>, <code>bind</code>, <code>impersonate</code></td><td>Grant yourself more rights, or act as someone else</td></tr>
+          <tr><td><code>nodes/proxy</code></td><td>Talk to the kubelet API: exec into any pod on the node</td></tr>
+          <tr><td>Wildcards <code>*</code></td><td>Includes all of the above, plus future resources</td></tr>
+        </table></div>
+<pre class="sh">$ kubectl auth can-i --list -n shop --as=system:serviceaccount:shop:orders-api
+$ kubectl auth can-i create pods -n shop --as=jane@contoso.com
+$ kubectl get rolebindings,clusterrolebindings -A -o wide | grep -i cluster-admin</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="pss">
+    <h2>4. Pod Security: securityContext + Pod Security Admission</h2>
+    <div class="two">
+<pre class="yml"># Enforce the "restricted" Pod Security Standard on a namespace
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted</pre>
+<pre class="yml"># What "restricted" requires of every container
+securityContext:                      # pod level
+  runAsNonRoot: true
+  seccompProfile: { type: RuntimeDefault }
+containers:
+  - name: app
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities: { drop: ["ALL"] }
+      readOnlyRootFilesystem: true    # not required by PSS, strongly recommended
+      runAsUser: 10001
+# and NOT: privileged, hostNetwork/hostPID/hostIPC, hostPath volumes, hostPorts</pre>
+    </div>
+    <div class="tablewrap"><table>
+      <tr><th>Standard</th><th>Allows</th><th>For</th></tr>
+      <tr><td><b>privileged</b></td><td>Everything</td><td><code>kube-system</code>, CNI / CSI / monitoring agents that genuinely need host access</td></tr>
+      <tr><td><b>baseline</b></td><td>Blocks known escalations: privileged, host namespaces, hostPath, dangerous capabilities</td><td>The minimum for any app namespace; a migration step</td></tr>
+      <tr><td><b>restricted</b></td><td>Baseline + non-root, drop all capabilities, seccomp, no privilege escalation</td><td>All application namespaces</td></tr>
+    </table></div>
+    <div class="callout info"><b>Rollout tip:</b> label namespaces with <code>warn</code> and <code>audit</code> first, fix what shows up, then turn on <code>enforce</code>. Pod Security Admission is built in (it replaced PodSecurityPolicy, removed in 1.25); for anything finer-grained, use admission policies.</div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="admission">
+    <h2>5. Admission policies: guardrails as code</h2>
+    <div class="two">
+<pre class="yml"># Built in since 1.30: ValidatingAdmissionPolicy with CEL, no webhook to run
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: { name: trusted-images }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "statefulsets", "daemonsets"]
+  validations:
+    - expression: >-
+        object.spec.template.spec.containers.all(c,
+          c.image.startsWith('acrshop.azurecr.io/'))
+      message: "Images must come from acrshop.azurecr.io"
+    - expression: >-
+        object.spec.template.spec.containers.all(c,
+          !c.image.endsWith(':latest') &amp;&amp; c.image.contains(':'))
+      message: "Use an immutable tag or a digest, not :latest"
+    - expression: >-
+        object.spec.template.spec.containers.all(c,
+          has(c.resources.requests) &amp;&amp; has(c.resources.limits))
+      message: "Every container needs resource requests and limits"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: { name: trusted-images-prod }
+spec:
+  policyName: trusted-images
+  validationActions: [Deny]            # or [Audit, Warn] while rolling out
+  matchResources:
+    namespaceSelector: { matchLabels: { env: prod } }</pre>
+      <div>
+        <div class="tablewrap"><table>
+          <tr><th>Engine</th><th>Notes</th></tr>
+          <tr><td><b>ValidatingAdmissionPolicy</b> (CEL)</td><td>Built in, fast, no webhook availability risk. Validation only (mutating policies are newer)</td></tr>
+          <tr><td><b>Azure Policy for AKS</b></td><td>Gatekeeper under the hood, managed; built-in initiatives (baseline / restricted, allowed registries); compliance reporting in Azure</td></tr>
+          <tr><td><b>Kyverno</b></td><td>YAML policies; validate, <b>mutate</b>, generate (e.g. default network policies per namespace), <b>verifyImages</b> (cosign / Notation signatures)</td></tr>
+          <tr><td><b>OPA Gatekeeper</b></td><td>Rego; powerful, steeper learning curve; also used on EKS</td></tr>
+        </table></div>
+        <div class="callout warn"><b>Webhook-based engines are in the critical path of every create:</b> run them highly available, exclude <code>kube-system</code>, and decide failurePolicy deliberately. A crashed policy webhook with <code>Fail</code> blocks all deployments, including the fix.</div>
+        <p><b>Supply chain at admission:</b> only images that are signed by your CI (Notation with Key Vault, or cosign) and come from your registry are admitted: Ratify + Azure Policy (AKS Image Integrity), or Kyverno <code>verifyImages</code> on EKS. See <a href="docker-images.html">part 1</a> for building, scanning and signing.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="attack">
+    <h2>6. Attack path simulator ▶</h2>
+    <p class="lead">An attacker gets remote code execution in the <code>web</code> pod through a vulnerable library. That's the starting point. Toggle the controls your cluster has, and follow the attack chain: which steps succeed, which are blocked, and when you'd notice.</p>
+    <div class="tabs" id="at-pre">
+      <button class="on" data-p="none">Default cluster</button>
+      <button data-p="net">Network policies only</button>
+      <button data-p="ident">Identity hardening</button>
+      <button data-p="all">Defence in depth</button>
+    </div>
+    <div class="ctrls" id="at-ctrls"></div>
+    <div class="kpis" id="at-kpis"></div>
+    <div class="radius" id="at-radius"></div>
+    <div class="chain" id="at-chain"></div>
+    <div class="callout info" id="at-story"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="runtime">
+    <h2>7. Runtime detection &amp; audit</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Microsoft Defender for Containers</b> (AKS, EKS, GKE): vulnerability assessment of registries and running images, runtime threat detection (sensor DaemonSet), control-plane audit-log analytics, posture recommendations.</li>
+          <li><b>Amazon GuardDuty EKS Protection</b>: audit-log analysis; <b>Runtime Monitoring</b> agent for process, file and network behaviour.</li>
+          <li><b>Falco</b> (open source, eBPF): rules such as "shell spawned in a container", "write below /etc", "outbound connection to a crypto-mining pool".</li>
+          <li><b>Audit logs</b>: send <code>kube-audit</code> (AKS diagnostic settings → Log Analytics) or EKS control-plane logs (CloudWatch) to your SIEM (Microsoft Sentinel, Security Hub).</li>
+        </ul>
+      </div>
+<pre class="kql">// High-signal audit events (AKS, Log Analytics resource-specific table)
+AKSAudit
+| where TimeGenerated &gt; ago(1d)
+| where (ObjectRef.resource == "pods" and ObjectRef.subresource == "exec")
+     or (ObjectRef.resource == "secrets" and Verb in ("list", "watch"))
+     or (ObjectRef.resource in ("clusterrolebindings", "rolebindings") and Verb == "create")
+| project TimeGenerated, User = tostring(User.username), Verb,
+          Resource = tostring(ObjectRef.resource), Namespace = tostring(ObjectRef.namespace),
+          Name = tostring(ObjectRef.name), SourceIps
+| order by TimeGenerated desc</pre>
+    </div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="nodes">
+    <h2>8. Cluster &amp; node hardening</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Area</th><th>AKS</th><th>EKS</th></tr>
+      <tr><td>API server exposure</td><td>Private cluster, API Server VNet Integration, or authorized IP ranges</td><td>Private endpoint; restrict public CIDRs</td></tr>
+      <tr><td>Node OS</td><td>Azure Linux or Ubuntu; node OS auto-upgrade channel (<code>NodeImage</code> / <code>SecurityPatch</code>)</td><td>Bottlerocket or EKS-optimized AMIs; managed node group updates; Karpenter drift / expiry</td></tr>
+      <tr><td>Instance metadata</td><td>Block IMDS from pods with network policy where possible; workload identity instead of node identity</td><td>IMDSv2 required, hop limit 1 so pods can't reach it; Pod Identity / IRSA</td></tr>
+      <tr><td>Node identity</td><td>Kubelet identity: AcrPull only</td><td>Node role: minimal (ECR read, CNI); app permissions via Pod Identity</td></tr>
+      <tr><td>Kubernetes version</td><td>Supported versions ~1 year; auto-upgrade channels; LTS option</td><td>Standard support ~14 months, then paid extended support</td></tr>
+      <tr><td>Separation</td><td>System node pool for kube-system (tainted <code>CriticalAddonsOnly</code>)</td><td>Separate node groups for add-ons</td></tr>
+      <tr><td>Benchmarks</td><td colspan="2">CIS Kubernetes Benchmark (kube-bench), Defender / Security Hub posture recommendations; no SSH to nodes (use <code>kubectl debug node/…</code>)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="tenancy">
+    <h2>9. Isolation between teams and tenants</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Isolation level</th><th>Separates</th><th>Doesn't separate</th><th>Use for</th></tr>
+      <tr><td><b>Namespace</b> + RBAC + quota + network policy + PSA</td><td>API access, network, resource usage</td><td>Kernel, node; a container escape reaches other tenants' pods on the node</td><td>Teams in one organisation (soft multi-tenancy)</td></tr>
+      <tr><td><b>Dedicated node pools</b> (taints + affinity)</td><td>Plus nodes and noisy neighbours</td><td>Control plane, cluster-scoped resources</td><td>Sensitive workloads, compliance scopes (PCI)</td></tr>
+      <tr><td><b>Sandboxed pods</b> (Kata: AKS Pod Sandboxing; gVisor; Fargate)</td><td>Plus a VM-level boundary per pod</td><td>Some performance and feature limits</td><td>Running untrusted code (customer plugins, CI jobs)</td></tr>
+      <tr><td><b>Separate clusters</b></td><td>Everything</td><td>Cost, fleet management overhead</td><td>Hostile multi-tenancy, prod vs non-prod, different trust levels</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="incidents">
+    <h2>10. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Gap</th><th>Control that would have stopped it</th></tr>
+      <tr><td>Crypto-miners on every node within hours of an exposed dashboard</td><td>Kubernetes dashboard / API reachable from the internet with broad permissions</td><td>Private API server, no dashboards with cluster-admin, admission: allowed registries</td></tr>
+      <tr><td>Storage account data exfiltrated via an SSRF bug in a web app</td><td>SSRF reached the instance metadata endpoint; the node identity had Storage Blob Data Reader on everything</td><td>Workload identity; minimal node identity; IMDS blocked from pods</td></tr>
+      <tr><td>CI service account used to take over the cluster</td><td>The deploy SA had cluster-admin "to make Helm work"</td><td>Namespaced deploy roles; GitOps pull model; no long-lived tokens</td></tr>
+      <tr><td>A "debug" pod with hostPath / mounted the node filesystem and read kubelet credentials</td><td>No Pod Security enforcement in the namespace</td><td>PSA restricted; Defender / Falco alert on privileged pods</td></tr>
+      <tr><td>All deployments blocked for 2 hours</td><td>Policy webhook crashed with failurePolicy: Fail and no replicas</td><td>HA webhooks, kube-system excluded, or built-in ValidatingAdmissionPolicy</td></tr>
+      <tr><td>Ex-employee still had cluster access a month later</td><td>Static admin kubeconfig (local account) shared in a wiki</td><td>Disable local accounts; Entra ID / IAM-only access; access reviews</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="qa">
+    <h2>11. Interview Q&amp;A</h2>
+    <details><summary>How would you secure an AKS / EKS cluster?</summary>Layer by layer. Control plane: private API server or authorized IPs, Entra ID / IAM authentication only, no local accounts, least-privilege Azure RBAC / access entries, JIT admin. Workloads: least-privilege Kubernetes RBAC, Pod Security Admission restricted, admission policies (trusted registries, signed images, resources, no latest), default-deny network policies, workload identity with minimal node identity and IMDS blocked. Supply chain: minimal images, scanning, signing and verification. Runtime: Defender for Containers / GuardDuty / Falco, audit logs to a SIEM, alerts on exec, secret listing and new bindings. Operations: regular upgrades and node image patching, CIS benchmarks, separate clusters for different trust levels.</details>
+    <details><summary>Which RBAC permissions are dangerous?</summary>Reading secrets; creating pods or any workload (it lets you run as any service account and mount any secret in the namespace); pods/exec and attach; escalate, bind and impersonate; nodes/proxy; and wildcards. Audit with <code>kubectl auth can-i --list --as=…</code> and tools like rbac-tool or Defender recommendations, and avoid cluster-admin for humans and pipelines.</details>
+    <details><summary>What are Pod Security Standards?</summary>Three built-in profiles enforced per namespace by Pod Security Admission: privileged (no restrictions), baseline (blocks privileged, host namespaces, hostPath and dangerous capabilities) and restricted (also requires non-root, dropping all capabilities, no privilege escalation and the RuntimeDefault seccomp profile). Use enforce, audit and warn labels to roll them out. They replaced PodSecurityPolicy.</details>
+    <details><summary>A pod is compromised. How do you limit the blast radius?</summary>Before: no service-account token unless needed, and minimal RBAC if needed; workload identity with narrow scope and IMDS blocked; restricted security context with a read-only, distroless image; default-deny network policies and egress restrictions; admission controls so stolen rights can't create privileged pods or untrusted images; runtime detection. During: isolate the pod with a deny-all network policy or cordon the node, capture forensics before deleting, rotate the credentials it could reach, review audit logs for what it did.</details>
+    <details><summary>Admission webhooks vs ValidatingAdmissionPolicy?</summary>Webhooks (Gatekeeper, Kyverno, Azure Policy) run external services the API server calls on each request: very flexible (mutation, generation, image verification, external data) but they're an availability dependency and add latency. ValidatingAdmissionPolicy uses CEL expressions evaluated inside the API server: no extra service, faster, safer to fail closed, but validation only and limited to the object's data. Many teams use both.</details>
+    <details><summary>How do you protect against cloud credential theft from pods?</summary>Never give apps the node's identity: use workload identity per app with least privilege. Keep the node identity minimal (AcrPull / ECR read). Prevent pods reaching the instance metadata service: IMDSv2 with hop limit 1 on EKS, network policy egress blocks to 169.254.169.254 where supported. Fix SSRF in apps and restrict egress so stolen tokens are harder to use from outside.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  const CTRL = [
+    ['hard', 'Hardened container', 'distroless, non-root, read-only root filesystem'],
+    ['sa', 'No SA token / least-privilege RBAC', 'automountServiceAccountToken: false; app SA has no rights'],
+    ['imds', 'Instance metadata blocked from pods', 'IMDSv2 hop limit 1 / egress deny 169.254.169.254'],
+    ['wi', 'Workload identity, minimal node identity', 'node identity = AcrPull only'],
+    ['np', 'Default-deny network policies', 'per namespace, explicit allows'],
+    ['pss', 'Pod Security Admission: restricted', 'no privileged, hostPath, host namespaces, root'],
+    ['adm', 'Admission: trusted registry + signed images', 'Azure Policy / Kyverno / ValidatingAdmissionPolicy'],
+    ['rt', 'Runtime threat detection', 'Defender for Containers / GuardDuty / Falco'],
+    ['egress', 'Egress firewall allow-list', 'Azure Firewall / Network Firewall FQDN rules']
+  ];
+  const PRE = { none: [], net: ['np'], ident: ['sa', 'imds', 'wi'], all: CTRL.map(c => c[0]) };
+  const ASSETS = ['Secrets in the namespace', 'Cloud resources (storage, DBs)', 'Other namespaces\' data', 'Root on the node (all its pods)', 'Persistence in the cluster', 'Data exfiltrated'];
+
+  function attack(on) {
+    const has = id => on.includes(id), steps = [], got = new Set();
+    let detectedAt = null;
+    const det = (n, txt) => { if (!has('rt') || !txt) return null; if (detectedAt === null) detectedAt = n; return txt; };
+    // 1 foothold
+    steps.push({ n: 1, t: 'Remote code execution in the web pod', r: 'win', d: 'The vulnerable library lets the attacker run code as the app process.',
+      hint: has('hard') ? 'Hindered: no shell, no package manager, read-only filesystem, non-root. The attacker must work through the app runtime, which is slower and noisier.' : 'Full shell as root: curl, apt-get, writable filesystem.',
+      det: det(1, has('hard') ? null : 'Detected: "shell spawned in container" alert') });
+    // 2 API server via SA token
+    let apiRights = false;
+    if (has('sa')) steps.push({ n: 2, t: 'Use the service-account token to query the Kubernetes API', r: 'block', d: 'No token is mounted (or it has no permissions): <code>kubectl auth can-i</code> says no to everything.', by: 'No SA token / least-privilege RBAC' });
+    else { apiRights = true; got.add(0); steps.push({ n: 2, t: 'Use the service-account token to query the Kubernetes API', r: 'win', d: 'The token at <code>/var/run/secrets/kubernetes.io/serviceaccount</code> belongs to an SA bound to <code>edit</code> "to make Helm work": the attacker lists every secret in <code>shop</code> and can create pods.', det: det(2, 'Detected: anomalous secret listing (audit-log analytics)') }); }
+    // 3 IMDS
+    let cloud = false;
+    if (has('imds')) steps.push({ n: 3, t: 'Steal cloud credentials from the instance metadata endpoint', r: 'block', d: 'Requests to 169.254.169.254 from pods are dropped / exceed the IMDSv2 hop limit.', by: 'Instance metadata blocked' });
+    else if (has('wi')) steps.push({ n: 3, t: 'Steal cloud credentials from the instance metadata endpoint', r: 'win', d: 'The attacker gets the node identity\'s token, but it can only pull images (AcrPull / ECR read). Little to gain.', minor: true, det: det(3, 'Detected: access to instance metadata from a container') });
+    else { cloud = true; got.add(1); steps.push({ n: 3, t: 'Steal cloud credentials from the instance metadata endpoint', r: 'win', d: 'The node identity has Contributor on the resource group (apps "borrowed" it instead of using workload identity): the attacker can read storage accounts, database keys and Key Vault.', det: det(3, 'Detected: access to instance metadata from a container') }); }
+    // 4 lateral movement
+    if (has('np')) steps.push({ n: 4, t: 'Move laterally: connect to Redis and the payments DB in other namespaces', r: 'block', d: 'Default-deny network policies: web may only talk to orders-api and DNS.', by: 'Default-deny network policies' });
+    else { got.add(2); steps.push({ n: 4, t: 'Move laterally: connect to Redis and the payments DB in other namespaces', r: 'win', d: 'Flat network: every pod and Service is reachable. ' + (got.has(0) || cloud ? 'With the stolen credentials, the attacker reads customer data.' : 'Without credentials, unauthenticated Redis still exposes cached sessions.') }); }
+    // 5 escape to node
+    if (!apiRights) steps.push({ n: 5, t: 'Escape to the node with a privileged pod', r: 'skip', d: 'Needs permission to create pods, which the attacker doesn\'t have (step 2 failed). The web pod itself isn\'t privileged.' });
+    else if (has('pss')) steps.push({ n: 5, t: 'Escape to the node with a privileged pod', r: 'block', d: 'The attacker creates a pod with <code>privileged: true</code> and a hostPath mount of <code>/</code>; Pod Security Admission rejects it: "violates PodSecurity restricted:latest".', by: 'Pod Security Admission' });
+    else { got.add(3); steps.push({ n: 5, t: 'Escape to the node with a privileged pod', r: 'win', d: 'A privileged pod with hostPID and <code>/</code> mounted: <code>nsenter</code> into the host as root. Every pod on the node, its tokens and the kubelet credentials are now exposed.', det: det(5, 'Detected: privileged container / host mount') }); }
+    // 6 persistence
+    if (!apiRights) steps.push({ n: 6, t: 'Persist: deploy a crypto-miner DaemonSet from a public image', r: 'skip', d: 'No API rights to create workloads.' });
+    else if (has('adm')) steps.push({ n: 6, t: 'Persist: deploy a crypto-miner DaemonSet from a public image', r: 'block', d: 'Admission rejects the image: not from <code>acrshop.azurecr.io</code> and not signed by the CI pipeline.', by: 'Admission: trusted registry + signed images' });
+    else { got.add(4); steps.push({ n: 6, t: 'Persist: deploy a crypto-miner DaemonSet from a public image', r: 'win', d: 'A DaemonSet named <code>kube-proxy-helper</code> runs <code>xmrig</code> on every node. It survives the web pod being patched and redeployed.', det: det(6, 'Detected: crypto-mining process / mining pool connection') }); }
+    // 7 exfiltration
+    const haveData = got.has(0) || got.has(1) || got.has(2) || got.has(3);
+    if (!haveData) steps.push({ n: 7, t: 'Exfiltrate data to an attacker-controlled server', r: 'skip', d: 'Nothing valuable was obtained beyond the web pod itself.' });
+    else if (has('egress')) steps.push({ n: 7, t: 'Exfiltrate data to an attacker-controlled server', r: 'block', d: 'The egress firewall only allows known FQDNs (payment provider, Microsoft / AWS endpoints); the upload is dropped and logged.', by: 'Egress firewall allow-list' });
+    else { got.add(5); steps.push({ n: 7, t: 'Exfiltrate data to an attacker-controlled server', r: 'win', d: 'An HTTPS upload to a random cloud host: indistinguishable from normal traffic without egress controls.' }); }
+    return { steps, got, detectedAt };
+  }
+  const STORY = {
+    none: 'A default cluster: one vulnerable library leads to the namespace\'s secrets, the cloud subscription, other teams\' data, root on the node, a persistent miner and exfiltrated data. Nothing notices.',
+    net: 'Network policies stop lateral movement, but the token, metadata and privileged-pod paths are wide open. One control is not a strategy.',
+    ident: 'Identity hardening (no SA token, IMDS blocked, workload identity) removes the two biggest escalation paths: the attacker is stuck in one pod, but can still reach other services on a flat network and exfiltrate what it finds.',
+    all: 'Defence in depth: every escalation step is blocked by at least one control and the attacker is confined to the compromised pod. The blocked attempts (rejected admission requests, dropped egress, denied metadata calls) leave a trail in the logs, and runtime detection is there for the steps that would have succeeded. Patch the library and rotate whatever that one pod could reach.'
+  };
+  let story = 'none';
+  function renderCtrls(on) {
+    $('at-ctrls').innerHTML = CTRL.map(([id, l, s]) => '<label><input type="checkbox" data-id="' + id + '"' + (on.includes(id) ? ' checked' : '') + '><span><b>' + l + '</b><small>' + s + '</small></span></label>').join('');
+    document.querySelectorAll('#at-ctrls input').forEach(i => i.onchange = () => { story = null; document.querySelectorAll('#at-pre button').forEach(b => b.classList.remove('on')); render(); });
+  }
+  const current = () => Array.from(document.querySelectorAll('#at-ctrls input')).filter(i => i.checked).map(i => i.dataset.id);
+  function render(onArg) {
+    const on = onArg || current(), r = attack(on);
+    $('at-chain').innerHTML = r.steps.map(s => '<div class="stp ' + s.r + '"><div class="n">' + s.n + '</div><div><b>' + s.t + '</b><br>' + s.d +
+      (s.hint ? '<br><span class="hind">' + s.hint + '</span>' : '') + (s.det ? '<br><span class="det">🔔 ' + s.det + '</span>' : '') + '</div>' +
+      '<div class="res">' + (s.r === 'win' ? (s.minor ? '⚠️ succeeded (low value)' : '❌ attacker succeeds') : s.r === 'block' ? '🛡️ blocked by<br>' + s.by : '— not reachable') + '</div></div>').join('');
+    const wins = r.steps.filter(s => s.r === 'win' && !s.minor && s.n > 1).length;
+    $('at-radius').innerHTML = ASSETS.map((a, i) => '<span class="' + (r.got.has(i) ? 'hit' : 'safe') + '">' + (r.got.has(i) ? '💥 ' : '✓ ') + a + '</span>').join('');
+    $('at-kpis').innerHTML = [
+      ['Escalation steps that succeeded', wins + ' / 6', wins === 0 ? 'good' : wins <= 2 ? 'meh' : 'bad'],
+      ['Assets compromised', r.got.size + ' / ' + ASSETS.length, r.got.size === 0 ? 'good' : r.got.size <= 2 ? 'meh' : 'bad'],
+      ['Detected', r.detectedAt ? 'at step ' + r.detectedAt : (on.includes('rt') ? 'nothing suspicious happened' : 'never'), r.detectedAt || (on.includes('rt') && !wins) ? 'good' : 'bad']
+    ].map(([l, v, c]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+    $('at-story').innerHTML = story ? STORY[story] : (r.got.size === 0 ? 'The attacker is confined to the compromised pod.' : 'Look at the red steps: each one needs at least one control.');
+    return r;
+  }
+  function preset(p) {
+    story = p; renderCtrls(PRE[p]);
+    document.querySelectorAll('#at-pre button').forEach(b => b.classList.toggle('on', b.dataset.p === p));
+    return render(PRE[p]);
+  }
+  document.querySelectorAll('#at-pre button').forEach(b => b.onclick = () => preset(b.dataset.p));
+  preset('none');
+
+  window.__secAttack = { attack, PRE, CTRL };
+})();
+</script>
+</body>
+</html>

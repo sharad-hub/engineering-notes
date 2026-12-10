@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Well-Architected Framework, Multi-Region &amp; Disaster Recovery: SLAs, RTO, RPO (and AWS)</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #059669; --c-soft: #d1fae5; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #022c22; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .chain { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 10px 0; font-size: .8rem; }
+  .chain .c { border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px; background: var(--bg); }
+  .chain .c b { font-family: Consolas, monospace; display: block; }
+  .chain .c.weak { border-color: var(--bad); }
+  .chain .x { color: var(--muted); }
+  .strat td.win { color: var(--ok); font-weight: 700; } .strat tr.no td { color: var(--muted); } .strat tr.best td { background: var(--c-soft); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#059669">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure Cloud topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🌍 Well-Architected, multi-region &amp; disaster recovery</h1>
+    <p>Part 15 of the Azure &amp; AWS Cloud series. The Well-Architected pillars and their trade-offs, reliability foundations, composite SLAs and why availability zones come first, RTO and RPO, disaster recovery strategies from backup-and-restore to active-active, Azure building blocks for multi-region, testing DR, and the AWS equivalents. With a composite SLA calculator and a DR strategy simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#pillars">1. The five pillars</a>
+    <a href="#reliability">2. Reliability foundations</a>
+    <a href="#sla">3. Composite SLA calculator ▶</a>
+    <a href="#rto">4. RTO, RPO &amp; DR strategies</a>
+    <a href="#drsim">5. DR strategy simulator ▶</a>
+    <a href="#multi">6. Multi-region building blocks</a>
+    <a href="#testing">7. Testing DR</a>
+    <a href="#aws">8. The AWS side</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="pillars">
+    <h2>1. The five pillars</h2>
+    <p>The Azure Well-Architected Framework (WAF) is a set of principles, checklists and trade-offs organised in five pillars. Interviewers use it as a shared vocabulary: frame design answers around the pillars and, more importantly, around the <b>trade-offs</b> between them.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Pillar</th><th>Core question</th><th>Typical practices</th></tr>
+      <tr><td><b>Reliability</b></td><td>Does it keep working and recover when things fail?</td><td>Availability zones, retries with backoff, health endpoints, redundancy, DR plans, SLOs</td></tr>
+      <tr><td><b>Security</b></td><td>Is it protected against threats, with least privilege?</td><td>Managed identities, private networking, encryption, Defender for Cloud, zero trust, segmentation</td></tr>
+      <tr><td><b>Cost Optimization</b></td><td>Are we spending only on value?</td><td>Right-sizing, autoscale, reservations, tiering, budgets, tagging for showback</td></tr>
+      <tr><td><b>Operational Excellence</b></td><td>Can we deploy, observe and operate it safely?</td><td>IaC, CI/CD, safe deployment practices, observability, runbooks, blameless postmortems</td></tr>
+      <tr><td><b>Performance Efficiency</b></td><td>Does it scale to meet demand efficiently?</td><td>Load testing, caching, partitioning, async processing, CDN, scaling rules</td></tr>
+    </table></div>
+    <p><b>Trade-offs</b> to name explicitly: multi-region active-active improves reliability but roughly doubles cost and adds data consistency complexity; private endpoints improve security but add DNS and operational overhead; aggressive autoscale-to-zero saves cost but adds cold starts. The <b>Azure Well-Architected Review</b> assessment and <b>Azure Advisor</b> score a workload against the pillars.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="reliability">
+    <h2>2. Reliability foundations</h2>
+    <ul>
+      <li><b>Define targets first</b>: SLOs per user flow (“checkout succeeds 99.9% over 30 days, p95 under 800 ms”), and RTO/RPO per workload. Not everything needs the same tier: classify flows as critical, important, or deferrable.</li>
+      <li><b>Failure mode analysis</b>: for each dependency, what happens when it is slow, down or returns garbage? Decide: retry, degrade, queue, fail fast.</li>
+      <li><b>Availability zones first</b>: zone-redundant services (App Service, AKS node pools across zones, zone-redundant SQL/Cosmos/Storage/Service Bus Premium) handle the most common large failures, datacenter-level, at little extra cost and with no data loss.</li>
+      <li><b>Transient fault handling</b>: retries with jittered exponential backoff, timeouts, circuit breakers, idempotency (see the resilience lessons).</li>
+      <li><b>Self-healing and scaling</b>: health probes, autoscale, queue-based load levelling, bulkheads to stop one tenant or feature taking everything down.</li>
+      <li><b>Graceful degradation</b>: serve cached catalog data if the recommendations service is down; accept orders into a queue if payment is slow.</li>
+      <li><b>Deployment safety</b>: most outages are self-inflicted. Progressive rollout (rings, canaries, deployment stamps), feature flags, automatic rollback.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="sla">
+    <h2>3. Composite SLA calculator ▶</h2>
+    <p class="lead">A request needs every component in its path, so their availabilities multiply. Redundant copies in two regions combine as 1 − (1 − A)². Choose the components and topology. SLA figures are representative published values for typical SKUs; real SLAs depend on tier and configuration, and failures aren’t truly independent.</p>
+    <div class="form">
+      <label><span>Topology</span><select id="sl-top"><option value="single">Single region</option><option value="multi">Two regions, active-active</option></select></label>
+      <label class="ck"><input type="checkbox" id="sl-zones" checked> Zone-redundant services</label>
+      <label class="ck"><input type="checkbox" id="sl-fd"> Azure Front Door in front</label>
+      <label class="ck"><input type="checkbox" id="sl-app" checked> App Service / Container Apps</label>
+      <label class="ck"><input type="checkbox" id="sl-sql" checked> Azure SQL Database</label>
+      <label class="ck"><input type="checkbox" id="sl-cosmos"> Cosmos DB</label>
+      <label class="ck"><input type="checkbox" id="sl-redis" checked> Azure Cache for Redis (Standard)</label>
+      <label class="ck"><input type="checkbox" id="sl-sb"> Service Bus</label>
+      <label class="ck"><input type="checkbox" id="sl-st"> Blob Storage</label>
+    </div>
+    <div class="chain" id="sl-chain"></div>
+    <div class="kpis" id="sl-kpis"></div>
+    <div class="callout info" id="sl-note"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="rto">
+    <h2>4. RTO, RPO &amp; DR strategies</h2>
+    <ul>
+      <li><b>RTO</b> (recovery time objective): how long the business can tolerate the service being down.</li>
+      <li><b>RPO</b> (recovery point objective): how much data, measured in time, the business can afford to lose.</li>
+      <li>High availability (zones, redundancy within a region) is not disaster recovery: DR covers losing a <b>whole region</b>, data corruption, ransomware and accidental deletion. Replication copies corruption and deletes too, so DR also needs <b>backups</b> (point-in-time, immutable, ideally in another subscription).</li>
+    </ul>
+    <div class="tablewrap"><table>
+      <tr><th>Strategy</th><th>What runs in the secondary region</th><th>Typical RTO</th><th>Typical RPO</th><th>Extra cost</th></tr>
+      <tr><td><b>Backup &amp; restore</b></td><td>Nothing; geo-redundant backups and IaC to rebuild</td><td>Hours to a day</td><td>Hours (backup frequency, geo-backup lag)</td><td>Lowest</td></tr>
+      <tr><td><b>Pilot light</b></td><td>Data replicated continuously; compute defined in IaC but off or minimal</td><td>1–4 hours</td><td>Minutes</td><td>Low</td></tr>
+      <tr><td><b>Warm standby</b></td><td>A scaled-down full copy running; scale out on failover</td><td>Tens of minutes</td><td>Seconds to minutes</td><td>Medium</td></tr>
+      <tr><td><b>Active-passive (hot)</b></td><td>A full-size copy ready; traffic switched on failover</td><td>Minutes</td><td>Seconds</td><td>High</td></tr>
+      <tr><td><b>Active-active</b></td><td>Both regions serve traffic all the time</td><td>Near zero</td><td>Near zero (with conflict handling)</td><td>Highest</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="drsim">
+    <h2>5. DR strategy simulator ▶</h2>
+    <p class="lead">Enter the business requirements and economics. The simulator compares strategies by whether they meet RTO and RPO, and by yearly cost: the extra infrastructure plus the expected cost of downtime during a regional outage. Values are illustrative.</p>
+    <div class="form">
+      <label><span>Required RTO <b id="dr-rtov"></b></span><input type="range" id="dr-rto" min="-0.3" max="4" step="0.05" value="1.8"></label>
+      <label><span>Required RPO <b id="dr-rpov"></b></span><input type="range" id="dr-rpo" min="0" max="4" step="0.05" value="2.2"></label>
+      <label><span>Primary region cost per month <b id="dr-basev"></b></span><input type="range" id="dr-base" min="1000" max="200000" step="1000" value="20000"></label>
+      <label><span>Cost of downtime per hour <b id="dr-dtv"></b></span><input type="range" id="dr-dt" min="0" max="500000" step="1000" value="20000"></label>
+      <label><span>Chance of a regional disaster per year <b id="dr-pv"></b></span><input type="range" id="dr-p" min="1" max="50" step="1" value="5"></label>
+    </div>
+    <div class="tablewrap"><table class="strat" id="dr-table"></table></div>
+    <div class="callout info" id="dr-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="multi">
+    <h2>6. Multi-region building blocks</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Layer</th><th>Azure options</th><th>Watch out for</th></tr>
+      <tr><td>Global entry</td><td><b>Front Door</b> (HTTP, anycast, WAF, health-probe failover in seconds) or <b>Traffic Manager</b> (DNS-based, any protocol)</td><td>DNS TTLs and client caching slow Traffic Manager failover; Front Door itself becomes a critical dependency</td></tr>
+      <tr><td>Compute</td><td>Stateless apps deployed to both regions by the same pipeline (deployment stamps)</td><td>Secondary capacity: quota and VM availability in a disaster when everyone fails over</td></tr>
+      <tr><td>Relational data</td><td>SQL <b>failover groups</b>, geo-replicas; PostgreSQL read replicas</td><td>Asynchronous: RPO of seconds; writes go to one region</td></tr>
+      <tr><td>NoSQL</td><td>Cosmos DB multi-region (single or multi-write) with service-managed failover</td><td>Consistency level vs latency; conflict resolution with multi-write</td></tr>
+      <tr><td>Objects</td><td>GZRS / RA-GZRS, object replication</td><td>Customer-initiated failover changes the account to LRS until re-enabled</td></tr>
+      <tr><td>Messaging</td><td>Service Bus Premium <b>geo-replication</b> (metadata and messages); older geo-DR alias copies only metadata</td><td>In-flight messages may be lost with metadata-only geo-DR</td></tr>
+      <tr><td>VMs</td><td>Azure Site Recovery replicating disks to another region</td><td>Run regular test failovers</td></tr>
+      <tr><td>Secrets, identity, config</td><td>Key Vault per region (or replicated), Entra ID is global, App Configuration replicas</td><td>Forgotten single-region dependencies (a vault, a DNS zone, a pipeline agent) defeat the whole design</td></tr>
+    </table></div>
+    <p><b>Region pairs</b> get sequential platform updates and prioritized recovery, but newer regions may be non-paired; choose secondary regions based on latency, data residency, service availability and capacity rather than pairing alone.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="testing">
+    <h2>7. Testing DR</h2>
+    <ul>
+      <li>A DR plan that hasn’t been tested is a hope. Run failover drills on a schedule, in production if you can, and measure the actual RTO and RPO.</li>
+      <li><b>Azure Chaos Studio</b> injects faults (zone down, NSG block, VM shutdown, CPU pressure, AKS pod chaos, Cosmos DB failover) as repeatable experiments.</li>
+      <li>Keep runbooks next to the code; automate failover where possible, but keep a human decision for regional failover of stateful data (to avoid flapping and split-brain).</li>
+      <li>Plan the <b>failback</b> too: re-synchronizing data back to the primary is often harder than failing over.</li>
+      <li>Back up and test restores for <b>logical</b> disasters: a bad migration, ransomware, a deleted resource group (resource locks, soft delete, immutable backups, backups in a separate subscription).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="aws">
+    <h2>8. The AWS side</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Azure</th><th>AWS</th><th>Notes</th></tr>
+      <tr><td>Well-Architected Framework (5 pillars)</td><td>AWS Well-Architected Framework (6 pillars, adds Sustainability), Well-Architected Tool</td><td>Same ideas, different checklists</td></tr>
+      <tr><td>Availability zones</td><td>Availability Zones</td><td>AWS regions always have at least 3 AZs</td></tr>
+      <tr><td>Front Door / Traffic Manager</td><td>CloudFront + Global Accelerator / Route 53 health checks and failover routing; Route 53 ARC for controlled failover</td><td></td></tr>
+      <tr><td>SQL failover groups</td><td>Aurora Global Database (managed planned and unplanned failover), RDS cross-region replicas</td><td></td></tr>
+      <tr><td>Cosmos DB multi-region</td><td>DynamoDB global tables</td><td></td></tr>
+      <tr><td>GZRS / object replication</td><td>S3 Cross-Region Replication, Multi-Region Access Points</td><td></td></tr>
+      <tr><td>Site Recovery</td><td>AWS Elastic Disaster Recovery</td><td></td></tr>
+      <tr><td>Azure Backup</td><td>AWS Backup (cross-region, cross-account copies, vault lock)</td><td></td></tr>
+      <tr><td>Chaos Studio</td><td>AWS Fault Injection Service, Resilience Hub</td><td></td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>How would you design an API for 99.99% availability?</summary>First check whether that is really needed: 99.99% allows about 4.4 minutes of downtime a month, including your own deployments. A single region with zone redundancy usually lands around 99.9–99.95% composite because the SLAs multiply. For 99.99% you typically need active-active in two regions behind Front Door, stateless compute in both, data that is available in both (Cosmos DB multi-region, or SQL failover groups with a fast, automated failover), safe deployments (one region at a time) and health models that remove a region automatically. Also budget for the cost and the consistency trade-offs.</details>
+    <details><summary>What is the difference between RTO and RPO? Give an example.</summary>RTO is how long you can be down; RPO is how much recent data you can lose. A payments ledger might need RPO zero (no lost transactions) and RTO 15 minutes; a reporting system might accept RPO 24 hours and RTO one day. They drive different designs: RPO drives replication (synchronous within a region, asynchronous across), RTO drives how much is pre-provisioned in the secondary.</details>
+    <details><summary>Why aren’t replicas a backup?</summary>Replication faithfully copies deletes, corruption, bad migrations and ransomware encryption to the replica within seconds. Backups give you a point in time before the damage. You need both: replicas for availability, immutable point-in-time backups (ideally isolated in another subscription or account) for recovery from logical disasters.</details>
+    <details><summary>Active-active vs active-passive?</summary>Active-active: both regions serve traffic, failover is near-instant and capacity is proven continuously, but you pay for two full regions and must handle data written in both (multi-write databases, conflicts, or routing each tenant to a home region). Active-passive: simpler data model (one write region), cheaper if the passive side is scaled down, but failover takes longer and the passive side may fail when you need it unless you test it.</details>
+    <details><summary>What are the pillars of the Well-Architected Framework and a trade-off between two of them?</summary>Reliability, Security, Cost Optimization, Operational Excellence, Performance Efficiency (AWS adds Sustainability). Example trade-off: reliability vs cost, where a second active region doubles spend; or security vs operational excellence, where private endpoints everywhere complicate DNS and developer access. A good design states the trade-off and why the chosen balance fits the business.</details>
+    <details><summary>A whole Azure region is down. Walk me through your failover.</summary>Confirm scope (Service Health, own probes) and declare the incident. Decide on failover against the RTO/RPO and expected outage duration. Fail over data first (SQL failover group, Cosmos DB region, storage if needed), verify secondary write capability, scale out compute in the secondary, switch traffic (Front Door origin priority or Traffic Manager), validate key flows with synthetic tests, communicate status. Afterwards: reconcile data written during the transition, plan failback, and run a postmortem.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  // representative SLAs: [no zones, zone-redundant]; scope: regional or global
+  const COMP = {
+    fd: { name: 'Front Door', sla: [99.99, 99.99], global: true },
+    app: { name: 'App Service', sla: [99.95, 99.99] },
+    sql: { name: 'Azure SQL', sla: [99.99, 99.995] },
+    cosmos: { name: 'Cosmos DB', sla: [99.99, 99.995], multi: 99.999 },
+    redis: { name: 'Redis', sla: [99.9, 99.9] },
+    sb: { name: 'Service Bus', sla: [99.9, 99.95] },
+    st: { name: 'Blob Storage', sla: [99.9, 99.9], multi: 99.99 }
+  };
+  function sla(o) {
+    const multi = o.topology === 'multi', z = o.zones ? 1 : 0;
+    const regional = [], global = [];
+    for (const id of o.components) {
+      const c = COMP[id];
+      if (c.global) global.push({ id, name: c.name, sla: c.sla[z] });
+      else if (multi && c.multi) global.push({ id, name: c.name + ' (multi-region)', sla: c.multi });
+      else regional.push({ id, name: c.name, sla: c.sla[z] });
+    }
+    if (multi && !o.components.includes('fd')) global.unshift({ id: 'fd', name: 'Front Door (required for failover)', sla: 99.99, added: true });
+    const region = regional.reduce((a, c) => a * c.sla / 100, 1);
+    const regionPair = multi ? 1 - Math.pow(1 - region, 2) : region;
+    const total = global.reduce((a, c) => a * c.sla / 100, 1) * regionPair;
+    const all = (multi ? (regional.length ? [{ id: 'pair', name: 'Regional stack ×2', sla: +(regionPair * 100).toFixed(4) }] : []) : regional).concat(global);
+    const weakest = all.length ? all.reduce((a, b) => b.sla < a.sla ? b : a) : null;
+    const downMonth = (1 - total) * 30 * 24 * 60;
+    return { regional, global, region, regionPair, total, weakest, downMonth, downYear: downMonth * 12, nines: total >= 0.9999 ? 4 : total >= 0.999 ? 3 : total >= 0.99 ? 2 : 1 };
+  }
+
+  const STRATS = [
+    { id: 'backup', name: 'Backup & restore', rto: 12 * 60, rpo: 60, extra: 0.05 },
+    { id: 'pilot', name: 'Pilot light', rto: 3 * 60, rpo: 5, extra: 0.2 },
+    { id: 'warm', name: 'Warm standby', rto: 30, rpo: 1, extra: 0.45 },
+    { id: 'hot', name: 'Active-passive (hot)', rto: 5, rpo: 0.25, extra: 0.95 },
+    { id: 'active', name: 'Active-active', rto: 0.5, rpo: 0.05, extra: 1.15 }
+  ];
+  function dr(o) {
+    const rows = STRATS.map(s => {
+      const infra = s.extra * o.base * 12;
+      const loss = o.prob * (s.rto / 60) * o.downtimeCost;
+      const meets = s.rto <= o.rtoMin && s.rpo <= o.rpoMin;
+      return Object.assign({}, s, { infra, loss, total: infra + loss, meets, rtoOk: s.rto <= o.rtoMin, rpoOk: s.rpo <= o.rpoMin });
+    });
+    const ok = rows.filter(r => r.meets);
+    const best = ok.length ? ok.reduce((a, b) => b.total < a.total ? b : a).id : null;
+    const cheapest = rows.reduce((a, b) => b.total < a.total ? b : a).id;
+    return { rows, best, cheapest };
+  }
+
+  const fmtMin = m => m < 1 ? Math.round(m * 60) + ' s' : m < 60 ? (m < 10 ? m.toFixed(1) : Math.round(m)) + ' min' : m < 1440 ? (m / 60).toFixed(m % 60 ? 1 : 0) + ' h' : (m / 1440).toFixed(1) + ' days';
+  const money = v => v >= 1e6 ? '$' + (v / 1e6).toFixed(2) + 'M' : v >= 1e4 ? '$' + Math.round(v / 1000) + 'k' : '$' + Math.round(v).toLocaleString();
+  const kpi = ([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>';
+  const pct = v => (v * 100).toFixed(v >= 0.9999 ? 4 : 3) + '%';
+
+  function renderSla() {
+    const o = { topology: $('sl-top').value, zones: $('sl-zones').checked, components: ['fd', 'app', 'sql', 'cosmos', 'redis', 'sb', 'st'].filter(id => $('sl-' + id).checked) };
+    const r = sla(o);
+    const box = c => '<span class="c' + (r.weakest && c.id === r.weakest.id ? ' weak' : '') + '">' + c.name + '<b>' + c.sla + '%</b></span>';
+    let h = r.global.map(box).join('<span class="x">×</span>');
+    if (r.regional.length) h += (r.global.length ? '<span class="x">×</span>' : '') + (o.topology === 'multi' ? '<span class="x">two regions of [</span>' : '') + r.regional.map(box).join('<span class="x">×</span>') + (o.topology === 'multi' ? '<span class="x">]</span>' : '');
+    $('sl-chain').innerHTML = h || '<span class="x">Select at least one component.</span>';
+    $('sl-kpis').innerHTML = [
+      ['Composite availability', pct(r.total), r.total >= 0.9999 ? 'good' : r.total >= 0.999 ? 'meh' : 'bad', r.nines + ' nines'],
+      ['Downtime per month', fmtMin(r.downMonth), r.downMonth > 43 ? 'bad' : r.downMonth > 5 ? 'meh' : 'good', fmtMin(r.downYear) + ' per year'],
+      ['One region', pct(r.region), '', o.topology === 'multi' ? 'both regions: ' + pct(r.regionPair) : 'all regional parts multiplied'],
+      ['Weakest link', r.weakest ? r.weakest.name : '–', 'meh', r.weakest ? r.weakest.sla + '%' : '']].map(kpi).join('');
+    const notes = [];
+    if (o.topology === 'single' && r.regional.length > 2) notes.push('Every extra component in the path lowers the composite: ' + r.regional.length + ' regional services multiply to ' + pct(r.region) + '.');
+    if (r.weakest && r.weakest.id === 'redis') notes.push('A cache with a 99.9% SLA caps the whole request path. Make the cache optional (fall back to the database on failure) and it leaves the critical path.');
+    if (!o.zones) notes.push('Turning on zone redundancy raises most SLAs at little cost: always do this before going multi-region.');
+    if (o.topology === 'multi') notes.push('Two regions multiply the downtime probabilities, so the regional part becomes tiny and the global pieces (Front Door, multi-region databases) dominate.');
+    if (o.topology === 'multi' && o.components.includes('sql')) notes.push('Azure SQL here assumes reads and writes work in both regions; with a failover group only one region accepts writes, so real availability depends on how fast you fail over.');
+    $('sl-note').innerHTML = notes.join(' ');
+    return r;
+  }
+
+  function renderDr() {
+    const nice = m => m < 10 ? Math.round(m * 10) / 10 : m < 120 ? Math.round(m) : Math.round(m / 30) * 30;   // log sliders in minutes
+    const rpoV = +$('dr-rpo').value;
+    const o = { rtoMin: nice(Math.pow(10, +$('dr-rto').value)), rpoMin: rpoV <= 0 ? 0 : nice(Math.pow(10, rpoV - 1)), base: +$('dr-base').value, downtimeCost: +$('dr-dt').value, prob: +$('dr-p').value / 100 };
+    $('dr-rtov').textContent = fmtMin(o.rtoMin); $('dr-rpov').textContent = o.rpoMin === 0 ? 'zero' : fmtMin(o.rpoMin); $('dr-basev').textContent = money(o.base); $('dr-dtv').textContent = money(o.downtimeCost); $('dr-pv').textContent = Math.round(o.prob * 100) + '%';
+    const r = dr(o);
+    $('dr-table').innerHTML = '<tr><th>Strategy</th><th>RTO</th><th>RPO</th><th>Extra infra / year</th><th>Expected downtime cost / year</th><th>Total</th></tr>' + r.rows.map(s => '<tr class="' + (s.id === r.best ? 'best' : '') + (s.meets ? '' : ' no') + '"><td>' + (s.id === r.best ? '✓ ' : '') + s.name + '</td><td class="' + (s.rtoOk ? 'win' : '') + '">' + fmtMin(s.rto) + '</td><td class="' + (s.rpoOk ? 'win' : '') + '">' + fmtMin(s.rpo) + '</td><td>' + money(s.infra) + '</td><td>' + money(s.loss) + '</td><td>' + money(s.total) + '</td></tr>').join('');
+    const best = r.rows.find(s => s.id === r.best), cheap = r.rows.find(s => s.id === r.cheapest);
+    const notes = [];
+    if (!best) notes.push('No strategy meets an RPO of zero across regions with asynchronous replication: zero data loss needs synchronous writes (zones within a region, or a multi-region database with strong consistency at a latency cost). Revisit the requirement with the business.');
+    else notes.push('Cheapest strategy that meets both targets: <b>' + best.name + '</b> at about ' + money(best.total) + ' a year.');
+    if (best && cheap.id !== best.id) notes.push('On pure expected cost, ' + cheap.name + ' would be cheaper (' + money(cheap.total) + '): the RTO/RPO requirement is what justifies the extra spend, so make sure it is a real business requirement.');
+    if (best && cheap.id === best.id && best.id !== 'backup') notes.push('Here the downtime cost alone justifies the investment.');
+    notes.push('Expected downtime cost only counts regional disasters; zone redundancy and good deployments handle the far more frequent smaller failures.');
+    $('dr-note').innerHTML = notes.join(' ');
+    return r;
+  }
+
+  ['sl-top'].forEach(id => { $(id).onchange = renderSla; });
+  ['sl-zones', 'sl-fd', 'sl-app', 'sl-sql', 'sl-cosmos', 'sl-redis', 'sl-sb', 'sl-st'].forEach(id => { $(id).onchange = renderSla; });
+  ['dr-rto', 'dr-rpo', 'dr-base', 'dr-dt', 'dr-p'].forEach(id => { $(id).oninput = renderDr; });
+  renderSla(); renderDr();
+
+  window.__waSim = { sla, dr };
+})();
+</script>
+</body>
+</html>

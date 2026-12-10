@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ASP.NET Core Production Scenarios</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #dc2626; --c-soft: #fee2e2; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #450a0a; } }
+  .mwlist { display: grid; gap: 4px; margin: 10px 0; max-width: 560px; }
+  .mwlist div { display: grid; grid-template-columns: 30px 1fr 64px; align-items: center; gap: 8px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); font: .88rem Consolas, monospace; }
+  .mwlist div.flag { border-color: var(--bad); }
+  .mwlist div small { color: var(--muted); }
+  .mwlist button { font: inherit; font-size: .8rem; border: 1px solid var(--border); background: var(--card); color: var(--text); border-radius: 6px; cursor: pointer; padding: 1px 6px; }
+  .btns { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+  .btns button { font: inherit; font-size: .84rem; padding: 5px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); cursor: pointer; }
+  .btns button:hover { border-color: var(--c); }
+  .issues { display: grid; gap: 4px; margin: 8px 0; font-size: .88rem; }
+  .issues div { padding: 6px 10px; border-radius: 8px; border-left: 4px solid var(--warn); background: var(--bg); }
+  .issues div.bad { border-left-color: var(--bad); } .issues div.ok { border-left-color: var(--ok); }
+  .case { border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; margin: 10px 0; background: var(--card); }
+  .case h4 { margin: 0 0 6px; }
+  .case .clues { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 10px; }
+  .case .clues span { background: var(--c-soft); border-radius: 999px; padding: 2px 10px; font-size: .8rem; }
+  .case .opts { display: grid; gap: 6px; }
+  .case .opts button { text-align: left; font: inherit; font-size: .88rem; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); cursor: pointer; }
+  .case .opts button.right { border-color: var(--ok); background: color-mix(in srgb, var(--ok) 15%, transparent); }
+  .case .opts button.wrong { border-color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
+  .case .why { margin-top: 8px; font-size: .88rem; display: none; }
+  .case.done .why { display: block; }
+</style>
+</head>
+<body style="--accent:#dc2626">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← ASP.NET Core topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🚑 ASP.NET Core production scenarios</h1>
+    <p>Part 10 of the ASP.NET Core series. Putting the course together: a middleware order checker, the incidents interviewers love (authentication silently skipped, CORS failures, wrong scheme behind a proxy, users seeing each other’s data, upload limits, unbounded caches), and a performance checklist for ASP.NET Core APIs. With a pipeline checker and a diagnosis drill</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#checker">1. Middleware order checker ▶</a>
+    <a href="#auth">2. Auth silently not applied</a>
+    <a href="#proxy">3. Wrong scheme / IP behind a proxy</a>
+    <a href="#leak">4. Users seeing other users’ data</a>
+    <a href="#perf">5. Performance checklist</a>
+    <a href="#drill">6. Diagnosis drill ▶</a>
+    <a href="#qa">7. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="checker">
+    <h2>1. Middleware order checker ▶</h2>
+    <p class="lead">Reorder the pipeline with the arrows and the checker reviews it the way a senior reviewer would. Start from a buggy preset or the recommended order.</p>
+    <div class="btns"><button id="mo-bug">Load buggy pipeline</button><button id="mo-good">Load recommended order</button><button id="mo-shuffle">Shuffle</button></div>
+    <div class="mwlist" id="mo-list"></div>
+    <div class="issues" id="mo-issues"></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="auth">
+    <h2>2. Auth silently not applied</h2>
+    <ul>
+      <li><code>UseAuthorization</code> before <code>UseAuthentication</code>: authorization sees an anonymous user, so <code>[Authorize]</code> endpoints return 401 even for valid tokens.</li>
+      <li><code>UseAuthorization</code> before <code>UseRouting</code> (or missing): the endpoint’s authorization metadata isn’t known yet; in older versions endpoints ran without any check. ASP.NET Core now throws at startup when an endpoint has auth metadata but the middleware is missing, but custom middleware placed before auth still runs unauthenticated.</li>
+      <li>Endpoints added without <code>RequireAuthorization</code> and no fallback policy: public by accident. Use a <b>fallback policy</b> and a test that calls every endpoint anonymously.</li>
+      <li>Output or response caching before authorization: cached responses are served without the authorization check.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="proxy">
+    <h2>3. Wrong scheme / IP behind a proxy</h2>
+    <p>TLS terminates at the ingress, so the app sees <code>http</code> and the ingress IP. Symptoms: OIDC redirect URIs with <code>http://</code> (sign-in fails), infinite HTTPS redirect loops, every client sharing one rate-limit partition, logs with the proxy’s IP. Fix: <code>UseForwardedHeaders</code> first, with <code>KnownNetworks</code> / <code>KnownProxies</code> set to the ingress range (or <code>ASPNETCORE_FORWARDEDHEADERS_ENABLED=true</code> in trusted environments).</p>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="leak">
+    <h2>4. Users seeing other users’ data</h2>
+    <ul>
+      <li>Per-request state (current user, tenant) stored in a <b>singleton</b> field or a <code>static</code>: concurrent requests overwrite each other. Use scoped services or <code>IHttpContextAccessor</code> carefully.</li>
+      <li>Cached responses or data without the user/tenant in the key, or a CDN caching an authenticated response because of a wrong <code>Cache-Control</code> header.</li>
+      <li>Missing resource-based authorization (IDOR): changing <code>/orders/17</code> to <code>/orders/18</code> returns someone else’s order.</li>
+      <li>This is a security incident: contain (disable cache / feature), assess exposure from logs, notify per policy, then fix and add tests.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="perf">
+    <h2>5. Performance checklist</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Area</th><th>Check</th></tr>
+      <tr><td>Async all the way</td><td>No <code>.Result</code>, <code>.Wait()</code>, sync I/O, <code>Thread.Sleep</code> in request paths; cancellation tokens passed through</td></tr>
+      <tr><td>Pooling</td><td><code>IHttpClientFactory</code>, DB connection pooling, <code>AddDbContextPool</code>, <code>ArrayPool</code> / <code>ObjectPool</code> for hot buffers</td></tr>
+      <tr><td>Allocations</td><td>Source-generated JSON, no large buffers per request (stream bodies), avoid LINQ / string building on hot paths</td></tr>
+      <tr><td>Data access</td><td>Projections, no N+1, indexes, pagination, <code>AsNoTracking</code> for reads (EF Core lesson)</td></tr>
+      <tr><td>Caching</td><td>Output caching / HybridCache with stampede protection; HTTP caching headers for public data</td></tr>
+      <tr><td>Payload</td><td>Response compression where CPU allows, small DTOs, HTTP/2</td></tr>
+      <tr><td>Logging</td><td>No per-request Information logs on hot paths beyond a summary; LoggerMessage source generator</td></tr>
+      <tr><td>Runtime</td><td>Current .NET, Server GC / DATAS, ReadyToRun; measure with load tests and look at p99</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="drill">
+    <h2>6. Diagnosis drill ▶</h2>
+    <p class="lead">Pick the most likely root cause. Score: <b id="dr-score">0 / 0</b></p>
+    <div id="dr-cases"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="qa">
+    <h2>7. Interview Q&amp;A</h2>
+    <details><summary>What is the recommended middleware order?</summary>Forwarded headers first behind a proxy, then exception handler and HSTS, HTTPS redirection, static files, routing, CORS, authentication, authorization, then rate limiting and output caching (when they use endpoint metadata or should respect auth), custom middleware, and finally the endpoints. Each middleware can only affect what runs after it, and exceptions are only caught by handlers registered before the thrower.</details>
+    <details><summary>The browser shows a CORS error but curl works. Why?</summary>CORS is enforced by browsers only. Typical causes: the origin is not in the policy, credentials with a wildcard origin, the preflight OPTIONS request rejected because UseCors runs after authentication or authorization (so the preflight gets 401), or an error response produced before CORS headers are added. Curl doesn’t do preflights or CORS checks.</details>
+    <details><summary>After moving to Kubernetes, sign-in redirects fail with http:// URLs. Why?</summary>TLS terminates at the ingress and the app sees plain HTTP, so it builds http redirect URIs. Enable forwarded headers (UseForwardedHeaders first, trusting the ingress network) so Request.Scheme and client IP reflect the original request.</details>
+    <details><summary>Users occasionally see another user’s data. Where do you look?</summary>Singletons or statics holding per-request state, caches (output cache, IMemoryCache, Redis, CDN) keyed without the user or tenant, wrong Cache-Control headers on authenticated responses, and missing resource-level authorization checks. Treat it as a security incident first.</details>
+    <details><summary>How do you make an ASP.NET Core API fast?</summary>Async all the way, pooled connections and clients, fewer allocations (source-generated JSON, streaming, pooling), efficient data access, caching with stampede protection, small payloads, sensible logging, current runtime with Server GC, and verify with load tests looking at p99 latency and saturation metrics.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 1. Middleware order checker ---------- */
+  const MW = {
+    fwd: 'UseForwardedHeaders()', exc: 'UseExceptionHandler()', hsts: 'UseHsts()', https: 'UseHttpsRedirection()', comp: 'UseResponseCompression()',
+    stat: 'UseStaticFiles()', route: 'UseRouting()', cors: 'UseCors()', authn: 'UseAuthentication()', authz: 'UseAuthorization()',
+    rate: 'UseRateLimiter()', cache: 'UseOutputCache()', ep: 'MapControllers() / Map…()'
+  };
+  const GOOD = ['fwd', 'exc', 'hsts', 'https', 'comp', 'stat', 'route', 'cors', 'authn', 'authz', 'rate', 'cache', 'ep'];
+  const BUG = ['exc', 'https', 'stat', 'cache', 'authz', 'route', 'authn', 'cors', 'rate', 'ep', 'fwd', 'hsts', 'comp'];
+  let order = BUG.slice();
+  function check(o) {
+    const at = k => o.indexOf(k), issues = [];
+    const before = (a, b) => at(a) < at(b);
+    const add = (sev, keys, msg) => issues.push({ sev, keys, msg });
+    if (at('ep') !== o.length - 1) add('bad', ['ep'], 'Endpoints should be last: middleware after them only runs for requests that no endpoint handled.');
+    if (at('fwd') !== 0) add('bad', ['fwd'], 'UseForwardedHeaders must be first: everything before it sees the proxy’s IP and http scheme (redirects, auth callbacks, rate limiting by IP).');
+    if (at('exc') > 1) add('bad', ['exc'], 'UseExceptionHandler is at position ' + (at('exc') + 1) + ': exceptions thrown by the ' + (at('exc') - (before('fwd', 'exc') ? 1 : 0)) + ' middleware before it are not turned into ProblemDetails.');
+    if (!before('authn', 'authz')) add('bad', ['authn', 'authz'], 'UseAuthorization runs before UseAuthentication: the user is anonymous when policies are evaluated, so valid tokens get 401.');
+    if (!before('route', 'authz')) add('bad', ['route', 'authz'], 'UseAuthorization before UseRouting: the selected endpoint and its [Authorize] metadata aren’t known yet.');
+    if (!before('cors', 'authn') || !before('cors', 'authz')) add('bad', ['cors'], 'UseCors after authentication/authorization: preflight OPTIONS requests are rejected with 401, so browsers report CORS errors.');
+    if (!before('route', 'cors')) add('meh', ['cors', 'route'], 'UseCors before UseRouting: endpoint-specific CORS policies ([EnableCors] / RequireCors) won’t apply.');
+    if (!before('authz', 'cache')) add('bad', ['cache'], 'UseOutputCache before UseAuthorization: cached responses are served without the authorization check.');
+    if (!before('route', 'cache')) add('meh', ['cache'], 'UseOutputCache before UseRouting: endpoint cache policies (CacheOutput) can’t be found.');
+    if (!before('route', 'rate')) add('meh', ['rate'], 'UseRateLimiter before UseRouting: endpoint policies (RequireRateLimiting) don’t apply; only the global limiter works.');
+    if (!before('authn', 'rate')) add('meh', ['rate'], 'UseRateLimiter before UseAuthentication: partitioning by user or client ID sees anonymous requests.');
+    if (!before('https', 'stat')) add('meh', ['https'], 'UseHttpsRedirection after UseStaticFiles: static files are served over plain HTTP without redirect.');
+    if (!before('hsts', 'https') || at('hsts') > 3) add('meh', ['hsts'], 'UseHsts belongs early, next to the exception handler and before HTTPS redirection.');
+    if (!before('comp', 'stat')) add('meh', ['comp'], 'UseResponseCompression after UseStaticFiles: static files are not compressed (it must come before middleware that writes responses).');
+    if (!before('stat', 'authn')) add('ok', ['stat'], 'Static files after authentication: fine if they should be protected (with authorization before them); public assets are usually served earlier for speed.');
+    return issues;
+  }
+  function renderMo() {
+    const issues = check(order), flagged = new Set(issues.filter(i => i.sev !== 'ok').flatMap(i => i.keys));
+    $('mo-list').innerHTML = order.map((k, i) => '<div class="' + (flagged.has(k) ? 'flag' : '') + '"><small>' + (i + 1) + '</small><span>app.' + MW[k] + '</span><span><button data-u="' + i + '">▲</button> <button data-d="' + i + '">▼</button></span></div>').join('');
+    const bad = issues.filter(i => i.sev !== 'ok');
+    $('mo-issues').innerHTML = (bad.length ? '' : '<div class="ok"><b>✔ No ordering problems.</b> This matches the recommended pipeline.</div>') + issues.map(i => '<div class="' + i.sev + '">' + (i.sev === 'bad' ? '✘ ' : i.sev === 'meh' ? '⚠ ' : 'ℹ ') + i.msg + '</div>').join('');
+    return issues;
+  }
+  $('mo-list').addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    const i = b.dataset.u != null ? +b.dataset.u : +b.dataset.d, j = b.dataset.u != null ? i - 1 : i + 1;
+    if (j < 0 || j >= order.length) return;
+    [order[i], order[j]] = [order[j], order[i]]; renderMo();
+  });
+  $('mo-bug').onclick = () => { order = BUG.slice(); renderMo(); };
+  $('mo-good').onclick = () => { order = GOOD.slice(); renderMo(); };
+  $('mo-shuffle').onclick = () => { for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; } renderMo(); };
+  renderMo();
+
+  /* ---------- 6. Drill ---------- */
+  const CASES = [
+    { t: 'Valid tokens get 401 on every [Authorize] endpoint after a Program.cs refactor', clues: ['/health works', 'token validates on jwt.ms', 'no auth errors logged'], opts: ['Signing key rotated', 'UseAuthentication moved after UseAuthorization', 'Audience misconfigured', 'Clock skew'], a: 1, why: 'Nothing is logged because authentication never ran before authorization. Key, audience or lifetime problems would log a token validation failure.' },
+    { t: 'Browser calls fail with a CORS error; the same call from Postman works', clues: ['OPTIONS returns 401', 'GET with token works in Postman', 'origin is in the policy'], opts: ['Origin missing from the policy', 'UseCors placed after UseAuthentication / UseAuthorization', 'Kestrel blocks OPTIONS', 'HTTPS certificate problem'], a: 1, why: 'The preflight carries no token, so if authentication/authorization run first it gets 401 and the browser blocks the call. Postman doesn’t send preflights.' },
+    { t: 'After moving to AKS, Entra ID sign-in fails: redirect_uri is http://', clues: ['TLS terminated at ingress', 'works locally', 'app logs show scheme http'], opts: ['Wrong client secret', 'Forwarded headers not processed (UseForwardedHeaders missing / proxy not trusted)', 'Cookie SameSite settings', 'Missing HSTS'], a: 1, why: 'Without forwarded headers the app thinks requests are plain HTTP and builds http redirect URIs.' },
+    { t: 'Occasionally a user sees another user’s profile', clues: ['only under load', 'started after adding a ProfileService', 'no caching configured'], opts: ['Database replication lag', 'ProfileService registered as singleton and stores the current user in a field', 'Browser cache', 'JWT reused'], a: 1, why: 'A singleton shared by concurrent requests overwrites the per-request user. Make it scoped (or stateless).' },
+    { t: 'Uploads above ~30 MB fail with 413', clues: ['small files fine', 'behind NGINX ingress', 'endpoint streams the body'], opts: ['Disk full', 'Request body size limits (Kestrel MaxRequestBodySize and ingress proxy-body-size)', 'Timeout too short', 'Antiforgery token'], a: 1, why: '413 Payload Too Large comes from body size limits: Kestrel’s default is about 28.6 MB, and ingress controllers have their own limit. Raise both for that endpoint ([RequestSizeLimit]) and stream the file.' },
+    { t: 'Memory climbs steadily; dump shows millions of MemoryCache entries', clues: ['key = full URL with query string', 'no SizeLimit', 'sliding expiration 1 h'], opts: ['GC bug', 'Unbounded IMemoryCache with high-cardinality keys', 'HttpClient leak', 'Too many threads'], a: 1, why: 'Every unique query string creates an entry kept alive by sliding expiration. Set SizeLimit and entry sizes, use absolute expiration and normalize keys.' }
+  ];
+  CASES.forEach((c, i) => { const k = (i * 3 + 1) % 4; c.opts = c.opts.slice(k).concat(c.opts.slice(0, k)); c.a = (c.a - k + 4) % 4; });
+  let score = 0, answered = 0;
+  function grade(i, j) { return { right: CASES[i].a === j, why: CASES[i].why }; }
+  $('dr-cases').innerHTML = CASES.map((c, i) => '<div class="case" id="dr' + i + '"><h4>' + (i + 1) + '. ' + c.t + '</h4><div class="clues">' + c.clues.map(x => '<span>' + x + '</span>').join('') + '</div><div class="opts">' + c.opts.map((o, j) => '<button data-i="' + i + '" data-j="' + j + '">' + o + '</button>').join('') + '</div><div class="why">' + c.why + '</div></div>').join('');
+  $('dr-cases').addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    const i = +b.dataset.i, j = +b.dataset.j, box = $('dr' + i);
+    if (box.classList.contains('done')) return;
+    const g = grade(i, j); box.classList.add('done'); answered++; if (g.right) score++;
+    box.querySelectorAll('button').forEach((x, k) => { if (k === CASES[i].a) x.classList.add('right'); else if (k === j) x.classList.add('wrong'); });
+    $('dr-score').textContent = score + ' / ' + answered;
+  });
+
+  window.__aspScen = { check, grade, CASES, GOOD, BUG };
+})();
+</script>
+</body>
+</html>

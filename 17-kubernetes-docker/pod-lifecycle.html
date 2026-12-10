@@ -1,0 +1,517 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pod Lifecycle: Init Containers, Sidecars, Probes, Graceful Shutdown</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #326ce5; --c-soft: #dbeafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #172554; } }
+  .ctl { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 16px; margin: 10px 0; font-size: .88rem; }
+  .ctl label { display: flex; flex-direction: column; gap: 3px; }
+  .ctl label.chk { flex-direction: row; align-items: center; gap: 6px; }
+  .ctl input[type=range] { accent-color: var(--c); }
+  .chart { background: var(--bg); border: 1px solid var(--border); border-radius: 12px; padding: 6px; }
+  .chart svg { display: block; width: 100%; height: auto; }
+  .chart text { fill: var(--muted); font-size: 10px; }
+  .chart .grid line { stroke: var(--border); }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: .8rem; margin: 6px 4px 0; }
+  .legend i { display: inline-block; width: 14px; height: 10px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .verdicts div { margin: 5px 0; font-size: .9rem; }
+  .pbar { position: relative; height: 26px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); margin: 8px 0 4px; overflow: hidden; }
+  .pbar div { position: absolute; top: 0; bottom: 0; }
+  .pbar span { position: absolute; top: 5px; font: 10.5px Consolas, monospace; white-space: nowrap; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#326ce5">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Kubernetes &amp; Docker topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔄 Pod lifecycle: init containers, sidecars, probes &amp; graceful shutdown</h1>
+    <p>Part 3 of the Kubernetes &amp; Docker series. Pod phases and container states, init containers and native sidecars, startup / readiness / liveness probes and how they misfire, the termination sequence and the endpoint race, and a rolling-update simulator showing exactly where requests get dropped</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#phases">1. Phases &amp; container states</a>
+    <a href="#init">2. Init containers</a>
+    <a href="#sidecars">3. Sidecars (native, 1.29+)</a>
+    <a href="#probes">4. Probes</a>
+    <a href="#calc">5. Probe timing calculator ▶</a>
+    <a href="#shutdown">6. The termination sequence</a>
+    <a href="#rollout">7. Rolling-update simulator ▶</a>
+    <a href="#dotnet">8. Graceful shutdown in .NET</a>
+    <a href="#lb">9. Load balancer specifics</a>
+    <a href="#incidents">10. Real-world problems</a>
+    <a href="#qa">11. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="phases">
+    <h2>1. Pod phases &amp; container states</h2>
+    <div class="two">
+      <div class="tablewrap"><table>
+        <tr><th>Pod phase</th><th>Meaning</th></tr>
+        <tr><td><b>Pending</b></td><td>Accepted, but not all containers running: not yet scheduled, pulling images, or running init containers</td></tr>
+        <tr><td><b>Running</b></td><td>Bound to a node, at least one container running (or restarting)</td></tr>
+        <tr><td><b>Succeeded</b></td><td>All containers exited 0 and won't restart (Jobs)</td></tr>
+        <tr><td><b>Failed</b></td><td>All containers terminated, at least one with failure</td></tr>
+        <tr><td><b>Unknown</b></td><td>The node stopped reporting (network partition, node down)</td></tr>
+      </table></div>
+      <div class="tablewrap"><table>
+        <tr><th>Container state / reason</th><th>Typical cause</th></tr>
+        <tr><td><code>Waiting: ContainerCreating</code></td><td>Pulling image, mounting volumes (CSI secret mount failing), no pod IP available</td></tr>
+        <tr><td><code>Waiting: ImagePullBackOff</code></td><td>Wrong tag, no pull permission (AcrPull / ECR policy), registry unreachable</td></tr>
+        <tr><td><code>Waiting: CrashLoopBackOff</code></td><td>Container keeps exiting; back-off 10 s → 20 s → … → 5 min</td></tr>
+        <tr><td><code>Waiting: CreateContainerConfigError</code></td><td>Referenced ConfigMap / Secret / key missing</td></tr>
+        <tr><td><code>Terminated: OOMKilled</code> (137)</td><td>Exceeded memory limit</td></tr>
+        <tr><td><code>Terminated: Error</code> (1, 139…)</td><td>App crashed; read <code>kubectl logs --previous</code></td></tr>
+      </table></div>
+    </div>
+    <p>Pod <b>conditions</b> tell you how far it got: <code>PodScheduled</code> → <code>Initialized</code> (init containers done) → <code>ContainersReady</code> → <code>Ready</code> (readiness passed: receives Service traffic). See the <a href="../04-azure-cloud/aks-troubleshooting.html">AKS troubleshooting</a> deep dive for exit codes and a symptom → diagnosis guide.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="init">
+    <h2>2. Init containers</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li>Run <b>one after another</b>, each to completion, before any app container starts. If one fails, the kubelet retries it (<code>Init:CrashLoopBackOff</code>).</li>
+          <li>Can use a <b>different image</b> with tools you don't want in the app image (migration tool, <code>curl</code>, certificate tooling).</li>
+          <li>Share volumes with the app: an init container can render config, download a model, or fix permissions into an <code>emptyDir</code>.</li>
+          <li>Re-run when the <b>pod</b> restarts (rescheduled), not when an app container restarts.</li>
+          <li>Scheduling uses the larger of: the biggest init container request, or the sum of app container requests.</li>
+        </ul>
+      </div>
+      <div class="tablewrap"><table>
+        <tr><th>Good use</th><th>Think twice</th></tr>
+        <tr><td>Render config / templates into a shared volume</td><td><b>Running DB migrations</b>: every replica runs it concurrently, and a slow migration blocks every pod start. Prefer a pre-deploy Job (Helm hook / pipeline step) with expand/contract (<a href="../04-azure-cloud/zero-downtime-deployments.html">zero-downtime</a>)</td></tr>
+        <tr><td>Download a model / dataset to an <code>emptyDir</code></td><td><b>"Wait for dependency X"</b> loops: they hide outages as stuck pods and couple startup order. Let the app retry with backoff and report not-ready instead</td></tr>
+        <tr><td>Set file permissions / sysctls (privileged, isolated to init)</td><td>Long-running work: use a sidecar</td></tr>
+      </table></div>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="sidecars">
+    <h2>3. Sidecars, including native sidecars (Kubernetes 1.29+)</h2>
+    <div class="two">
+      <div>
+        <p>A sidecar is a helper container in the same pod: it shares localhost and volumes with the app. Examples: Envoy / Istio proxy, Dapr, log shippers, OpenTelemetry collector, auth proxies, Cloud SQL / database proxies.</p>
+        <div class="callout warn"><b>The old problems with sidecars as regular containers:</b>
+          <ul>
+            <li><b>Start order</b>: the app starts before the proxy is ready, and its first outbound calls fail.</li>
+            <li><b>Jobs never finish</b>: the app exits 0 but the sidecar keeps running, so the Job never completes.</li>
+            <li><b>Shutdown order</b>: on termination both get SIGTERM at once; the proxy exits first and the app's in-flight calls fail.</li>
+          </ul>
+        </div>
+      </div>
+      <div>
+<pre class="yml">spec:
+  initContainers:
+    - name: render-config                       # classic init: runs once, must exit 0
+      image: acrshop.azurecr.io/config-renderer:1.4
+      volumeMounts: [{ name: cfg, mountPath: /cfg }]
+    - name: otel-collector                      # NATIVE SIDECAR: an init container with restartPolicy Always
+      image: otel/opentelemetry-collector-contrib:0.110.0
+      restartPolicy: Always                     # starts before the app, keeps running,
+      startupProbe:                             # app waits until this probe passes,
+        httpGet: { path: /, port: 13133 }       # and it stops AFTER the app on shutdown
+      resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { memory: 128Mi } }
+  containers:
+    - name: app
+      image: acrshop.azurecr.io/orders-api:4.13.0
+      volumeMounts: [{ name: cfg, mountPath: /app/config, readOnly: true }]
+  volumes: [{ name: cfg, emptyDir: {} }]</pre>
+        <p class="sub">Native sidecars fix all three problems: ordered startup, Jobs complete when the main containers exit, and sidecars are terminated after the main containers. Beta and on by default since 1.29, GA in 1.33; supported on current AKS and EKS versions. Istio can inject itself as a native sidecar.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="probes">
+    <h2>4. Probes: three questions, three probes</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Probe</th><th>Question</th><th>On failure</th><th>Should check</th><th>Must NOT check</th></tr>
+      <tr><td><b>startupProbe</b></td><td>Has the app finished starting?</td><td>Kill after the budget (period × failureThreshold)</td><td>The process is up and initialised</td><td>—</td></tr>
+      <tr><td><b>readinessProbe</b></td><td>Should I receive traffic right now?</td><td>Removed from Service endpoints (not restarted)</td><td>Warm-up done; not shutting down; can do useful work (critical local resources)</td><td>Every downstream dependency (one shared DB blip → every pod unready → total outage instead of degraded errors)</td></tr>
+      <tr><td><b>livenessProbe</b></td><td>Is the process irrecoverably stuck?</td><td><b>Container restarted</b></td><td>The process can respond at all (event loop / thread pool not deadlocked)</td><td><b>Any dependency</b>: a DB outage would restart every pod in a loop and turn a blip into an outage</td></tr>
+    </table></div>
+    <div class="two">
+<pre class="hl">builder.Services.AddHealthChecks()
+    .AddCheck("self", () =&gt; HealthCheckResult.Healthy(), tags: ["live"])
+    .AddCheck&lt;WarmupHealthCheck&gt;("warmup", tags: ["ready"])      // caches loaded, JIT warmed
+    .AddCheck&lt;ShutdownHealthCheck&gt;("draining", tags: ["ready"]);  // Unhealthy once stopping
+
+app.MapHealthChecks("/healthz/live",  new() { Predicate = r =&gt; r.Tags.Contains("live") });
+app.MapHealthChecks("/healthz/ready", new() { Predicate = r =&gt; r.Tags.Contains("ready") });
+// Keep probe endpoints cheap, unauthenticated (cluster-internal), and excluded from rate limiting.</pre>
+<pre class="yml">startupProbe:                     # budget 5 s × 30 = 150 s for a slow start
+  httpGet: { path: /healthz/live, port: 8080 }
+  periodSeconds: 5
+  failureThreshold: 30
+readinessProbe:
+  httpGet: { path: /healthz/ready, port: 8080 }
+  periodSeconds: 5
+  failureThreshold: 2
+livenessProbe:                    # restart only if stuck for ~30 s
+  httpGet: { path: /healthz/live, port: 8080 }
+  periodSeconds: 10
+  timeoutSeconds: 2               # default 1 s: a GC pause can fail it
+  failureThreshold: 3</pre>
+    </div>
+    <div class="callout info"><b>Do you even need a liveness probe?</b> Only if the app can get stuck without crashing (deadlock, wedged event loop). If it can't, a missing liveness probe is safer than a wrong one. Readiness is almost always needed; startup is needed whenever start time varies (JIT, cache warm-up, migrations, large models).</div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="calc">
+    <h2>5. Probe timing calculator ▶</h2>
+    <p class="lead">Probe settings are arithmetic. Enter how your app behaves and what the probes are configured to do, and see what Kubernetes will do with it.</p>
+    <div class="ctl">
+      <label>App startup time (until /live responds): <span><input type="range" id="p-start" min="2" max="180" value="45"> <b id="p-startv"></b></span></label>
+      <label class="chk"><input type="checkbox" id="p-sp"> Use a startupProbe (period 5 s)</label>
+      <label>startupProbe failureThreshold: <span><input type="range" id="p-spf" min="1" max="60" value="30"> <b id="p-spfv"></b></span></label>
+      <label>liveness initialDelaySeconds: <span><input type="range" id="p-lid" min="0" max="120" value="10"> <b id="p-lidv"></b></span></label>
+      <label>liveness periodSeconds: <span><input type="range" id="p-lp" min="1" max="30" value="10"> <b id="p-lpv"></b></span></label>
+      <label>liveness failureThreshold: <span><input type="range" id="p-lf" min="1" max="10" value="3"> <b id="p-lfv"></b></span></label>
+      <label>liveness timeoutSeconds: <select id="p-to"><option value="1">1 s (default)</option><option value="2">2 s</option><option value="5">5 s</option></select></label>
+      <label>Worst GC / CPU-throttling pause: <span><input type="range" id="p-gc" min="0" max="5" step="0.5" value="1.5"> <b id="p-gcv"></b></span></label>
+      <label class="chk"><input type="checkbox" id="p-dep"> Liveness endpoint checks the database</label>
+      <label>Database blip duration: <span><input type="range" id="p-blip" min="0" max="120" step="5" value="40"> <b id="p-blipv"></b></span></label>
+    </div>
+    <div class="pbar" id="p-bar"></div>
+    <div class="verdicts" id="p-out"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="shutdown">
+    <h2>6. The termination sequence and the endpoint race</h2>
+    <p class="lead">When a pod is deleted (rollout, scale-in, drain, eviction), two things start <b>at the same time</b> and nothing coordinates them:</p>
+    <div class="two">
+      <div class="steps">
+        <div class="step"><b>Path A: stop sending traffic</b><br>Pod marked Terminating → EndpointSlice controller removes its IP → every node's kube-proxy / eBPF rules, the ingress controller, and any cloud load balancer in IP mode update. This takes <b>1–5 s in-cluster</b>, and <b>10–60 s</b> for some cloud load balancers.</div>
+        <div class="step"><b>Path B: stop the process</b><br>kubelet runs the <b>preStop</b> hook → sends <b>SIGTERM</b> → waits up to <code>terminationGracePeriodSeconds</code> (default 30 s, counted from the start of preStop) → <b>SIGKILL</b>.</div>
+      </div>
+      <div class="callout bad"><b>The race:</b> if the app stops accepting connections (path B) before every load balancer has stopped sending to it (path A), those requests get connection refused / 502 / 503. That's why "rolling updates are zero-downtime" is false by default.<br><br><b>The fix:</b> a <b>preStop sleep</b> longer than the endpoint propagation time (the pod keeps serving normally while the world forgets about it), then graceful drain of in-flight requests on SIGTERM, all inside the grace period:<br><code>preStop + drain time &lt; terminationGracePeriodSeconds</code></div>
+    </div>
+<pre class="yml">spec:
+  terminationGracePeriodSeconds: 45     # ≥ preStop (15) + app drain (≤ 25) + margin
+  containers:
+    - name: app
+      lifecycle:
+        preStop:
+          sleep: { seconds: 15 }        # native sleep action (Kubernetes 1.30+): no shell needed
+          # older clusters: exec: { command: ["sleep", "15"] }
+          # ⚠ exec needs a 'sleep' binary in the image: chiseled / distroless images don't have one</pre>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="rollout">
+    <h2>7. Rolling-update simulator ▶</h2>
+    <p class="lead">A Deployment with <b>4 replicas</b> serving <b>200 req/s</b> rolls out a new version (<code>maxSurge: 1</code>). Each lane is a pod: <span style="color:#16a34a">green</span> = in the load balancer and serving; <span style="color:#dc2626">red</span> = still receiving traffic but can't serve it (requests fail); light green = serving but not (yet / any more) receiving traffic; grey = starting or shutting down with no traffic.</p>
+    <div class="tabs" id="r-pre">
+      <button class="on" data-p="naive">① Naive</button>
+      <button data-p="ready">② + readiness probe</button>
+      <button data-p="prestop">③ + preStop sleep</button>
+      <button data-p="full">④ + graceful drain</button>
+      <button data-p="slowlb">⑤ Slow cloud LB (20 s)</button>
+    </div>
+    <div class="ctl">
+      <label class="chk"><input type="checkbox" id="r-rp"> Readiness probe (period 5 s)</label>
+      <label>preStop sleep: <select id="r-ps"><option value="0">none</option><option value="5">5 s</option><option value="10">10 s</option><option value="15">15 s</option><option value="25">25 s</option></select></label>
+      <label>On SIGTERM the app: <select id="r-sig">
+        <option value="exit">exits immediately</option>
+        <option value="drain">stops accepting, drains in-flight (graceful)</option>
+        <option value="ignore">ignores it (shell-form entrypoint)</option>
+      </select></label>
+      <label>Endpoint propagation delay: <span><input type="range" id="r-d" min="1" max="30" value="3"> <b id="r-dv"></b></span></label>
+      <label>App warm-up after start: <span><input type="range" id="r-w" min="2" max="20" value="8"> <b id="r-wv"></b></span></label>
+      <label>maxUnavailable: <select id="r-mu"><option value="0">0</option><option value="1">1</option></select></label>
+      <label>Request duration: <select id="r-req"><option value="0.3">300 ms (API calls)</option><option value="12">12 s (exports, long polls)</option></select></label>
+    </div>
+    <div class="chart"><svg id="r-svg" viewBox="0 0 740 330" role="img" aria-label="Pod lanes and request errors during a rolling update"></svg>
+      <div class="legend">
+        <span><i style="background:#16a34a"></i>in LB, serving</span>
+        <span><i style="background:#dc2626"></i>in LB, failing requests</span>
+        <span><i style="background:#86efac"></i>serving, no traffic</span>
+        <span><i style="background:#94a3b8"></i>starting / stopping, no traffic</span>
+        <span><i style="background:#dc2626;opacity:.4"></i>failed requests per second (bottom)</span>
+      </div>
+    </div>
+    <div class="kpis" id="r-kpis"></div>
+    <div class="callout info" id="r-story"></div>
+    <p style="color:var(--muted);font-size:.82rem">Model: 0.1 s ticks; image pull 3 s; the process listens 2 s after start and serves correctly after the warm-up; without a readiness probe a pod counts as Ready as soon as its container starts. Requests are spread evenly over the pods currently in the load balancer. Grace period 30 s; graceful drain that outlasts it is SIGKILLed. "In-flight killed" = requests being processed when a process exits abruptly.</p>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="dotnet">
+    <h2>8. Graceful shutdown in .NET</h2>
+    <div class="two">
+<pre class="hl">// Generic host: SIGTERM → IHostApplicationLifetime.ApplicationStopping
+// → Kestrel stops accepting new connections and waits for in-flight requests
+// → hosted services get StopAsync (stoppingToken cancelled) → exit.
+builder.Services.Configure&lt;HostOptions&gt;(o =&gt;
+{
+    o.ShutdownTimeout = TimeSpan.FromSeconds(25);   // .NET 8 default 30 s; keep &lt; grace − preStop
+});
+
+app.Lifetime.ApplicationStopping.Register(() =&gt;
+    app.Services.GetRequiredService&lt;ShutdownState&gt;().IsDraining = true);   // readiness → 503
+
+public sealed class OrderConsumer(ServiceBusProcessor processor) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await processor.StartProcessingAsync(stoppingToken);
+        try { await Task.Delay(Timeout.Infinite, stoppingToken); }
+        catch (OperationCanceledException) { }
+        await processor.StopProcessingAsync();   // finish current messages, stop pulling new ones
+    }
+}</pre>
+      <div>
+        <div class="callout ok"><b>Checklist</b>
+          <ul>
+            <li>Exec-form <code>ENTRYPOINT</code> so the app actually receives SIGTERM (<a href="docker-images.html">part 1</a>).</li>
+            <li><code>preStop</code> sleep ≥ endpoint propagation (in-cluster 5–10 s; cloud LB in IP mode longer).</li>
+            <li><code>ShutdownTimeout</code> ≥ your longest normal request; long-running work belongs in queues, not HTTP requests.</li>
+            <li><code>terminationGracePeriodSeconds</code> ≥ preStop + ShutdownTimeout + a few seconds.</li>
+            <li>Background workers honour the stopping token and stop <i>pulling</i> work first.</li>
+            <li>Kestrel <code>KeepAliveTimeout</code> must exceed the proxy's upstream idle timeout (see the <a href="../02-aspnet-core/request-pipeline.html">request pipeline</a> deep dive), or the proxy reuses connections the app has just closed.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="lb">
+    <h2>9. Load balancer specifics: AKS and EKS</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Front end</th><th>How it learns about pods</th><th>Implication</th></tr>
+      <tr><td>In-cluster ingress (ingress-nginx, Envoy Gateway, Istio)</td><td>Watches EndpointSlices directly</td><td>Fast (≈1–5 s); preStop 5–10 s is usually enough</td></tr>
+      <tr><td>Azure Application Gateway via AGIC</td><td>AGIC reconciles pod IPs into App Gateway backend pools via ARM</td><td>Updates can take tens of seconds: longer preStop, and configure connection draining on the backend settings</td></tr>
+      <tr><td>Application Gateway for Containers</td><td>Purpose-built controller, near-real-time endpoint updates</td><td>Much faster than AGIC; still keep a preStop</td></tr>
+      <tr><td>AWS ALB / NLB via AWS Load Balancer Controller (IP targets)</td><td>Registers pod IPs in target groups; deregistration delay (default 300 s)</td><td>Use pod readiness gates so new pods aren't Ready until the target is healthy; preStop longer than the deregistration propagation; tune <code>deregistration_delay</code></td></tr>
+      <tr><td><code>Service type=LoadBalancer</code> with <code>externalTrafficPolicy: Local</code></td><td>Cloud LB health-checks each node</td><td>A node whose last pod left keeps getting traffic until its health check fails</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="incidents">
+    <h2>10. Real-world problems</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>New version never comes up: CrashLoopBackOff, logs show a clean start</td><td>Liveness <code>initialDelaySeconds: 10</code> killed the app at ~30 s; it needs 45 s to start after adding a cache warm-up</td><td>startupProbe with a generous budget; liveness only after startup</td></tr>
+      <tr><td>All pods restarted at once during a 1-minute DB failover; outage lasted 8 minutes</td><td>Liveness checked the database</td><td>Liveness checks the process only; dependencies in readiness (carefully) or not at all</td></tr>
+      <tr><td>Random restarts under load, nothing in logs</td><td>Liveness <code>timeoutSeconds: 1</code> with failureThreshold 1; GC pauses / CPU throttling exceeded 1 s</td><td>Timeout 2–5 s, failureThreshold 3; fix throttling</td></tr>
+      <tr><td>A burst of 502s on every deployment</td><td>No preStop; the app exits on SIGTERM while ingress still routes to it</td><td>preStop sleep + graceful shutdown + grace period</td></tr>
+      <tr><td>Each pod takes exactly 30 s to terminate</td><td>Shell-form entrypoint: SIGTERM never reaches the app; SIGKILL at the grace period</td><td>Exec form or <code>exec</code> in the script</td></tr>
+      <tr><td>Kubernetes Job with an Istio sidecar never completes</td><td>The proxy container keeps running after the main container exits</td><td>Native sidecars (Istio native sidecar mode)</td></tr>
+      <tr><td>preStop hook failed: "exec: sleep: not found"</td><td>Moved to a chiseled image without a sleep binary</td><td>Native <code>preStop.sleep</code> action (1.30+), or an HTTP preStop handled by the app</td></tr>
+      <tr><td>Deployment of 50 replicas took 40 minutes</td><td>Init container ran EF migrations on every pod and waited on a schema lock</td><td>Migrations as a single pre-deploy Job</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="qa">
+    <h2>11. Interview Q&amp;A</h2>
+    <details><summary>Liveness vs readiness vs startup probes?</summary>Startup: "has the app finished starting?"; while it runs, the other probes are disabled, and if its budget (period × failureThreshold) is exceeded the container is killed. Readiness: "should this pod receive traffic now?"; failing removes it from Service endpoints without restarting it (warm-up, draining, temporary overload). Liveness: "is the process stuck beyond recovery?"; failing restarts the container. Liveness must never depend on external dependencies, or a dependency blip restarts every pod.</details>
+    <details><summary>What happens when a pod is deleted, and how do you avoid dropped requests?</summary>The pod is marked Terminating and two things happen concurrently: endpoint removal propagates to kube-proxy, ingress controllers and load balancers, and the kubelet runs preStop, then sends SIGTERM, waits up to terminationGracePeriodSeconds, then SIGKILL. If the app stops serving before traffic stops arriving, requests fail. Fix with a preStop sleep longer than endpoint propagation, graceful shutdown that drains in-flight requests on SIGTERM, a grace period that covers both, readiness probes on startup, and maxUnavailable 0 with maxSurge for capacity.</details>
+    <details><summary>What are init containers used for?</summary>Run-to-completion steps before the app starts, in order, possibly with a different image: rendering config into a shared volume, downloading a model, setting permissions, registering with a service. They re-run when the pod is recreated. Avoid long waits for dependencies and per-pod DB migrations; use a pre-deploy Job for migrations.</details>
+    <details><summary>What are native sidecars and why were they added?</summary>Init containers with restartPolicy: Always (beta in 1.29, GA in 1.33). They start before the main containers (and can gate them with a startup probe), keep running alongside them, don't block Job completion, and are terminated after the main containers. That fixes the long-standing start-order, Job-completion and shutdown-order problems of proxies, log shippers and other helpers.</details>
+    <details><summary>A pod is in CrashLoopBackOff. How do you debug it?</summary><code>kubectl describe pod</code> for the last state, reason and exit code (137 = OOMKilled or SIGKILL, 1 = app error, 139 = segfault), and events (liveness failures, config errors). <code>kubectl logs --previous</code> for the crashed container's output. Check whether liveness is killing a slow start (needs a startupProbe), missing config or secrets, a failing dependency at startup, or memory limits. If it dies too fast to inspect, override the command (sleep) in a debug copy with <code>kubectl debug --copy-to</code>.</details>
+    <details><summary>How does .NET handle SIGTERM?</summary>The generic host maps SIGTERM to ApplicationStopping: Kestrel stops accepting new connections and waits for in-flight requests, hosted services receive StopAsync and their stopping token is cancelled, all within HostOptions.ShutdownTimeout (30 s by default in .NET 8). That only works if the process receives the signal (exec-form entrypoint) and Kubernetes gives it time (grace period greater than preStop + shutdown timeout).</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= Probe calculator ================= */
+  function probeCalc(c) {
+    const out = [];
+    let started, kill = null, crash = false;
+    if (c.sp) {
+      const budget = 5 * c.spf;
+      if (c.start > budget) { crash = true; kill = budget; out.push(['bad', '❌ <b>CrashLoopBackOff.</b> The startupProbe budget is ' + budget + ' s (5 s × ' + c.spf + '), but the app needs ' + c.start + ' s. The kubelet kills it at ' + budget + ' s, every time.']); }
+      else { started = Math.ceil(c.start / 5) * 5; out.push(['good', '✅ Started: the startupProbe succeeds at ~' + started + ' s (budget ' + budget + ' s). Liveness and readiness only begin after that, so a slow start is safe.']); }
+    } else {
+      const tKill = c.lid + c.lp * (c.lf - 1);
+      if (c.start > tKill) { crash = true; kill = tKill; out.push(['bad', '❌ <b>CrashLoopBackOff.</b> Liveness probes start at ' + c.lid + ' s and fail ' + c.lf + '× by ' + tKill + ' s, but the app needs ' + c.start + ' s to start. Every restart starts from zero, so it never comes up. Add a startupProbe rather than inflating initialDelaySeconds.']); }
+      else { started = c.start; out.push(['good', '✅ Starts at ' + c.start + ' s, before liveness would kill it at ' + tKill + ' s' + (tKill - c.start < 10 ? ' (only ' + (tKill - c.start) + ' s of headroom: a slower node or a cold image cache will tip it into a crash loop).' : '.')]); }
+    }
+    const detect = c.lp * c.lf;
+    out.push(['info', 'ℹ️ A hung process is detected and restarted after about ' + detect + '–' + (detect + c.lp) + ' s.']);
+    if (c.gc >= c.to) {
+      const verdict = c.lf === 1 ? 'bad' : c.gc >= c.to * c.lf ? 'bad' : 'meh';
+      out.push([verdict, (verdict === 'bad' ? '❌' : '⚠️') + ' A ' + c.gc + ' s pause exceeds timeoutSeconds = ' + c.to + ' s, so that probe fails. ' + (c.lf === 1 ? 'With failureThreshold 1 that means a <b>restart</b> on every long pause.' : 'With failureThreshold ' + c.lf + ', a restart needs ' + c.lf + ' consecutive failures, so occasional pauses are tolerated.')]);
+    } else out.push(['good', '✅ Pauses up to ' + c.gc + ' s stay within the ' + c.to + ' s probe timeout.']);
+    if (c.dep) {
+      if (c.blip >= detect) out.push(['bad', '❌ <b>Self-inflicted outage.</b> A ' + c.blip + ' s database blip fails liveness on <i>every</i> pod for longer than ' + detect + ' s, so they all restart at once, then cold-start together (and stampede the recovering database). Remove dependencies from liveness.']);
+      else if (c.blip > 0) out.push(['meh', '⚠️ This ' + c.blip + ' s blip is shorter than the ' + detect + ' s detection window, so you got lucky. A longer one restarts every pod at once. Remove dependencies from liveness.']);
+    } else out.push(['good', '✅ Liveness doesn\'t depend on the database, so DB blips don\'t restart pods.']);
+    return { out, crash, kill, started, detect };
+  }
+  function renderCalc() {
+    const c = { start: +$('p-start').value, sp: $('p-sp').checked, spf: +$('p-spf').value, lid: +$('p-lid').value, lp: +$('p-lp').value, lf: +$('p-lf').value, to: +$('p-to').value, gc: +$('p-gc').value, dep: $('p-dep').checked, blip: +$('p-blip').value };
+    $('p-startv').textContent = c.start + ' s'; $('p-spfv').textContent = c.spf + ' (= ' + c.spf * 5 + ' s)'; $('p-lidv').textContent = c.lid + ' s';
+    $('p-lpv').textContent = c.lp + ' s'; $('p-lfv').textContent = c.lf; $('p-gcv').textContent = c.gc + ' s'; $('p-blipv').textContent = c.blip + ' s';
+    $('p-spf').disabled = !c.sp; $('p-lid').disabled = c.sp;
+    const r = probeCalc(c), span = Math.max(c.start, r.kill || 0, 30) * 1.15, X = v => Math.min(100, v / span * 100);
+    let bar = '<div style="left:0;width:' + X(c.start) + '%;background:#f59e0b;opacity:.45"></div><span style="left:4px">starting… ' + c.start + ' s</span>';
+    if (r.crash) bar += '<div style="left:' + X(r.kill) + '%;width:3px;background:#dc2626"></div><span style="left:calc(' + X(r.kill) + '% + 6px);color:#dc2626">✖ killed at ' + r.kill + ' s</span>';
+    else bar += '<div style="left:' + X(r.started) + '%;right:0;background:#16a34a;opacity:.35"></div><span style="left:calc(' + X(r.started) + '% + 6px)">running</span>';
+    $('p-bar').innerHTML = bar;
+    $('p-out').innerHTML = r.out.map(([cl, t]) => '<div class="' + cl + '">' + t + '</div>').join('');
+    return r;
+  }
+  ['p-start', 'p-spf', 'p-lid', 'p-lp', 'p-lf', 'p-gc', 'p-blip'].forEach(id => $(id).oninput = renderCalc);
+  ['p-sp', 'p-to', 'p-dep'].forEach(id => $(id).onchange = renderCalc);
+  renderCalc();
+
+  /* ================= Rolling-update simulator ================= */
+  const DT = 0.1, RPS = 200, N = 4, PULL = 3, LISTEN = 2, GRACE = 30, PERIOD = 5, TMAX = 140;
+  function simulate(c) {
+    const pods = [];
+    for (let i = 0; i < N; i++) pods.push({ name: 'v1-' + (i + 1), ver: 1, created: -100, start: -97, listen: -95, warm: -90, ready: -90, lbIn: -90, del: null, lbOut: null, stopAccept: null, exit: null, killed: 0 });
+    let newCount = 0, t = 0, errors = 0, ok = 0, killed = 0, done = null, maxErr = 0;
+    const series = [], samples = [];
+    const mk = tc => {
+      newCount++;
+      const start = tc + PULL, listen = start + LISTEN, warm = start + Math.max(LISTEN, c.warm);
+      const ready = c.readiness ? start + Math.ceil((warm - start) / PERIOD - 1e-9) * PERIOD : start;
+      pods.push({ name: 'v2-' + newCount, ver: 2, created: tc, start, listen, warm, ready, lbIn: ready + c.d, del: null, lbOut: null, stopAccept: null, exit: null, killed: 0 });
+    };
+    const terminate = (p, td) => {
+      p.del = td; p.lbOut = td + c.d;
+      const sig = Math.min(td + c.ps, td + GRACE);
+      if (c.sig === 'exit') { p.stopAccept = sig; p.exit = sig; p.abrupt = true; }
+      else if (c.sig === 'drain') { p.stopAccept = sig; p.exit = Math.min(sig + c.req, td + GRACE); p.abrupt = sig + c.req > td + GRACE; }
+      else { p.stopAccept = td + GRACE; p.exit = td + GRACE; p.abrupt = true; }
+    };
+    const inLB = (p, t) => t >= p.lbIn && (p.lbOut === null || t < p.lbOut);
+    const serving = (p, t) => t >= p.warm && (p.stopAccept === null || t < p.stopAccept);
+    const alive = (p, t) => t >= p.created && (p.exit === null || t < p.exit);
+    for (let i = 0; t <= TMAX; i++, t = i * DT) {
+      // deployment controller
+      let changed = true;
+      while (changed) {
+        changed = false;
+        const old = pods.filter(p => p.ver === 1 && p.del === null), nw = pods.filter(p => p.ver === 2);
+        const avail = pods.filter(p => p.del === null && t >= p.ready).length;
+        if (nw.length < N && old.length + nw.length < N + 1) { mk(t); changed = true; continue; }
+        if (old.length && avail - 1 >= N - c.mu && nw.filter(p => t >= p.ready).length > N - old.length) { terminate(old[0], t); changed = true; continue; }
+        if (old.length && c.mu && avail - 1 >= N - c.mu && nw.length < N) { terminate(old[0], t); changed = true; }
+      }
+      // traffic
+      const lb = pods.filter(p => inLB(p, t));
+      let err = 0;
+      if (!lb.length) err = RPS * DT;
+      else lb.forEach(p => { const share = RPS * DT / lb.length; if (alive(p, t) && serving(p, t)) ok += share; else err += share; });
+      // abrupt exits kill in-flight requests
+      pods.forEach(p => {
+        if (p.exit !== null && p.abrupt && !p.killed && t >= p.exit) {
+          p.killed = 1;
+          // requests accepted in the last c.req seconds before exit are still running → cut off
+          const from = Math.max(p.exit - c.req, p.lbIn, p.warm), to = Math.min(p.exit, p.lbOut, p.stopAccept);
+          if (to > from) { const k = RPS / N * (to - from); err += k; killed += k; ok -= k; }
+        }
+      });
+      errors += err; maxErr = Math.max(maxErr, err / DT);
+      if (i % 5 === 0) series.push({ t, err: err / DT });
+      if (i % 5 === 0) samples.push({ t, st: pods.map(p => !alive(p, t) ? null : inLB(p, t) ? (serving(p, t) ? 'g' : 'r') : (serving(p, t) ? 'lg' : 'gr')) });
+      if (done === null && pods.filter(p => p.ver === 1).every(p => p.exit !== null && t >= p.exit) && pods.filter(p => p.ver === 2).length === N && pods.filter(p => p.ver === 2).every(p => inLB(p, t))) done = t;
+    }
+    return { pods, series, samples, errors, ok, killed, done, maxErr };
+  }
+  const STORY = {
+    naive: 'No readiness probe: a new pod counts as Ready the moment its container starts, so it gets traffic before it even listens, and the controller deletes an old pod right away. Old pods exit on SIGTERM while the load balancers still route to them. Errors at both ends of every pod swap.',
+    ready: 'The readiness probe fixes the start side: new pods only get traffic once warm, and old pods are only deleted after a new one is really ready. The shutdown side still fails: old pods exit immediately while endpoints are still being updated.',
+    prestop: 'preStop sleep ≥ propagation delay: old pods keep serving until every load balancer has stopped sending to them, which fixes the race for short requests. But this preset has 12 s export requests: the app exits immediately after the sleep and cuts off every export still running.',
+    full: 'Readiness + preStop sleep + graceful drain: the start side, the endpoint race and in-flight requests (even 12 s exports) are all handled, because the app waits for them before exiting, within the grace period. This is what "zero-downtime rolling update" actually requires.',
+    slowlb: 'Same good config, but behind a load balancer that takes 20 s to deregister (AGIC, ALB in IP mode). A 10 s preStop is too short: traffic keeps arriving after the app stopped accepting. Set preStop longer than the slowest path (try 25 s).'
+  };
+  const PRESETS = {
+    naive:   { readiness: false, ps: 0,  sig: 'exit',  d: 3,  warm: 8, mu: 0, req: 0.3 },
+    ready:   { readiness: true,  ps: 0,  sig: 'exit',  d: 3,  warm: 8, mu: 0, req: 0.3 },
+    prestop: { readiness: true,  ps: 10, sig: 'exit',  d: 3,  warm: 8, mu: 0, req: 12 },
+    full:    { readiness: true,  ps: 10, sig: 'drain', d: 3,  warm: 8, mu: 0, req: 12 },
+    slowlb:  { readiness: true,  ps: 10, sig: 'drain', d: 20, warm: 8, mu: 0, req: 0.3 }
+  };
+  let story = 'naive';
+  const cfg = () => ({ readiness: $('r-rp').checked, ps: +$('r-ps').value, sig: $('r-sig').value, d: +$('r-d').value, warm: +$('r-w').value, mu: +$('r-mu').value, req: +$('r-req').value });
+  const COL = { g: '#16a34a', r: '#dc2626', lg: '#86efac', gr: '#94a3b8' };
+  function draw(sim) {
+    const tEnd = Math.min(TMAX, Math.ceil(((sim.done || TMAX) + 8) / 10) * 10), X = t => 70 + t / tEnd * 650;
+    let g = '<g class="grid">';
+    for (let s = 0; s <= tEnd; s += 10) g += '<line x1="' + X(s) + '" x2="' + X(s) + '" y1="6" y2="300"/>';
+    g += '</g>';
+    for (let s = 0; s <= tEnd; s += 10) g += '<text x="' + (X(s) - 6) + '" y="316">' + s + 's</text>';
+    const laneH = 22, top = 8;
+    sim.pods.forEach((p, i) => {
+      const y = top + i * laneH;
+      g += '<text x="4" y="' + (y + 14) + '" style="font:11px Consolas,monospace;fill:var(--text)">' + p.name + '</text>';
+      let cur = null, from = 0;
+      const flush = (to) => { if (cur) g += '<rect x="' + X(from).toFixed(1) + '" y="' + (y + 3) + '" width="' + Math.max(0.8, X(to) - X(from)).toFixed(1) + '" height="' + (laneH - 7) + '" fill="' + COL[cur] + '" rx="2"/>'; };
+      sim.samples.forEach(s => { if (s.t > tEnd) return; const st = s.st[i] === undefined ? null : s.st[i]; if (st !== cur) { flush(s.t); cur = st; from = s.t; } });
+      flush(tEnd);
+    });
+    // error series at the bottom
+    const base = 300, h = 300 - (top + sim.pods.length * laneH) - 8, eMax = Math.max(50, sim.maxErr);
+    g += '<text x="4" y="' + (base - 2) + '">errors/s</text>';
+    const pts = sim.series.filter(s => s.t <= tEnd).map(s => X(s.t).toFixed(1) + ',' + (base - Math.min(s.err, eMax) / eMax * h).toFixed(1));
+    if (pts.length) g += '<polygon fill="#dc2626" opacity=".4" points="' + X(0) + ',' + base + ' ' + pts.join(' ') + ' ' + X(sim.series.filter(s => s.t <= tEnd).slice(-1)[0].t) + ',' + base + '"/>';
+    g += '<text x="' + (X(tEnd) - 60) + '" y="' + (base - h + 10) + '">' + Math.round(eMax) + '/s</text>';
+    $('r-svg').innerHTML = g;
+  }
+  function runRollout() {
+    const c = cfg(); $('r-dv').textContent = c.d + ' s'; $('r-wv').textContent = c.warm + ' s';
+    const sim = simulate(c); draw(sim);
+    const total = sim.errors + sim.ok, pct = sim.errors / total * 100;
+    const k = [
+      ['Failed requests', Math.round(sim.errors).toLocaleString(), sim.errors < 1 ? 'good' : sim.errors < 100 ? 'meh' : 'bad'],
+      ['Error rate during rollout', pct.toFixed(pct < 1 ? 2 : 1) + '%', pct < 0.05 ? 'good' : pct < 1 ? 'meh' : 'bad'],
+      ['In-flight killed', Math.round(sim.killed), sim.killed < 1 ? 'good' : 'meh'],
+      ['Rollout duration', sim.done === null ? '> ' + TMAX + ' s' : sim.done.toFixed(0) + ' s', '']
+    ];
+    $('r-kpis').innerHTML = k.map(([l, v, cl]) => '<div class="kpi ' + cl + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+    let extra = '';
+    if (c.sig === 'ignore') extra = ' <b>Here:</b> SIGTERM is ignored, so every old pod lingers for the full 30 s grace period and is then SIGKILLed: slow rollouts, and anything still in flight is cut off.';
+    else if (c.ps && c.ps < c.d) extra = ' <b>Here:</b> preStop (' + c.ps + ' s) is shorter than the propagation delay (' + c.d + ' s).';
+    else if (c.mu) extra = ' <b>Here:</b> maxUnavailable 1 lets the controller remove an old pod before a new one is ready: faster, but capacity drops to 3 pods during the rollout.';
+    $('r-story').innerHTML = (STORY[story] || 'Custom settings.') + extra;
+    return sim;
+  }
+  function preset(p) {
+    const v = PRESETS[p]; story = p;
+    $('r-rp').checked = v.readiness; $('r-ps').value = v.ps; $('r-sig').value = v.sig; $('r-d').value = v.d; $('r-w').value = v.warm; $('r-mu').value = v.mu; $('r-req').value = v.req;
+    document.querySelectorAll('#r-pre button').forEach(b => b.classList.toggle('on', b.dataset.p === p));
+    return runRollout();
+  }
+  document.querySelectorAll('#r-pre button').forEach(b => b.onclick = () => preset(b.dataset.p));
+  ['r-rp', 'r-ps', 'r-sig', 'r-mu', 'r-req'].forEach(id => $(id).onchange = () => { story = null; document.querySelectorAll('#r-pre button').forEach(b => b.classList.remove('on')); runRollout(); });
+  ['r-d', 'r-w'].forEach(id => $(id).oninput = () => { story = null; document.querySelectorAll('#r-pre button').forEach(b => b.classList.remove('on')); runRollout(); });
+  preset('naive');
+
+  window.__podSim = { simulate, probeCalc, PRESETS };
+})();
+</script>
+</body>
+</html>

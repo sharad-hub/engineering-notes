@@ -1,0 +1,692 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Generic Collections Guide</title>
+<link rel="stylesheet" href="../style.css">
+<style>
+  :root {
+    --c: #7c3aed; --c-soft: #ede9fe; --ok: #16a34a; --ok-soft: #dcfce7; --bad: #dc2626; --bad-soft: #fee2e2;
+    --warn: #d97706; --warn-soft: #fef3c7; --info: #0284c7; --info-soft: #e0f2fe; --idle: #cbd5e1;
+    --code-bg: #0f172a; --code-text: #e2e8f0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --c-soft: #2e1065; --ok-soft: #052e16; --bad-soft: #450a0a; --warn-soft: #451a03; --info-soft: #082f49; --idle: #475569; --code-bg: #020617; }
+  }
+  .layout { display: grid; grid-template-columns: 220px 1fr; gap: 28px; align-items: start; }
+  .layout > div { min-width: 0; }
+  nav.toc { position: sticky; top: 16px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; font-size: .9rem; }
+  nav.toc b { display: block; margin-bottom: 6px; color: var(--c); }
+  nav.toc a { display: block; padding: 3px 0; text-decoration: none; color: var(--muted); }
+  nav.toc a:hover { color: var(--c); }
+  section { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 22px 24px; margin-bottom: 22px; }
+  section > h2 { margin: 0 0 4px; color: var(--c); font-size: 1.45rem; }
+  section > .lead { margin: 0 0 14px; color: var(--muted); }
+  h3 { margin: 22px 0 6px; font-size: 1.12rem; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  pre { background: var(--code-bg); color: var(--code-text); border-radius: 10px; padding: 14px 16px; overflow-x: auto; font: 13.5px/1.55 Consolas, "Cascadia Code", monospace; margin: 10px 0; }
+  code { font-family: Consolas, "Cascadia Code", monospace; font-size: .92em; }
+  p code, li code, td code, h3 code { background: var(--c-soft); padding: 1px 5px; border-radius: 5px; }
+  .kw { color: #c4b5fd; } .ty { color: #5eead4; } .cm { color: #94a3b8; font-style: italic; } .st { color: #fcd34d; }
+  .callout { border-left: 5px solid var(--info); background: var(--info-soft); padding: 10px 14px; border-radius: 8px; margin: 12px 0; }
+  .callout.ok { border-color: var(--ok); background: var(--ok-soft); }
+  .callout.bad { border-color: var(--bad); background: var(--bad-soft); }
+  .callout.warn { border-color: var(--warn); background: var(--warn-soft); }
+  .callout ul, .callout ol { margin: 4px 0 0; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .tablewrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: .92rem; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { background: var(--c-soft); }
+  .o1 { color: var(--ok); font-weight: 700; } .olog { color: var(--info); font-weight: 700; } .on { color: var(--bad); font-weight: 700; } .na { color: var(--muted); }
+  .pill { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: .74rem; font-weight: 600; color: #fff; }
+  .p-ok { background: var(--ok); } .p-info { background: var(--info); } .p-warn { background: var(--warn); } .p-bad { background: var(--bad); } .p-c { background: var(--c); }
+  .usewhen { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 8px 0; }
+  .usewhen > div { border-radius: 8px; padding: 8px 12px; font-size: .93rem; }
+  .usewhen .yes { background: var(--ok-soft); border-left: 4px solid var(--ok); }
+  .usewhen .no { background: var(--bad-soft); border-left: 4px solid var(--bad); }
+  .usewhen ul { margin: 2px 0 0; padding-left: 18px; }
+  .coll { border: 1px solid var(--border); border-radius: 12px; padding: 4px 16px 10px; margin: 14px 0; background: var(--bg); }
+  svg text { fill: var(--text); font-family: "Segoe UI", system-ui, sans-serif; }
+  .fig { background: var(--bg); border: 1px dashed var(--border); border-radius: 12px; padding: 12px; margin: 12px 0; }
+  .fig figcaption { font-size: .85rem; color: var(--muted); margin-top: 6px; text-align: center; }
+  details { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; margin: 8px 0; background: var(--bg); }
+  details summary { cursor: pointer; font-weight: 600; }
+  details[open] summary { color: var(--c); margin-bottom: 6px; }
+
+  /* picker */
+  .picker { border: 2px solid var(--c); border-radius: 14px; padding: 16px; background: var(--c-soft); }
+  .picker .q { font-size: 1.08rem; font-weight: 600; margin-bottom: 10px; }
+  .picker .opts { display: flex; flex-wrap: wrap; gap: 8px; }
+  .picker button, .demo button { font: inherit; border: none; border-radius: 8px; padding: 7px 14px; cursor: pointer; background: var(--c); color: #fff; font-weight: 600; }
+  .picker button.sec, .demo button.sec { background: transparent; color: var(--c); border: 1px solid var(--c); }
+  .picker .trail { font-size: .82rem; color: var(--muted); margin-bottom: 8px; }
+  .picker .answer { font-size: 1.05rem; }
+  .picker .answer code { font-size: 1.05em; }
+
+  /* hash demo */
+  .demo { border: 1px solid var(--border); border-radius: 14px; padding: 16px; background: var(--bg); }
+  .demo .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .demo input { font: inherit; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); width: 160px; }
+  .calc { font-family: Consolas, monospace; font-size: .9rem; margin: 10px 0; min-height: 1.4em; color: var(--c); }
+  .buckets { display: flex; flex-direction: column; gap: 6px; }
+  .bucket { display: flex; align-items: center; gap: 6px; min-height: 36px; }
+  .bucket .idx { width: 72px; flex: none; font-family: Consolas, monospace; font-size: .85rem; padding: 6px 8px; border-radius: 6px; background: var(--card); border: 1px solid var(--border); text-align: center; }
+  .bucket .idx.hit { border-color: var(--c); background: var(--c-soft); font-weight: 700; }
+  .entry { padding: 5px 10px; border-radius: 6px; background: var(--ok); color: #fff; font-size: .85rem; animation: pop .45s ease; white-space: nowrap; }
+  .entry.col { background: var(--warn); }
+  .entry.found { outline: 3px solid var(--c); outline-offset: 1px; }
+  .arrow { color: var(--muted); }
+  @keyframes pop { from { transform: scale(.3); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+  .stats { display: flex; gap: 14px; flex-wrap: wrap; font-size: .85rem; color: var(--muted); margin-top: 10px; }
+  .stats b { color: var(--text); }
+
+  /* list growth animation */
+  .grow .cell { animation: fillin 8s infinite both; }
+  @keyframes fillin { 0%, 4% { opacity: 0; } 9%, 100% { opacity: 1; } }
+
+  @media (max-width: 860px) {
+    .layout { grid-template-columns: 1fr; }
+    nav.toc { position: static; }
+    .two, .usewhen { grid-template-columns: 1fr; }
+    section { padding: 18px 16px; }
+  }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0s !important; animation-iteration-count: 1 !important; } }
+</style>
+</head>
+<body style="--accent:#7c3aed">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← .NET / C# topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>📦 Generic Collections: when to use what</h1>
+    <p>Part 4 of the .NET / C# series. List, Dictionary, HashSet, Queue, Stack, Sorted*, PriorityQueue, Concurrent, Immutable &amp; Frozen, with how hashing really works</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#picker">1. Which collection? 🧭</a>
+    <a href="#bigo">2. Big-O cheat sheet</a>
+    <a href="#list">3. List&lt;T&gt; &amp; arrays</a>
+    <a href="#hash">4. How hashing works 🔑</a>
+    <a href="#dict">5. Dictionary&lt;K,V&gt;</a>
+    <a href="#hashset">6. HashSet&lt;T&gt;</a>
+    <a href="#keys">7. Custom keys: Equals &amp; GetHashCode</a>
+    <a href="#qs">8. Queue, Stack, PriorityQueue</a>
+    <a href="#linked">9. LinkedList&lt;T&gt;</a>
+    <a href="#sorted">10. Sorted collections</a>
+    <a href="#concurrent">11. Concurrent collections</a>
+    <a href="#immutable">12. Immutable &amp; Frozen</a>
+    <a href="#interfaces">13. Interfaces: what to expose</a>
+    <a href="#legacy">14. Non-generic legacy</a>
+    <a href="#pitfalls">15. Pitfalls</a>
+    <a href="#qa">16. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1. PICKER ============ -->
+  <section id="picker">
+    <h2>1. Which collection should I use? 🧭</h2>
+    <p class="lead">Answer a few questions to get a recommendation. This is the same decision process an interviewer expects you to talk through.</p>
+    <div class="picker" id="pk">
+      <div class="trail" id="pk-trail"></div>
+      <div class="q" id="pk-q"></div>
+      <div class="opts" id="pk-opts"></div>
+    </div>
+    <div class="callout" style="margin-top:14px"><b>Default rules:</b> start with <code>List&lt;T&gt;</code>. Switch to <code>Dictionary&lt;K,V&gt;</code> or <code>HashSet&lt;T&gt;</code> as soon as you find yourself <b>searching a list</b> by key or checking <code>.Contains</code> in a loop.</div>
+  </section>
+
+  <!-- ============ 2. BIG-O ============ -->
+  <section id="bigo">
+    <h2>2. Big-O cheat sheet</h2>
+    <p class="lead"><span class="o1">O(1)</span> fast · <span class="olog">O(log n)</span> good · <span class="on">O(n)</span> slow for large n · <span class="na">—</span> not supported. "Amortized" means it's occasionally O(n) when the collection resizes.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Collection</th><th>Add</th><th>Remove</th><th>Lookup / Contains</th><th>Index [i]</th><th>Ordered?</th><th>Under the hood</th></tr>
+      <tr><td><code>T[]</code> array</td><td class="na">— (fixed)</td><td class="na">—</td><td class="on">O(n)</td><td class="o1">O(1)</td><td>Insertion</td><td>Contiguous memory</td></tr>
+      <tr><td><code>List&lt;T&gt;</code></td><td class="o1">O(1)*</td><td class="on">O(n)</td><td class="on">O(n)</td><td class="o1">O(1)</td><td>Insertion</td><td>Resizable array</td></tr>
+      <tr><td><code>Dictionary&lt;K,V&gt;</code></td><td class="o1">O(1)*</td><td class="o1">O(1)</td><td class="o1">O(1) by key</td><td class="na">—</td><td>❌ Not guaranteed</td><td>Hash table</td></tr>
+      <tr><td><code>HashSet&lt;T&gt;</code></td><td class="o1">O(1)*</td><td class="o1">O(1)</td><td class="o1">O(1)</td><td class="na">—</td><td>❌</td><td>Hash table (keys only)</td></tr>
+      <tr><td><code>SortedDictionary&lt;K,V&gt;</code></td><td class="olog">O(log n)</td><td class="olog">O(log n)</td><td class="olog">O(log n)</td><td class="na">—</td><td>✅ By key</td><td>Red-black tree</td></tr>
+      <tr><td><code>SortedList&lt;K,V&gt;</code></td><td class="on">O(n)</td><td class="on">O(n)</td><td class="olog">O(log n)</td><td class="o1">O(1)</td><td>✅ By key</td><td>Two sorted arrays</td></tr>
+      <tr><td><code>SortedSet&lt;T&gt;</code></td><td class="olog">O(log n)</td><td class="olog">O(log n)</td><td class="olog">O(log n)</td><td class="na">—</td><td>✅</td><td>Red-black tree</td></tr>
+      <tr><td><code>Queue&lt;T&gt;</code></td><td class="o1">O(1)*</td><td class="o1">O(1) Dequeue</td><td class="on">O(n)</td><td class="na">—</td><td>FIFO</td><td>Circular array</td></tr>
+      <tr><td><code>Stack&lt;T&gt;</code></td><td class="o1">O(1)*</td><td class="o1">O(1) Pop</td><td class="on">O(n)</td><td class="na">—</td><td>LIFO</td><td>Array</td></tr>
+      <tr><td><code>PriorityQueue&lt;E,P&gt;</code></td><td class="olog">O(log n)</td><td class="olog">O(log n) Dequeue</td><td class="o1">O(1) Peek</td><td class="na">—</td><td>By priority</td><td>Array-backed min-heap</td></tr>
+      <tr><td><code>LinkedList&lt;T&gt;</code></td><td class="o1">O(1) at node</td><td class="o1">O(1) at node</td><td class="on">O(n)</td><td class="na">—</td><td>Insertion</td><td>Doubly linked nodes</td></tr>
+    </table></div>
+    <p class="muted">* amortized. Lookup and Contains in a hash table are O(1) on <i>average</i>. With a bad hash function, where every key collides, they become O(n).</p>
+  </section>
+
+  <!-- ============ 3. LIST ============ -->
+  <section id="list">
+    <h2>3. <code>List&lt;T&gt;</code> &amp; arrays</h2>
+    <p class="lead">The default choice. It's an array that grows automatically.</p>
+    <figure class="fig grow">
+      <svg viewBox="0 0 700 190" width="100%" role="img" aria-label="List capacity doubling from 4 to 8 to 16 with copying">
+        <g font-size="12">
+          <text x="0" y="28" font-weight="700">Capacity 4</text>
+          <g transform="translate(110,10)">
+            <rect class="cell" style="animation-delay:0s" x="0" y="0" width="34" height="28" rx="4" fill="#16a34a"/>
+            <rect class="cell" style="animation-delay:.4s" x="38" y="0" width="34" height="28" rx="4" fill="#16a34a"/>
+            <rect class="cell" style="animation-delay:.8s" x="76" y="0" width="34" height="28" rx="4" fill="#16a34a"/>
+            <rect class="cell" style="animation-delay:1.2s" x="114" y="0" width="34" height="28" rx="4" fill="#16a34a"/>
+            <text x="160" y="19" font-size="11" style="fill:#d97706">full → Add #5 allocates a new array of size 8 and copies 4 items</text>
+          </g>
+          <text x="0" y="88" font-weight="700">Capacity 8</text>
+          <g transform="translate(110,70)">
+            <rect x="0" y="0" width="34" height="28" rx="4" fill="#0284c7" class="cell" style="animation-delay:1.8s"/>
+            <rect x="38" y="0" width="34" height="28" rx="4" fill="#0284c7" class="cell" style="animation-delay:1.8s"/>
+            <rect x="76" y="0" width="34" height="28" rx="4" fill="#0284c7" class="cell" style="animation-delay:1.8s"/>
+            <rect x="114" y="0" width="34" height="28" rx="4" fill="#0284c7" class="cell" style="animation-delay:1.8s"/>
+            <rect x="152" y="0" width="34" height="28" rx="4" fill="#16a34a" class="cell" style="animation-delay:2.4s"/>
+            <rect x="190" y="0" width="34" height="28" rx="4" fill="#16a34a" class="cell" style="animation-delay:2.8s"/>
+            <rect x="228" y="0" width="34" height="28" rx="4" fill="#16a34a" class="cell" style="animation-delay:3.2s"/>
+            <rect x="266" y="0" width="34" height="28" rx="4" fill="#16a34a" class="cell" style="animation-delay:3.6s"/>
+            <text x="312" y="19" font-size="11" style="fill:#d97706">full again → double to 16, copy 8</text>
+          </g>
+          <text x="0" y="148" font-weight="700">Capacity 16</text>
+          <g transform="translate(110,130)">
+            <g class="cell" style="animation-delay:4.2s" fill="#0284c7">
+              <rect x="0" y="0" width="34" height="28" rx="4"/><rect x="38" y="0" width="34" height="28" rx="4"/><rect x="76" y="0" width="34" height="28" rx="4"/><rect x="114" y="0" width="34" height="28" rx="4"/>
+              <rect x="152" y="0" width="34" height="28" rx="4"/><rect x="190" y="0" width="34" height="28" rx="4"/><rect x="228" y="0" width="34" height="28" rx="4"/><rect x="266" y="0" width="34" height="28" rx="4"/>
+            </g>
+            <rect x="304" y="0" width="34" height="28" rx="4" fill="#16a34a" class="cell" style="animation-delay:4.8s"/>
+            <g fill="none" stroke="currentColor" opacity=".3">
+              <rect x="342" y="0" width="34" height="28" rx="4"/><rect x="380" y="0" width="34" height="28" rx="4"/><rect x="418" y="0" width="34" height="28" rx="4"/><rect x="456" y="0" width="34" height="28" rx="4"/>
+              <rect x="494" y="0" width="34" height="28" rx="4"/><rect x="532" y="0" width="34" height="28" rx="4"/><rect x="570" y="0" width="34" height="28" rx="4"/>
+            </g>
+          </g>
+        </g>
+      </svg>
+      <figcaption><span style="color:#16a34a">■</span> new item &nbsp; <span style="color:#0284c7">■</span> copied from the old array &nbsp; □ spare capacity. Doubling keeps <code>Add</code> O(1) amortized.</figcaption>
+    </figure>
+<pre class="hl">var names = new List&lt;string&gt;(capacity: 10_000);   // pre-size when you know the count: avoids repeated copying
+names.Add("Ada");
+names.AddRange(other);
+string first = names[0];                 // O(1) index access
+names.Insert(0, "Zed");                  // O(n): shifts every element right
+names.RemoveAt(names.Count - 1);         // O(1) at the end, O(n) anywhere else
+bool has = names.Contains("Ada");        // O(n) linear scan!
+names.Sort();                            // O(n log n), in place
+int i = names.BinarySearch("Ada");       // O(log n), only on a sorted list</pre>
+    <div class="usewhen">
+      <div class="yes"><b>Use when</b><ul><li>An ordered sequence you mostly append to and iterate over</li><li>You need index access</li><li>Small collections (under ~20 items), where a linear scan is often faster than hashing</li></ul></div>
+      <div class="no"><b>Avoid when</b><ul><li>Frequent <code>Contains</code> / find-by-id on large lists → use Dictionary or HashSet</li><li>Frequent insert/remove at the front → use Queue or LinkedList</li></ul></div>
+    </div>
+    <h3>Arrays, <code>Span&lt;T&gt;</code> and <code>CollectionsMarshal</code></h3>
+    <ul>
+      <li><b><code>T[]</code></b>: fixed size, the lowest overhead, and the fastest to iterate. Good for fixed-size buffers and hot paths.</li>
+      <li><b><code>Span&lt;T&gt;</code> / <code>ReadOnlySpan&lt;T&gt;</code></b>: a slice over an array, the stack, or native memory, with <b>no copying</b>. Use it for parsing and high-performance code.</li>
+      <li><b><code>CollectionsMarshal.AsSpan(list)</code></b>: gives you the List's internal array as a Span for fast loops. Don't add to the list while you hold the Span.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4. HASHING ============ -->
+  <section id="hash">
+    <h2>4. How hashing works 🔑</h2>
+    <p class="lead">Dictionary and HashSet are both <b>hash tables</b>. A key's hash code picks a <b>bucket</b>, so a lookup jumps straight there instead of scanning everything.</p>
+    <figure class="fig">
+      <svg viewBox="0 0 700 150" width="100%" role="img" aria-label="Hash lookup pipeline: key, GetHashCode, modulo bucket count, bucket, Equals check">
+        <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/></marker></defs>
+        <g font-size="12">
+          <rect x="0" y="40" width="110" height="54" rx="10" fill="#ede9fe" stroke="#7c3aed"/><text x="55" y="63" text-anchor="middle" font-weight="700" style="fill:#1e293b">key</text><text x="55" y="80" text-anchor="middle" style="fill:#475569">"apple"</text>
+          <rect x="145" y="40" width="130" height="54" rx="10" fill="#e0f2fe" stroke="#0284c7"/><text x="210" y="63" text-anchor="middle" font-weight="700" style="fill:#1e293b">GetHashCode()</text><text x="210" y="80" text-anchor="middle" style="fill:#475569">→ 93029210</text>
+          <rect x="310" y="40" width="130" height="54" rx="10" fill="#fef3c7" stroke="#d97706"/><text x="375" y="63" text-anchor="middle" font-weight="700" style="fill:#1e293b">% bucketCount</text><text x="375" y="80" text-anchor="middle" style="fill:#475569">93029210 % 7 = 1</text>
+          <rect x="475" y="40" width="95" height="54" rx="10" fill="#dcfce7" stroke="#16a34a"/><text x="522" y="63" text-anchor="middle" font-weight="700" style="fill:#1e293b">bucket[1]</text><text x="522" y="80" text-anchor="middle" style="fill:#475569">jump there</text>
+          <rect x="600" y="40" width="100" height="54" rx="10" fill="#16a34a"/><text x="650" y="63" text-anchor="middle" font-weight="700" style="fill:#fff">Equals()</text><text x="650" y="80" text-anchor="middle" style="fill:#fff">confirm match</text>
+        </g>
+        <g stroke="#7c3aed" stroke-width="2" marker-end="url(#a1)"><path d="M110 67 H143"/><path d="M275 67 H308"/><path d="M440 67 H473"/><path d="M570 67 H598"/></g>
+        <text x="0" y="130" font-size="11.5" style="fill:#64748b">Two different keys can land in the same bucket (a collision). Equals() decides which entry is the real match.</text>
+      </svg>
+    </figure>
+
+    <h3>Try it: a live hash table with 7 buckets</h3>
+    <div class="demo">
+      <div class="row">
+        <input id="hk" placeholder="type a key, e.g. apple" maxlength="14">
+        <button id="h-add">Add</button>
+        <button class="sec" id="h-find">Find</button>
+        <button class="sec" id="h-fill">Add sample keys</button>
+        <button class="sec" id="h-reset">Reset</button>
+      </div>
+      <div class="calc" id="h-calc">hash(key) % 7 → bucket</div>
+      <div class="buckets" id="h-buckets"></div>
+      <div class="stats"><span>Entries: <b id="h-n">0</b></span><span>Buckets: <b id="h-b">7</b></span><span>Load factor: <b id="h-lf">0.00</b></span><span>Collisions: <b id="h-c">0</b></span><span><span class="pill p-ok">no collision</span> <span class="pill p-warn">collided, chained</span></span></div>
+    </div>
+    <p class="muted" style="margin-top:8px">The demo uses a simple <code>h = h*31 + char</code> hash. Real .NET string hashing is <b>randomized per process</b> to block hash-flooding attacks, so never persist <code>string.GetHashCode()</code> values or rely on them across runs.</p>
+
+    <h3>What happens inside .NET's Dictionary</h3>
+    <ul>
+      <li>It holds <b>two arrays</b>: <code>buckets[]</code> (ints pointing into entries) and <code>entries[]</code> (hashCode, next, key, value). Collisions are chained through the <code>next</code> index, with <b>no linked-list objects</b>, which keeps it cache-friendly and allocation-free.</li>
+      <li>When <code>entries</code> is full, it <b>resizes</b> to a prime number about 2× larger and rehashes everything, which is O(n). Pass a capacity to the constructor to avoid this when you know the size.</li>
+      <li>Lookup cost = compute the hash + jump to the bucket + walk a short chain calling <code>Equals</code>. On average that's O(1).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5. DICTIONARY ============ -->
+  <section id="dict">
+    <h2>5. <code>Dictionary&lt;TKey, TValue&gt;</code></h2>
+    <p class="lead">Fast key → value lookup. This is the workhorse for caches, indexes, grouping and counting.</p>
+<pre class="hl">var users = new Dictionary&lt;int, User&gt;();
+users[42] = ada;                              // add or overwrite
+users.Add(42, bob);                           // throws ArgumentException: key already exists
+bool added = users.TryAdd(42, bob);           // false, no exception
+
+// ✅ One lookup
+if (users.TryGetValue(42, out var u)) Console.WriteLine(u.Name);
+
+// ❌ Two lookups (ContainsKey + indexer)
+if (users.ContainsKey(42)) Console.WriteLine(users[42].Name);
+
+var x = users[99];                            // throws KeyNotFoundException
+var y = users.GetValueOrDefault(99);          // null / default instead
+
+// Case-insensitive keys: pass a comparer, don't call ToLower() on every key
+var headers = new Dictionary&lt;string, string&gt;(StringComparer.OrdinalIgnoreCase);
+
+foreach (var (id, user) in users) { ... }     // deconstruct KeyValuePair</pre>
+    <h3>Real-world example: an index instead of nested loops</h3>
+<pre class="hl">// ❌ O(n × m): for each order, scan all customers
+foreach (var o in orders)
+    o.Customer = customers.First(c =&gt; c.Id == o.CustomerId);
+
+// ✅ O(n + m): build a dictionary once, then O(1) lookups
+var byId = customers.ToDictionary(c =&gt; c.Id);
+foreach (var o in orders)
+    o.Customer = byId[o.CustomerId];
+// 10k orders × 10k customers: ~100M comparisons → ~20k operations</pre>
+    <h3>Counting and grouping</h3>
+<pre class="hl">var wordCount = new Dictionary&lt;string, int&gt;();
+foreach (var w in words)
+    wordCount[w] = wordCount.GetValueOrDefault(w) + 1;
+
+// Or with LINQ
+var counts = words.GroupBy(w =&gt; w).ToDictionary(g =&gt; g.Key, g =&gt; g.Count());
+
+// One key → many values: ILookup (read-only, never throws for a missing key)
+ILookup&lt;int, Order&gt; ordersByCustomer = orders.ToLookup(o =&gt; o.CustomerId);
+foreach (var o in ordersByCustomer[42]) { ... }   // empty sequence if none</pre>
+    <div class="usewhen">
+      <div class="yes"><b>Use when</b><ul><li>You look things up by a key (id, name, code)</li><li>In-memory caches, indexes, counting, de-duplication with extra data</li></ul></div>
+      <div class="no"><b>Avoid when</b><ul><li>You need ordering by key → SortedDictionary</li><li>Built once and read millions of times → FrozenDictionary</li><li>Written from multiple threads → ConcurrentDictionary</li></ul></div>
+    </div>
+    <div class="callout warn"><b>Order is not guaranteed.</b> Today, entries often come back in insertion order if you never remove anything, but that's an implementation detail. Don't write code or tests that depend on it.</div>
+  </section>
+
+  <!-- ============ 6. HASHSET ============ -->
+  <section id="hashset">
+    <h2>6. <code>HashSet&lt;T&gt;</code></h2>
+    <p class="lead">A dictionary with only keys. It stores unique items and answers <code>Contains</code> in O(1).</p>
+    <div class="two">
+<pre class="hl">var seen = new HashSet&lt;string&gt;();
+bool isNew = seen.Add("a");    // true
+isNew = seen.Add("a");         // false: already there, no exception
+
+// De-duplicate while streaming
+foreach (var evt in events)
+    if (seen.Add(evt.Id)) Process(evt);
+
+// Fast membership check vs a list
+var blocked = new HashSet&lt;int&gt;(blockedIds);
+var allowed = users.Where(u =&gt; !blocked.Contains(u.Id));</pre>
+      <div>
+        <p><b>Set operations</b> (these modify the set in place):</p>
+        <table>
+          <tr><th>Method</th><th>Result</th></tr>
+          <tr><td><code>a.UnionWith(b)</code></td><td>Everything in a <b>or</b> b</td></tr>
+          <tr><td><code>a.IntersectWith(b)</code></td><td>Only items in <b>both</b></td></tr>
+          <tr><td><code>a.ExceptWith(b)</code></td><td>Items in a but <b>not</b> b</td></tr>
+          <tr><td><code>a.SymmetricExceptWith(b)</code></td><td>In exactly one of them</td></tr>
+          <tr><td><code>a.IsSubsetOf(b)</code>, <code>Overlaps(b)</code></td><td>Comparisons that return bool</td></tr>
+        </table>
+      </div>
+    </div>
+    <div class="callout"><b>Example:</b> "Which permissions were added or removed?" → <code>added = new HashSet&lt;string&gt;(newPerms); added.ExceptWith(oldPerms);</code>. LINQ <code>Except</code>, <code>Intersect</code> and <code>Distinct</code> use a HashSet internally too.</div>
+  </section>
+
+  <!-- ============ 7. KEYS ============ -->
+  <section id="keys">
+    <h2>7. Custom keys: <code>Equals</code> &amp; <code>GetHashCode</code></h2>
+    <p class="lead">Using your own type as a Dictionary or HashSet key? It has to follow the hashing contract, or lookups silently fail.</p>
+    <div class="callout bad"><b>The contract:</b>
+      <ol>
+        <li>If <code>a.Equals(b)</code>, then <code>a.GetHashCode() == b.GetHashCode()</code>. The reverse isn't required, because collisions are allowed.</li>
+        <li>The hash code must <b>not change while the object is in the collection</b>. Never mutate a key's fields after adding it.</li>
+        <li>By default, classes use <b>reference equality</b>. Two <code>new Point(1,2)</code> objects are different keys.</li>
+      </ol>
+    </div>
+<pre class="hl">// ✅ Easiest: a record (or record struct) gets value equality + GetHashCode for free
+public readonly record struct OrderKey(int CustomerId, DateOnly Day);
+var daily = new Dictionary&lt;OrderKey, decimal&gt;();
+daily[new OrderKey(42, today)] = 99.5m;
+
+// ✅ Or by hand for a class
+public sealed class Sku : IEquatable&lt;Sku&gt;
+{
+    public string Code { get; }      // immutable!
+    public int Size { get; }
+    public bool Equals(Sku? o) =&gt; o is not null &amp;&amp; Code == o.Code &amp;&amp; Size == o.Size;
+    public override bool Equals(object? o) =&gt; Equals(o as Sku);
+    public override int GetHashCode() =&gt; HashCode.Combine(Code, Size);
+}
+
+// ✅ Or tuples for quick composite keys
+var grid = new Dictionary&lt;(int X, int Y), Cell&gt;();
+grid[(3, 4)] = cell;
+
+// ❌ Mutating a key after insertion: the entry is now in the "wrong" bucket
+var k = new MutableKey { Id = 1 };
+set.Add(k);
+k.Id = 2;
+set.Contains(k);   // false! (very likely)</pre>
+    <p>Implementing <code>IEquatable&lt;T&gt;</code> on a <b>struct</b> key avoids boxing on every comparison. You can also pass a custom <code>IEqualityComparer&lt;T&gt;</code> to the constructor, for example a comparer on just the <code>Id</code> field.</p>
+  </section>
+
+  <!-- ============ 8. QUEUE / STACK / PQ ============ -->
+  <section id="qs">
+    <h2>8. <code>Queue&lt;T&gt;</code>, <code>Stack&lt;T&gt;</code>, <code>PriorityQueue&lt;E,P&gt;</code></h2>
+    <figure class="fig">
+      <svg viewBox="0 0 700 170" width="100%" role="img" aria-label="Queue first in first out, stack last in first out, priority queue lowest priority first">
+        <defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>
+        <g font-size="12">
+          <text x="0" y="20" font-weight="700">Queue (FIFO)</text>
+          <g transform="translate(0,30)"><rect x="40" width="40" height="30" rx="5" fill="#0284c7"/><rect x="84" width="40" height="30" rx="5" fill="#0284c7"/><rect x="128" width="40" height="30" rx="5" fill="#0284c7"/>
+            <text x="60" y="20" text-anchor="middle" style="fill:#fff">A</text><text x="104" y="20" text-anchor="middle" style="fill:#fff">B</text><text x="148" y="20" text-anchor="middle" style="fill:#fff">C</text>
+            <path d="M210 15 H172" stroke="#64748b" stroke-width="2" marker-end="url(#a2)"/><text x="214" y="19" font-size="11">Enqueue</text>
+            <path d="M38 15 H2" stroke="#64748b" stroke-width="2" marker-end="url(#a2)"/><text x="0" y="50" font-size="11">Dequeue → A</text></g>
+          <text x="280" y="20" font-weight="700">Stack (LIFO)</text>
+          <g transform="translate(300,30)"><rect y="88" width="60" height="26" rx="5" fill="#7c3aed"/><rect y="58" width="60" height="26" rx="5" fill="#7c3aed"/><rect y="28" width="60" height="26" rx="5" fill="#7c3aed"/>
+            <text x="30" y="106" text-anchor="middle" style="fill:#fff">A</text><text x="30" y="76" text-anchor="middle" style="fill:#fff">B</text><text x="30" y="46" text-anchor="middle" style="fill:#fff">C</text>
+            <text x="70" y="45" font-size="11">← Push / Pop → C</text></g>
+          <text x="470" y="20" font-weight="700">PriorityQueue (min-heap)</text>
+          <g transform="translate(470,30)" font-size="11">
+            <line x1="100" y1="20" x2="55" y2="60" stroke="#64748b"/><line x1="100" y1="20" x2="145" y2="60" stroke="#64748b"/><line x1="55" y1="60" x2="30" y2="100" stroke="#64748b"/>
+            <circle cx="100" cy="20" r="18" fill="#16a34a"/><text x="100" y="24" text-anchor="middle" style="fill:#fff">P1</text>
+            <circle cx="55" cy="60" r="18" fill="#d97706"/><text x="55" y="64" text-anchor="middle" style="fill:#fff">P3</text>
+            <circle cx="145" cy="60" r="18" fill="#d97706"/><text x="145" y="64" text-anchor="middle" style="fill:#fff">P5</text>
+            <circle cx="30" cy="100" r="18" fill="#dc2626"/><text x="30" y="104" text-anchor="middle" style="fill:#fff">P8</text>
+            <text x="125" y="24">← Dequeue = smallest</text></g>
+        </g>
+      </svg>
+    </figure>
+<pre class="hl">// Queue: process in arrival order (BFS, work items, message buffering)
+var q = new Queue&lt;Job&gt;();
+q.Enqueue(job1); q.Enqueue(job2);
+while (q.TryDequeue(out var job)) Run(job);
+
+// Stack: most recent first (undo, DFS, expression parsing, matching brackets)
+var undo = new Stack&lt;Command&gt;();
+undo.Push(cmd);
+if (undo.TryPop(out var last)) last.Undo();
+
+// PriorityQueue (.NET 6+): lowest priority value comes out first
+var pq = new PriorityQueue&lt;string, int&gt;();
+pq.Enqueue("low",  10);
+pq.Enqueue("urgent", 1);
+pq.Dequeue();   // "urgent"
+// Max-heap: pass a reversed comparer: new PriorityQueue&lt;string,int&gt;(Comparer&lt;int&gt;.Create((a, b) =&gt; b.CompareTo(a)))</pre>
+    <div class="callout warn"><b>PriorityQueue gotchas:</b> it isn't stable (equal priorities come out in any order), you can't change an item's priority in place, and enumerating it is <b>not</b> in priority order. It's great for Dijkstra, top-K problems, and schedulers.</div>
+  </section>
+
+  <!-- ============ 9. LINKED ============ -->
+  <section id="linked">
+    <h2>9. <code>LinkedList&lt;T&gt;</code></h2>
+    <p class="lead">A doubly linked list. Insert and remove are O(1) <b>if you already hold the node</b>.</p>
+<pre class="hl">var lru = new LinkedList&lt;int&gt;();
+LinkedListNode&lt;int&gt; node = lru.AddFirst(5);
+lru.Remove(node);           // O(1) with the node
+lru.AddFirst(node);         // move to front</pre>
+    <div class="usewhen">
+      <div class="yes"><b>Use when</b><ul><li>Building an <b>LRU cache</b>: a Dictionary&lt;key, LinkedListNode&gt; for O(1) lookup plus a LinkedList for O(1) "move to front"</li><li>Frequent insert/remove in the middle while you're already positioned there</li></ul></div>
+      <div class="no"><b>Avoid when</b><ul><li>Almost always otherwise. Each node is a separate heap object, so it's cache-unfriendly, and in practice <code>List&lt;T&gt;</code> often beats it even for middle inserts on small sizes.</li></ul></div>
+    </div>
+  </section>
+
+  <!-- ============ 10. SORTED ============ -->
+  <section id="sorted">
+    <h2>10. Sorted collections</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th><code>SortedDictionary&lt;K,V&gt;</code></th><th><code>SortedList&lt;K,V&gt;</code></th><th><code>SortedSet&lt;T&gt;</code></th></tr>
+      <tr><td>Structure</td><td>Red-black tree</td><td>Two sorted arrays</td><td>Red-black tree</td></tr>
+      <tr><td>Insert / remove</td><td class="olog">O(log n)</td><td class="on">O(n)</td><td class="olog">O(log n)</td></tr>
+      <tr><td>Memory</td><td>Higher (node objects)</td><td><b>Lowest</b></td><td>Higher</td></tr>
+      <tr><td>Index access</td><td>❌</td><td>✅ <code>Keys[i]</code>, <code>Values[i]</code></td><td>❌ (but has <code>Min</code>, <code>Max</code>, <code>GetViewBetween</code>)</td></tr>
+      <tr><td>Best for</td><td>Lots of inserts in random order</td><td>Loaded mostly sorted, read-heavy</td><td>Unique sorted items, range queries</td></tr>
+    </table></div>
+<pre class="hl">// Leaderboard: keep scores sorted as they arrive
+var board = new SortedDictionary&lt;int, string&gt;(Comparer&lt;int&gt;.Create((a, b) =&gt; b.CompareTo(a))); // descending
+board[980] = "Ada"; board[1200] = "Linus";
+var top = board.First();     // (1200, "Linus")
+
+// Range query: all timestamps in a window
+var times = new SortedSet&lt;DateTime&gt;(events);
+var lastHour = times.GetViewBetween(now.AddHours(-1), now);</pre>
+    <div class="callout"><b>Sort once vs keep sorted:</b> if you only need a sorted result once, a <code>List</code> plus <code>.Sort()</code> or <code>OrderBy</code> is cheaper. Use Sorted* when items keep arriving and you need them in order at all times.</div>
+  </section>
+
+  <!-- ============ 11. CONCURRENT ============ -->
+  <section id="concurrent">
+    <h2>11. Concurrent collections (<code>System.Collections.Concurrent</code>)</h2>
+    <p class="lead">Standard collections are <b>not thread-safe for writes</b>. Concurrent reads with no writers are fine. Once multiple threads add or remove, use these or a lock.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Type</th><th>Use for</th><th>Notes</th></tr>
+      <tr><td><code>ConcurrentDictionary&lt;K,V&gt;</code></td><td>Shared caches, counters across threads</td><td>Fine-grained locking; reads are lock-free. Use the atomic <code>GetOrAdd</code>, <code>AddOrUpdate</code>, <code>TryRemove</code>.</td></tr>
+      <tr><td><code>ConcurrentQueue&lt;T&gt;</code></td><td>Lock-free FIFO between threads</td><td><code>TryDequeue</code>; there's no blocking wait</td></tr>
+      <tr><td><code>ConcurrentStack&lt;T&gt;</code></td><td>Lock-free LIFO</td><td><code>TryPop</code>, <code>PushRange</code></td></tr>
+      <tr><td><code>ConcurrentBag&lt;T&gt;</code></td><td>Unordered items where the same thread adds and takes</td><td>Per-thread lists; niche, often slower than people expect</td></tr>
+      <tr><td><code>BlockingCollection&lt;T&gt;</code></td><td>Producer/consumer with blocking and bounded capacity</td><td>Older and blocks threads. Prefer Channels in async code.</td></tr>
+      <tr><td><code>Channel&lt;T&gt;</code> (System.Threading.Channels)</td><td><b>Async</b> producer/consumer with back-pressure</td><td><code>await writer.WriteAsync</code>, <code>await foreach (var x in reader.ReadAllAsync())</code></td></tr>
+    </table></div>
+<pre class="hl">var cache = new ConcurrentDictionary&lt;string, Lazy&lt;Config&gt;&gt;();
+
+// GetOrAdd's factory CAN run more than once under a race (only one result is stored).
+// Wrap expensive or side-effecting work in Lazy&lt;T&gt; so it runs once:
+var cfg = cache.GetOrAdd(tenant, t =&gt; new Lazy&lt;Config&gt;(() =&gt; LoadConfig(t))).Value;
+
+// Atomic counter update
+hits.AddOrUpdate(url, 1, (_, old) =&gt; old + 1);
+
+// ❌ NOT atomic: check-then-act race
+if (!dict.ContainsKey(k)) dict[k] = Create();</pre>
+    <div class="callout warn"><b>Common mistake:</b> wrapping <code>List&lt;T&gt;</code> in <code>lock</code> is fine for low contention. Don't reach for concurrent collections by default, because they cost more per operation. Also, <code>.Count</code> and enumeration on a concurrent collection are only a moment-in-time snapshot.</div>
+  </section>
+
+  <!-- ============ 12. IMMUTABLE / FROZEN ============ -->
+  <section id="immutable">
+    <h2>12. Read-only, Immutable &amp; Frozen</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Kind</th><th>Can it change?</th><th>Use for</th></tr>
+      <tr><td><code>IReadOnlyList&lt;T&gt;</code> / <code>AsReadOnly()</code></td><td>Callers can't change it, but the <b>owner still can</b>, and callers see the change</td><td>Exposing internal state safely from an API</td></tr>
+      <tr><td><code>ImmutableList&lt;T&gt;</code>, <code>ImmutableDictionary</code></td><td>Never. "Changes" return a <b>new</b> collection that shares structure.</td><td>Thread-safe snapshots, functional and state-management code</td></tr>
+      <tr><td><code>ImmutableArray&lt;T&gt;</code></td><td>Never. A struct over an array; any change copies the whole thing.</td><td>Read-heavy data that rarely changes; faster to read than ImmutableList</td></tr>
+      <tr><td><code>FrozenDictionary</code> / <code>FrozenSet</code> (.NET 8+)</td><td>Never. Slower to create, <b>fastest possible reads</b>.</td><td>Lookup tables built once at startup: config, feature flags, country codes, routing</td></tr>
+    </table></div>
+<pre class="hl">using System.Collections.Frozen;
+static readonly FrozenDictionary&lt;string, Currency&gt; Currencies =
+    LoadCurrencies().ToFrozenDictionary(c =&gt; c.Code, StringComparer.OrdinalIgnoreCase);
+
+var v1 = ImmutableList.Create(1, 2, 3);
+var v2 = v1.Add(4);           // v1 is still [1,2,3]; v2 is [1,2,3,4]</pre>
+    <div class="callout"><b>Note:</b> <code>ImmutableList&lt;T&gt;</code> is an AVL tree, so its indexer is O(log n), not O(1). Don't use it as a "faster List".</div>
+  </section>
+
+  <!-- ============ 13. INTERFACES ============ -->
+  <section id="interfaces">
+    <h2>13. Interfaces: what to accept and return</h2>
+    <figure class="fig">
+      <svg viewBox="0 0 700 200" width="100%" role="img" aria-label="Collection interface hierarchy">
+        <defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/></marker></defs>
+        <g font-size="12" text-anchor="middle">
+          <rect x="275" y="5" width="150" height="30" rx="7" fill="#7c3aed"/><text x="350" y="25" style="fill:#fff" font-weight="700">IEnumerable&lt;T&gt;</text>
+          <rect x="95" y="75" width="170" height="30" rx="7" fill="#0284c7"/><text x="180" y="95" style="fill:#fff">IReadOnlyCollection&lt;T&gt;</text>
+          <rect x="435" y="75" width="150" height="30" rx="7" fill="#0284c7"/><text x="510" y="95" style="fill:#fff">ICollection&lt;T&gt;</text>
+          <rect x="10" y="150" width="150" height="30" rx="7" fill="#16a34a"/><text x="85" y="170" style="fill:#fff">IReadOnlyList&lt;T&gt;</text>
+          <rect x="170" y="150" width="190" height="30" rx="7" fill="#16a34a"/><text x="265" y="170" style="fill:#fff">IReadOnlyDictionary&lt;K,V&gt;</text>
+          <rect x="400" y="150" width="90" height="30" rx="7" fill="#d97706"/><text x="445" y="170" style="fill:#fff">IList&lt;T&gt;</text>
+          <rect x="500" y="150" width="120" height="30" rx="7" fill="#d97706"/><text x="560" y="170" style="fill:#fff">IDictionary&lt;K,V&gt;</text>
+          <rect x="630" y="150" width="70" height="30" rx="7" fill="#d97706"/><text x="665" y="170" style="fill:#fff">ISet&lt;T&gt;</text>
+        </g>
+        <g stroke="#94a3b8" stroke-width="1.5" fill="none" marker-end="url(#a3)">
+          <path d="M180 75 L330 37"/><path d="M510 75 L370 37"/>
+          <path d="M85 150 L160 107"/><path d="M265 150 L200 107"/>
+          <path d="M445 150 L490 107"/><path d="M560 150 L520 107"/><path d="M665 150 L560 107"/>
+        </g>
+        <text x="0" y="198" font-size="11" style="fill:#64748b">Arrows point to the base interface. Green = read-only views · Orange = mutable</text>
+      </svg>
+    </figure>
+    <div class="two">
+      <div class="callout ok" style="margin:0"><b>Parameters: accept the most general type you need</b>
+        <ul><li>Just iterating once → <code>IEnumerable&lt;T&gt;</code></li><li>Need Count or index → <code>IReadOnlyList&lt;T&gt;</code></li><li>Need lookups → <code>IReadOnlyDictionary&lt;K,V&gt;</code></li></ul></div>
+      <div class="callout ok" style="margin:0"><b>Return values: return a specific, read-only type</b>
+        <ul><li><code>IReadOnlyList&lt;T&gt;</code> / <code>IReadOnlyCollection&lt;T&gt;</code> for materialized data</li><li><code>IEnumerable&lt;T&gt;</code> only for lazy or streaming results</li><li>Never return a mutable internal <code>List&lt;T&gt;</code> field directly</li></ul></div>
+    </div>
+    <div class="callout bad"><b>Multiple enumeration trap:</b> an <code>IEnumerable&lt;T&gt;</code> can be a lazy LINQ query or a database query. Calling <code>.Count()</code> and then <code>foreach</code> runs it <b>twice</b>. Materialize it once with <code>.ToList()</code> when you need to read it more than once.</div>
+  </section>
+
+  <!-- ============ 14. LEGACY ============ -->
+  <section id="legacy">
+    <h2>14. Non-generic legacy: <code>ArrayList</code>, <code>Hashtable</code></h2>
+    <div class="tablewrap"><table>
+      <tr><th>Legacy (System.Collections)</th><th>Modern replacement</th><th>Why the legacy type is bad</th></tr>
+      <tr><td><code>ArrayList</code></td><td><code>List&lt;T&gt;</code></td><td>Stores <code>object</code>: <b>boxing</b> for value types, casts everywhere, no compile-time type safety</td></tr>
+      <tr><td><code>Hashtable</code></td><td><code>Dictionary&lt;K,V&gt;</code></td><td>Same boxing and casting issues. It's safe for one writer with many readers, but that rarely matters now.</td></tr>
+      <tr><td><code>Queue</code> / <code>Stack</code> (non-generic)</td><td><code>Queue&lt;T&gt;</code> / <code>Stack&lt;T&gt;</code></td><td>Same issues</td></tr>
+    </table></div>
+    <p><b>Interview angle:</b> "Dictionary vs Hashtable?" Generic vs object-based, no boxing, type safety, faster, and a missing key throws <code>KeyNotFoundException</code> where Hashtable returns null. Hashtable allows multiple readers alongside one writer. Neither is fully thread-safe for multiple writers, so use <code>ConcurrentDictionary</code> for that.</p>
+  </section>
+
+  <!-- ============ 15. PITFALLS ============ -->
+  <section id="pitfalls">
+    <h2>15. Pitfalls cheat sheet</h2>
+    <div class="tablewrap"><table>
+      <tr><th>❌ Don't</th><th>✅ Do</th><th>Why</th></tr>
+      <tr><td><code>list.Contains(x)</code> inside a loop</td><td>Build a <code>HashSet</code> once</td><td>O(n²) → O(n)</td></tr>
+      <tr><td><code>ContainsKey</code> + indexer</td><td><code>TryGetValue</code></td><td>One hash lookup instead of two</td></tr>
+      <tr><td>Modifying a List while you <code>foreach</code> over it</td><td>Loop backwards with <code>for</code>, use <code>RemoveAll(pred)</code>, or iterate a copy</td><td>Throws <code>InvalidOperationException</code>. (Dictionary.Remove during enumeration is allowed since .NET Core 3.0.)</td></tr>
+      <tr><td><code>new List&lt;T&gt;()</code> filled with 1M items</td><td><code>new List&lt;T&gt;(1_000_000)</code></td><td>Avoids about 20 resize-and-copy cycles and garbage on the large-object heap</td></tr>
+      <tr><td>Mutable class as a dictionary key</td><td>A record or immutable key</td><td>The entry gets lost in the wrong bucket</td></tr>
+      <tr><td>Overriding <code>Equals</code> without <code>GetHashCode</code></td><td>Override both, or use a record</td><td>Equal objects land in different buckets</td></tr>
+      <tr><td><code>key.ToLower()</code> on every lookup</td><td><code>StringComparer.OrdinalIgnoreCase</code></td><td>Allocations, and culture bugs (the Turkish "I")</td></tr>
+      <tr><td>Sharing a <code>Dictionary</code> across threads with writes</td><td><code>ConcurrentDictionary</code> or a lock</td><td>Can corrupt internal state, including infinite loops</td></tr>
+      <tr><td>Returning a <code>List&lt;T&gt;</code> field from a property</td><td>Return <code>IReadOnlyList&lt;T&gt;</code></td><td>Callers can mutate your internal state</td></tr>
+      <tr><td><code>.Count()</code> (LINQ) on an <code>IEnumerable</code>, then iterating</td><td><code>.ToList()</code> once, then <code>.Count</code></td><td>Multiple enumeration, possibly re-running a query</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 16. Q&A ============ -->
+  <section id="qa">
+    <h2>16. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>How does a Dictionary achieve O(1) lookup?</summary>It computes <code>key.GetHashCode()</code> and takes it modulo the bucket count to get a bucket index, then walks the (usually very short) chain of entries in that bucket, comparing with <code>Equals</code>. Because the table resizes to keep chains short, lookups average O(1). The worst case is O(n), when every key collides.</details>
+    <details><summary>What happens if two keys have the same hash code?</summary>That's a collision. Both entries are stored in the same bucket, chained through a <code>next</code> index in .NET. A lookup walks the chain and uses <code>Equals</code> to find the exact key. Collisions are allowed. They only hurt performance if there are many of them.</details>
+    <details><summary>Why must you override GetHashCode when you override Equals?</summary>Hash collections first use the hash code to find the bucket, and only then call <code>Equals</code>. If two "equal" objects have different hash codes, they go to different buckets, so the second <code>Contains</code> or lookup never finds the first, and duplicates get into the set.</details>
+    <details><summary>List vs LinkedList: when would you use a LinkedList?</summary>Rarely. A List is contiguous and cache-friendly, with O(1) index access. A LinkedList only wins when you hold node references and do many O(1) inserts or removes in the middle. The classic case is an LRU cache (Dictionary of nodes plus a LinkedList for recency).</details>
+    <details><summary>SortedDictionary vs SortedList?</summary>Both keep keys sorted. SortedDictionary is a red-black tree with O(log n) inserts, better for random-order inserts. SortedList uses arrays, with O(n) inserts, less memory, and index access. It's better when data arrives already sorted or the collection is mostly read.</details>
+    <details><summary>Is Dictionary thread-safe?</summary>Multiple concurrent readers with <b>no writers</b> are safe. Any concurrent write is unsafe and can corrupt the internal arrays, with infinite loops seen in production. Use <code>ConcurrentDictionary</code>, a lock, or an immutable or frozen dictionary that you swap atomically.</details>
+    <details><summary>ConcurrentDictionary.GetOrAdd: what's the catch?</summary>The value factory isn't guaranteed to run only once. Under contention, several threads can run it, and only one result gets stored. For expensive or side-effecting factories, store <code>Lazy&lt;T&gt;</code> values so the work happens exactly once.</details>
+    <details><summary>IEnumerable vs IList vs IReadOnlyList as a return type?</summary><code>IEnumerable</code> means lazy, forward-only, and possibly a deferred query that will run again. <code>IList</code> is mutable. <code>IReadOnlyList</code> is materialized, has Count and an indexer, and can't be modified through that reference. For APIs that return materialized data, <code>IReadOnlyList&lt;T&gt;</code> is usually the best choice.</details>
+    <details><summary>How would you find duplicates in a list of 10 million IDs efficiently?</summary>Single pass with a <code>HashSet&lt;long&gt;</code> pre-sized to the expected count. <code>if (!seen.Add(id)) duplicates.Add(id);</code> is O(n) time and O(n) memory. If memory is tight, sort and compare neighbours instead, O(n log n). If the data is too big for memory, use external sorting or partition by hash, or run it in Spark.</details>
+    <details><summary>When would you use FrozenDictionary?</summary>For data built once and then read very frequently, like lookup tables loaded at startup (currencies, feature flags, routing tables). Creating it is slower because it analyses the keys to choose an optimal layout and hashing strategy, but reads are faster than a regular Dictionary. It's .NET 8+.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · .NET / C# · Generic collections deep dive</footer>
+
+<script>
+/* ---------- syntax highlight for pre.hl ---------- */
+document.querySelectorAll('pre.hl').forEach(pre => {
+  const KW = /\b(async|await|var|void|return|new|public|private|static|readonly|sealed|record|struct|using|foreach|while|if|in|out|bool|int|long|string|decimal|override|is|not|null|true|false|get)\b/g;
+  const TY = /\b(List|Dictionary|HashSet|Queue|Stack|PriorityQueue|LinkedList|LinkedListNode|SortedDictionary|SortedSet|ConcurrentDictionary|Lazy|ImmutableList|FrozenDictionary|ILookup|IEquatable|HashCode|StringComparer|Comparer|Console|DateTime|DateOnly)\b/g;
+  pre.innerHTML = pre.innerHTML.split('\n').map(line => {
+    const i = line.indexOf('//');
+    let code = i >= 0 ? line.slice(0, i) : line, cm = i >= 0 ? line.slice(i) : '';
+    code = code.replace(/("[^"]*")/g, '\u0001$1\u0002')
+               .replace(KW, '<span class="kw">$1</span>')
+               .replace(TY, '<span class="ty">$1</span>')
+               .replace(/\u0001/g, '<span class="st">').replace(/\u0002/g, '</span>');
+    return code + (cm ? '<span class="cm">' + cm + '</span>' : '');
+  }).join('\n');
+});
+
+/* ---------- collection picker ---------- */
+const T = {
+  start:   { q: 'What do you mainly need to do?', o: [['Look up values by a key', 'keyed'], ['Keep unique items / check membership', 'unique'], ['Process items in a specific order (FIFO, LIFO, priority)', 'order'], ['Just hold a sequence and iterate / index it', 'seq']] },
+  keyed:   { q: 'Will multiple threads write to it?', o: [['Yes', 'A:ConcurrentDictionary<K,V>|Use GetOrAdd / AddOrUpdate for atomic updates; wrap expensive factories in Lazy<T>.'], ['No', 'keyed2']] },
+  keyed2:  { q: 'How is it used?', o: [['Built once, then only read (lookup table)', 'A:FrozenDictionary<K,V>|.NET 8+: slowest to build, fastest reads. On older .NET, use a Dictionary exposed as IReadOnlyDictionary.'], ['Must iterate in key order', 'sortedk'], ['One key → many values', 'A:ILookup<K,V> via ToLookup()|Or Dictionary<K, List<V>> if you need to keep adding.'], ['Normal read/write', 'A:Dictionary<K,V>|Use TryGetValue, pre-size capacity, and pass a StringComparer for string keys.']] },
+  sortedk: { q: 'How does data arrive?', o: [['Random order, lots of inserts', 'A:SortedDictionary<K,V>|Red-black tree: O(log n) insert and lookup.'], ['Mostly sorted already / read-heavy / need index access', 'A:SortedList<K,V>|Arrays: less memory, index access, but O(n) inserts.']] },
+  unique:  { q: 'Do you need the items kept sorted (e.g. range queries, Min/Max)?', o: [['Yes', 'A:SortedSet<T>|O(log n) ops, plus Min, Max and GetViewBetween for ranges.'], ['No', 'unique2']] },
+  unique2: { q: 'Will it change after creation?', o: [['Built once, read many times', 'A:FrozenSet<T>|.NET 8+: fastest Contains for static data.'], ['Yes, it changes', 'A:HashSet<T>|O(1) Add and Contains; Add returns false for duplicates. Use UnionWith, IntersectWith and ExceptWith for set maths.']] },
+  order:   { q: 'Which order?', o: [['First in, first out', 'ordq'], ['Last in, first out (undo, DFS)', 'A:Stack<T>|Push, Pop, Peek and TryPop, all O(1).'], ['By priority (scheduler, Dijkstra, top-K)', 'A:PriorityQueue<TElement,TPriority>|.NET 6+ min-heap. Not stable; you can\'t update a priority in place.']] },
+  ordq:    { q: 'Producers and consumers on different threads / async?', o: [['Yes, async', 'A:Channel<T>|Bounded channels give back-pressure. Use await WriteAsync and ReadAllAsync.'], ['Yes, multi-threaded, no async', 'A:ConcurrentQueue<T>|Lock-free; use BlockingCollection<T> if consumers must block and wait.'], ['No, single thread', 'A:Queue<T>|Enqueue, Dequeue and TryDequeue, all O(1).']] },
+  seq:     { q: 'Does the size change?', o: [['No: fixed size, performance matters', 'A:T[] (array) or Span<T>|The lowest overhead. Span<T> lets you slice without copying.'], ['Yes', 'seq2']] },
+  seq2:    { q: 'Anything special?', o: [['Lots of inserts/removes in the middle while holding a position', 'A:LinkedList<T>|O(1) with a node reference. Rare. Benchmark against List first.'], ['Must never change once built / share safely across threads', 'A:ImmutableArray<T> or ImmutableList<T>|ImmutableArray reads fast; ImmutableList makes cheap modified copies.'], ['Nothing special', 'A:List<T>|The default. Pre-size it if you know the count; expose it as IReadOnlyList<T>.']] },
+};
+let trail = [];
+const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function pk(node) {
+  const qEl = document.getElementById('pk-q'), oEl = document.getElementById('pk-opts');
+  document.getElementById('pk-trail').textContent = trail.length ? trail.join('  ›  ') : 'Start here';
+  oEl.innerHTML = '';
+  if (node.startsWith('A:')) {
+    const [name, why] = node.slice(2).split('|');
+    qEl.innerHTML = '<div class="answer">✅ Use <code>' + esc(name) + '</code><div style="font-weight:400;margin-top:6px">' + esc(why) + '</div></div>';
+    const b = document.createElement('button'); b.className = 'sec'; b.textContent = '↺ Start over';
+    b.onclick = () => { trail = []; pk('start'); }; oEl.appendChild(b);
+    return;
+  }
+  const n = T[node]; qEl.textContent = n.q;
+  n.o.forEach(([label, next]) => {
+    const b = document.createElement('button'); b.textContent = label;
+    b.onclick = () => { trail.push(label); pk(next); }; oEl.appendChild(b);
+  });
+  if (trail.length) { const b = document.createElement('button'); b.className = 'sec'; b.textContent = '↺ Start over'; b.onclick = () => { trail = []; pk('start'); }; oEl.appendChild(b); }
+}
+pk('start');
+
+/* ---------- hash table demo ---------- */
+const NB = 7; let table, count, collisions;
+const $ = id => document.getElementById(id);
+function hash(s) { let h = 0; for (const ch of s) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return h; }
+function reset() { table = Array.from({ length: NB }, () => []); count = 0; collisions = 0; render(); $('h-calc').textContent = 'hash(key) % 7 → bucket'; }
+function render(hit = -1, found = null) {
+  const box = $('h-buckets'); box.innerHTML = '';
+  table.forEach((chain, i) => {
+    const row = document.createElement('div'); row.className = 'bucket';
+    row.innerHTML = '<div class="idx' + (i === hit ? ' hit' : '') + '">bucket ' + i + '</div>';
+    chain.forEach((e, k) => {
+      if (k > 0) row.insertAdjacentHTML('beforeend', '<span class="arrow">→</span>');
+      const s = document.createElement('span'); s.className = 'entry' + (k > 0 ? ' col' : '') + (e.key === found ? ' found' : '');
+      s.textContent = e.key; s.style.animation = e.fresh ? '' : 'none'; e.fresh = false; row.appendChild(s);
+    });
+    box.appendChild(row);
+  });
+  $('h-n').textContent = count; $('h-lf').textContent = (count / NB).toFixed(2); $('h-c').textContent = collisions;
+}
+function add(key) {
+  key = key.trim(); if (!key) return;
+  const h = hash(key), b = h % NB, chain = table[b];
+  if (chain.some(e => e.key === key)) { $('h-calc').textContent = `hash("${key}") = ${h} → ${h} % 7 = ${b} → key already exists (Add would throw; the indexer would overwrite)`; render(b, key); return; }
+  if (chain.length) collisions++;
+  chain.push({ key, fresh: true }); count++;
+  $('h-calc').textContent = `hash("${key}") = ${h} → ${h} % 7 = ${b}` + (chain.length > 1 ? `  ⚠ collision! chained after ${chain.length - 1} other entr${chain.length > 2 ? 'ies' : 'y'}` : '  ✓ empty bucket');
+  render(b);
+}
+function find(key) {
+  key = key.trim(); if (!key) return;
+  const h = hash(key), b = h % NB, chain = table[b];
+  const pos = chain.findIndex(e => e.key === key);
+  $('h-calc').textContent = `hash("${key}") = ${h} → bucket ${b} → ` + (pos >= 0 ? `found after ${pos + 1} Equals() check${pos ? 's' : ''} ✓` : `checked ${chain.length} entr${chain.length === 1 ? 'y' : 'ies'}, not found ✗`);
+  render(b, pos >= 0 ? key : null);
+}
+$('h-add').onclick = () => { add($('hk').value); $('hk').value = ''; $('hk').focus(); };
+$('h-find').onclick = () => find($('hk').value);
+$('hk').addEventListener('keydown', e => { if (e.key === 'Enter') $('h-add').click(); });
+$('h-reset').onclick = reset;
+$('h-fill').onclick = () => ['apple', 'banana', 'cherry', 'mango', 'kiwi', 'grape', 'lemon', 'peach', 'plum', 'fig'].forEach(add);
+reset();
+</script>
+</body>
+</html>

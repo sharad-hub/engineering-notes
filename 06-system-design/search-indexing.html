@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Search &amp; Indexing</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #ca8a04; --c-soft: #fef9c3; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #422006; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .qbox { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 10px 0; }
+  .qbox input[type=text] { flex: 1; min-width: 220px; font: inherit; font-size: 1rem; padding: 8px 12px; border: 2px solid var(--c); border-radius: 10px; background: var(--card); color: var(--text); }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+  .chips button { font: inherit; font-size: .8rem; border: 1px solid var(--border); background: var(--card); color: var(--text); border-radius: 999px; padding: 3px 10px; cursor: pointer; }
+  .opts { display: flex; gap: 14px; flex-wrap: wrap; font-size: .86rem; margin: 6px 0 10px; }
+  .toks { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+  .toks span { font: .8rem Consolas, monospace; border: 1px solid var(--border); border-radius: 6px; padding: 3px 7px; background: var(--card); }
+  .toks span.stop { text-decoration: line-through; opacity: .5; }
+  .toks span.term { border-color: var(--c); background: var(--c-soft); font-weight: 700; }
+  .toks span small { color: var(--muted); font-weight: 400; }
+  .hits { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+  .hit { border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; background: var(--card); }
+  .hit h4 { margin: 0 0 3px; display: flex; justify-content: space-between; gap: 10px; font-size: .95rem; }
+  .hit h4 small { font: 600 .8rem Consolas, monospace; color: var(--c); }
+  .hit p { margin: 0 0 5px; font-size: .86rem; color: var(--muted); }
+  .hit mark { background: var(--c-soft); color: var(--text); padding: 0 2px; border-radius: 3px; }
+  .contrib { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--bg); }
+  .contrib i { display: block; height: 100%; }
+  .legend { font-size: .76rem; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#ca8a04">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔎 Search &amp; indexing</h1>
+    <p>Part 13 of the System Design series. How full-text search engines work: text analysis, inverted indexes, BM25 relevance, hybrid keyword and vector search, how Elasticsearch / OpenSearch / Azure AI Search distribute an index over shards and replicas, and how to keep the index in sync with your database. With a live inverted-index and BM25 playground and a cluster sizing calculator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. Why a search engine</a>
+    <a href="#inverted">2. Analysis and the inverted index</a>
+    <a href="#play">3. Inverted index &amp; BM25 playground ▶</a>
+    <a href="#relevance">4. Relevance: from TF-IDF to learning to rank</a>
+    <a href="#hybrid">5. Hybrid and semantic search</a>
+    <a href="#dist">6. Distributed search architecture</a>
+    <a href="#sizing">7. Cluster sizing calculator ▶</a>
+    <a href="#sync">8. Keeping the index in sync</a>
+    <a href="#features">9. Features users expect</a>
+    <a href="#clouds">10. Azure, AWS &amp; database options</a>
+    <a href="#incidents">11. Real-world incidents</a>
+    <a href="#qa">12. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. Why a search engine</h2>
+    <p class="lead"><code>WHERE description LIKE '%running shoe%'</code> scans every row, can't use a B-tree index, misses "runners" and "shoes", can't tolerate typos and returns results in no useful order. Search engines exist to answer "which documents best match these words?" in milliseconds over billions of documents.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Need</th><th>Database</th><th>Search engine</th></tr>
+      <tr><td>Exact match, ranges, joins, transactions</td><td class="good">Built for it</td><td class="meh">Possible, not its job</td></tr>
+      <tr><td>Word matching with stemming, synonyms, typos</td><td class="meh">Basic full-text features</td><td class="good">Rich analysers per language</td></tr>
+      <tr><td>Relevance ranking</td><td class="bad">Little or none</td><td class="good">BM25, boosts, function scores, vectors, rerankers</td></tr>
+      <tr><td>Facets and counts on the fly</td><td class="meh">Expensive GROUP BYs</td><td class="good">Aggregations on columnar doc values</td></tr>
+      <tr><td>Source of truth</td><td class="good">Yes</td><td class="bad">No: near-real-time, rebuildable copy</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="inverted">
+    <h2>2. Analysis and the inverted index</h2>
+    <div class="two">
+      <div>
+        <h3>Analysis pipeline (index and query time)</h3>
+        <ol>
+          <li><b>Character filters</b>: strip HTML, normalise Unicode.</li>
+          <li><b>Tokenizer</b>: split into tokens (standard, whitespace, language-specific, n-gram).</li>
+          <li><b>Token filters</b>: lowercase, remove stop words, <b>stem</b> or lemmatise ("running" → "run"), synonyms, ASCII folding ("café" → "cafe").</li>
+        </ol>
+        <p>The same analyser must be applied to documents and queries, or "Running" won't find "running". Choose analysers per field and per language.</p>
+      </div>
+      <div>
+        <h3>Inverted index</h3>
+<pre>term      postings (doc id: term frequency @ positions)
+"run"     1: 3 @[0,4,9]   3: 1 @[2]   5: 2 @[3,7]   7: 1 @[5]
+"shoe"    1: 2 @[1,5]     3: 2 @[1,4] 5: 3 @[2,8,12]
+"trail"   1: 2 @[2,6]     4: 1 @[6]   5: 1 @[10]    8: 1 @[9]</pre>
+        <ul>
+          <li>Sorted term dictionary (an FST in Lucene) → postings lists, compressed, with positions for phrase queries.</li>
+          <li>Query = intersect / union postings lists, then score. Cost depends on the posting list lengths, not the corpus size.</li>
+          <li><b>Doc values</b>: a column store per field for sorting, facets and aggregations.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="callout info"><b>Lucene segments</b> (Elasticsearch, OpenSearch, Solr; Azure AI Search is also Lucene-based): new documents are buffered and written as small immutable segments on <b>refresh</b> (default every 1 s), which is why search is "near real time". Updates are delete + reinsert; background <b>merges</b> combine segments and purge deletes. A transaction log makes buffered writes durable.</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="play">
+    <h2>3. Inverted index &amp; BM25 playground ▶</h2>
+    <p class="lead">Eight product and article documents, indexed with a title and a body field. Type a query and watch it being analysed, looked up in the inverted index and ranked with BM25. Toggle the analysis options to see what each one buys you.</p>
+    <div class="qbox"><input type="text" id="sp-q" value="trail running shoes" aria-label="Search query"><select id="sp-op"><option value="or" selected>OR (any term)</option><option value="and">AND (all terms)</option></select></div>
+    <div class="chips" id="sp-chips"></div>
+    <div class="opts">
+      <label><input type="checkbox" id="sp-stem" checked> Stemming</label>
+      <label><input type="checkbox" id="sp-stop" checked> Stop words</label>
+      <label><input type="checkbox" id="sp-fuzzy"> Fuzzy (1 typo)</label>
+      <label><input type="checkbox" id="sp-syn"> Synonyms (sneaker ↔ shoe, boot ↔ shoe)</label>
+      <label>Title boost <select id="sp-boost"><option value="1">×1</option><option value="2" selected>×2</option><option value="4">×4</option></select></label>
+    </div>
+    <div class="toks" id="sp-toks"></div>
+    <div class="tablewrap"><table id="sp-post"></table></div>
+    <div class="hits" id="sp-hits"></div>
+    <p class="simnote">BM25 with k1 = 1.2, b = 0.75: score = Σ idf(t) · tf·(k1+1) / (tf + k1·(1 − b + b·len/avglen)), idf(t) = ln(1 + (N − df + 0.5)/(df + 0.5)). Title and body are scored separately and the title is multiplied by the boost. A small dictionary-plus-plural stemmer stands in for Snowball.</p>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="relevance">
+    <h2>4. Relevance: from TF-IDF to learning to rank</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>TF</b>: more occurrences of a term → more relevant, with diminishing returns (BM25 saturates via <i>k1</i>).</li>
+          <li><b>IDF</b>: rare terms matter more than common ones ("marathon" beats "for").</li>
+          <li><b>Length normalisation</b>: a match in a short title means more than in a long essay (<i>b</i>).</li>
+          <li><b>Field boosts</b>: title &gt; tags &gt; body. <b>Phrase and proximity</b> boosts for terms close together.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Business signals</b> via function scores: recency decay, popularity, stock, margin, personalisation.</li>
+          <li><b>Learning to rank</b>: retrieve top 100–1,000 with BM25, re-rank with a model trained on click and purchase logs (LambdaMART, cross-encoders).</li>
+          <li><b>Measure</b> offline with judged queries (NDCG@10, MRR, precision@k) and online with A/B tests (CTR, zero-result rate, time to click, conversion).</li>
+        </ul>
+      </div>
+    </div>
+<pre>GET products/_search
+{
+  "query": {
+    "function_score": {
+      "query": { "multi_match": { "query": "trail running shoes", "fields": ["title^2", "body"], "fuzziness": "AUTO" } },
+      "functions": [
+        { "gauss": { "published": { "origin": "now", "scale": "30d", "decay": 0.5 } } },
+        { "field_value_factor": { "field": "sales_30d", "modifier": "log1p", "factor": 0.2 } }
+      ],
+      "boost_mode": "multiply"
+    }
+  },
+  "aggs": { "brands": { "terms": { "field": "brand" } } },
+  "post_filter": { "term": { "in_stock": true } }
+}</pre>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="hybrid">
+    <h2>5. Hybrid and semantic search</h2>
+    <p class="lead">Keyword search is precise for names, codes and rare words but misses meaning ("cheap" vs "budget"). Vector search embeds queries and documents and finds nearest neighbours by meaning, but misses exact identifiers and is harder to explain. Production systems combine both.</p>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Vector index</b>: HNSW graph (fast, memory hungry) or IVF / product quantisation (compressed). Approximate: tune recall vs latency (<code>ef_search</code>, <code>k</code>, <code>num_candidates</code>).</li>
+          <li><b>Hybrid</b>: run BM25 and vector queries, merge with <b>Reciprocal Rank Fusion</b>: score = Σ 1/(60 + rank). No score normalisation needed.</li>
+          <li><b>Semantic reranker</b>: a cross-encoder re-scores the top 50 (Azure AI Search semantic ranker, Cohere / Elastic rerank).</li>
+        </ul>
+      </div>
+      <div>
+<pre><span class="kw">// Reciprocal Rank Fusion of two ranked lists</span>
+static Dictionary&lt;string, double&gt; Rrf(params IList&lt;string&gt;[] rankings) {
+    var score = new Dictionary&lt;string, double&gt;();
+    foreach (var list in rankings)
+        for (int i = 0; i &lt; list.Count; i++)
+            score[list[i]] = score.GetValueOrDefault(list[i]) + 1.0 / (60 + i + 1);
+    return score;
+}</pre>
+        <p>Filters (tenant, permissions, stock) must be applied <b>inside</b> the vector search (pre-filtering), or the top-k may contain nothing the user can see.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="dist">
+    <h2>6. Distributed search architecture</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li>An index is split into <b>primary shards</b> (each a Lucene index), each with <b>replicas</b> on other nodes for availability and read throughput.</li>
+          <li>Documents are routed to a shard by <code>hash(_routing or _id) % primaries</code>, so the primary count is fixed at creation (change it by split / shrink or reindex).</li>
+          <li><b>Query then fetch</b>: the coordinating node sends the query to one copy of every shard; each returns its top <i>from + size</i> IDs and scores; the coordinator merges, then fetches the winning documents.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Fan-out cost</b>: every query touches every shard, so the slowest shard sets the latency. More shards = more parallelism for big indexes, but higher tail latency and overhead for small ones.</li>
+          <li><b>Custom routing</b> (by tenant) lets a query hit one shard; watch for big tenants creating hot shards.</li>
+          <li><b>Deep pagination</b>: page 1,000 of 10 means every shard returns 10,000 hits. Use <code>search_after</code> with a sort key, or point-in-time; cap <code>from + size</code>.</li>
+          <li><b>Hot-warm-cold tiers</b> and index lifecycle management for logs and time series: daily indexes, rollover by size, delete by age.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="sizing">
+    <h2>7. Cluster sizing calculator ▶</h2>
+    <p class="lead">Size a cluster from data volume and query load, the way you would in an interview: shard count from target shard size, nodes from disk and from CPU, and what fan-out does to p99 latency.</p>
+    <div class="form">
+      <label><span>Documents <b id="cz-dv"></b></span><input type="range" id="cz-d" min="5" max="10" step="0.1" value="8"></label>
+      <label><span>Average document size <b id="cz-sv"></b></span><input type="range" id="cz-s" min="0.5" max="50" step="0.5" value="4"></label>
+      <label><span>Replicas per primary <b id="cz-rv"></b></span><input type="range" id="cz-r" min="0" max="3" step="1" value="1"></label>
+      <label><span>Target shard size <b id="cz-tv"></b></span><input type="range" id="cz-t" min="10" max="60" step="5" value="30"></label>
+      <label><span>Peak queries per second <b id="cz-qv"></b></span><input type="range" id="cz-q" min="10" max="20000" step="10" value="1000"></label>
+      <label><span>Median per-shard query time <b id="cz-lv"></b></span><input type="range" id="cz-l" min="2" max="100" step="1" value="10"></label>
+      <label><span>Node size</span><select id="cz-n"><option value="8,1000">8 vCPU, 1 TB SSD</option><option value="16,2000" selected>16 vCPU, 2 TB SSD</option><option value="32,4000">32 vCPU, 4 TB SSD</option></select></label>
+    </div>
+    <div class="kpis" id="cz-kpis"></div>
+    <div class="tablewrap"><table id="cz-fan"></table></div>
+    <div class="callout info" id="cz-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="sync">
+    <h2>8. Keeping the index in sync</h2>
+    <div class="two">
+      <div>
+        <h3>Don't dual-write</h3>
+        <p>Writing to the database and then to the search engine from the API means a crash between the two leaves them inconsistent forever, and concurrent updates can arrive out of order.</p>
+        <h3>Do: change data capture or outbox</h3>
+        <ol>
+          <li>DB commit (with an outbox row, or read from the change feed / CDC: Debezium, Cosmos DB change feed, DynamoDB Streams, SQL CDC).</li>
+          <li>Stream (Kafka / Event Hubs) partitioned by document ID, so updates to one document stay in order.</li>
+          <li>Indexer builds the search document (joins, denormalisation) and upserts it with <b>external versioning</b> (<code>version_type=external</code>) so a stale update is rejected.</li>
+        </ol>
+      </div>
+      <div>
+        <h3>Reindexing without downtime</h3>
+<pre><span class="kw"># 1. Create the new index with the new mapping / analysers</span>
+PUT products_v8  { "mappings": { ... } }
+<span class="kw"># 2. Backfill from the source of truth (or _reindex), while the
+#    indexer writes to both v7 and v8</span>
+<span class="kw"># 3. Verify counts and sample queries, then switch the alias atomically</span>
+POST _aliases { "actions": [
+  { "remove": { "index": "products_v7", "alias": "products" } },
+  { "add":    { "index": "products_v8", "alias": "products" } } ] }
+<span class="kw"># 4. Keep v7 for a quick rollback, then delete</span></pre>
+        <p>Applications always query the <b>alias</b>, never a concrete index. Azure AI Search has no aliases in every tier; use a new index plus a config switch in the app.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="features">
+    <h2>9. Features users expect</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Feature</th><th>How</th><th>Watch out for</th></tr>
+      <tr><td>Autocomplete</td><td>Edge n-gram field, completion suggester, or a dedicated prefix service (typeahead lesson)</td><td>Index size; must answer in &lt; 50 ms</td></tr>
+      <tr><td>Did you mean / typos</td><td>Fuzzy queries (edit distance 1–2), phonetic analysers, term suggesters</td><td>Fuzzy on short words matches noise; limit to length ≥ 4–5</td></tr>
+      <tr><td>Facets</td><td>Terms / range aggregations on keyword fields (doc values)</td><td>High-cardinality facets are memory heavy</td></tr>
+      <tr><td>Filters</td><td>Filter context (no scoring, cached bitsets) for tenant, permissions, category</td><td>Put security filters on <i>every</i> query, server-side</td></tr>
+      <tr><td>Synonyms</td><td>Query-time synonym graph filter, managed synonym sets</td><td>Index-time synonyms need a reindex to change</td></tr>
+      <tr><td>Highlighting</td><td>Return matched fragments with markup</td><td>Store offsets for large fields</td></tr>
+      <tr><td>Geo</td><td>geo_point, distance filters and sorting, geohash grids</td><td>See the proximity lesson</td></tr>
+      <tr><td>Multi-language</td><td>One field per language with its analyser, or language-detecting ingest</td><td>CJK needs special tokenizers</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="clouds">
+    <h2>10. Azure, AWS &amp; database options</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Option</th><th>Strengths</th><th>Consider when</th></tr>
+      <tr><td><b>Azure AI Search</b></td><td>Managed; indexers pull from SQL, Cosmos DB, Blob; AI enrichment skillsets; vector + hybrid + semantic ranker; scale by partitions and replicas</td><td>Azure apps, RAG, document search with little ops</td></tr>
+      <tr><td><b>Amazon OpenSearch Service / Serverless</b></td><td>Elasticsearch-compatible API, logs and search, k-NN vectors</td><td>AWS apps, log analytics, full control of mappings</td></tr>
+      <tr><td><b>Elastic Cloud</b> (on Azure / AWS)</td><td>Latest Elasticsearch features, ELSER, ES|QL, observability suite</td><td>Search-heavy products, advanced relevance</td></tr>
+      <tr><td><b>PostgreSQL full-text</b> (<code>tsvector</code>, GIN) + <code>pg_trgm</code> + pgvector</td><td>No extra system, transactional consistency</td><td>Modest scale, simple ranking, one less thing to sync</td></tr>
+      <tr><td><b>SQL Server / Azure SQL full-text</b></td><td>CONTAINS / FREETEXT in the same database</td><td>Existing SQL apps, internal tools</td></tr>
+      <tr><td><b>Cosmos DB</b> full-text and vector search</td><td>Search inside the operational store</td><td>Cosmos-based apps with moderate search needs</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="incidents">
+    <h2>11. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>Cluster master unstable, out of memory on cluster state</td><td>Dynamic mapping on user-provided JSON: 100,000+ fields ("mapping explosion")</td><td>Strict mappings, <code>flattened</code> type for arbitrary keys, field count limits</td></tr>
+      <tr><td>Search nodes ran out of heap during a crawler visit</td><td>Bot paginated to page 10,000 with from/size</td><td>Cap max result window, <code>search_after</code>, rate-limit bots</td></tr>
+      <tr><td>Thousands of tiny shards, slow cluster operations</td><td>Daily index per tenant with 5 primaries each</td><td>Target 10–50 GB shards, shared indexes with routing, ILM rollover by size</td></tr>
+      <tr><td>Customers saw other tenants' documents</td><td>Tenant filter added in the UI layer, not enforced in the query service</td><td>Server-side mandatory filters, filtered aliases or index per tenant for isolation</td></tr>
+      <tr><td>Search results stale for hours</td><td>Dual writes; failed search writes were logged and dropped</td><td>CDC / outbox pipeline with retries and a dead-letter queue; reconciliation counts</td></tr>
+      <tr><td>CPU pinned by a handful of queries</td><td>Leading-wildcard queries (<code>*phone</code>) and regex from an "advanced search" box</td><td>Disallow leading wildcards, use n-gram fields, query timeouts and circuit breakers</td></tr>
+      <tr><td>Split brain: two masters, divergent data</td><td>Old Elasticsearch with <code>minimum_master_nodes</code> misconfigured</td><td>Odd number of dedicated master-eligible nodes; modern versions manage quorum automatically</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="qa">
+    <h2>12. Interview Q&amp;A</h2>
+    <details><summary>What is an inverted index and why is it fast?</summary>A map from each term to the sorted list of documents (with frequencies and positions) that contain it. A query looks up a few terms and intersects or unions their posting lists, so the work depends on the length of those lists, not on the size of the corpus. Lists are compressed and skip lists let intersections jump ahead.</details>
+    <details><summary>Explain BM25.</summary>A ranking function summing, over query terms, IDF (rare terms weigh more) times a saturating term-frequency component normalised by document length relative to the average. k1 controls how quickly repeated terms stop adding score; b controls length normalisation. It's the default in Lucene-based engines because it's robust without tuning.</details>
+    <details><summary>How do you keep a search index consistent with the database?</summary>Treat the index as a derived view. Capture changes from the database (CDC / change feed or a transactional outbox), stream them partitioned by document ID, and upsert with external version numbers so out-of-order updates are rejected. Retries and a dead-letter queue for failures, periodic reconciliation of counts or checksums, and a full rebuild path (reindex into a new index, then switch the alias).</details>
+    <details><summary>How many shards should an index have?</summary>Size-driven: aim for roughly 10–50 GB per shard (search) and enough primaries that each node has work, plus growth headroom. Too many small shards waste heap and coordination and raise tail latency through fan-out; too few huge ones make recovery and rebalancing slow. For time-series data use rollover by size instead of guessing.</details>
+    <details><summary>Why does search latency get worse as you add shards?</summary>Each query fans out to every shard and waits for the slowest. With more shards the chance that at least one is slow (GC, merge, hot node) grows, so p99 rises even if the median per shard drops. Mitigations: fewer, larger shards, routing to a subset of shards, adaptive replica selection, timeouts with partial results.</details>
+    <details><summary>How would you add semantic search to an existing keyword search?</summary>Generate embeddings for documents (chunk long ones) at index time and store them in a vector field with an HNSW index. At query time embed the query, run keyword and vector retrieval in parallel with the same filters, merge with Reciprocal Rank Fusion, optionally rerank the top 50 with a cross-encoder. Evaluate with judged queries before and after (NDCG), and watch latency and cost of embedding calls.</details>
+    <details><summary>How do you implement multi-tenant search securely?</summary>Options: index per tenant (strong isolation, many indexes), shared index with a tenant field and routing by tenant (efficient), or a hybrid with big tenants on their own index. In all cases the query service, not the client, adds the tenant and permission filters to every query (or uses filtered aliases / security roles), and tests verify no cross-tenant leakage.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  /* ---------- 3. Inverted index & BM25 ---------- */
+  const DOCS = [
+    { id: 1, title: 'Running shoes for trail runners', body: 'Lightweight trail running shoes with a grippy sole for muddy runs.' },
+    { id: 2, title: 'Waterproof hiking boots', body: 'Leather hiking boots that stay dry on long hikes and wet trails.' },
+    { id: 3, title: 'Road running shoe', body: 'A cushioned shoe for road runners training for a marathon.' },
+    { id: 4, title: 'Trail camera', body: 'Motion-activated camera for wildlife on the trail. The battery runs for months.' },
+    { id: 5, title: 'How to choose running shoes', body: 'Guide: match the shoe to the surface. Trail shoes grip, road shoes cushion, and the wrong shoe hurts.' },
+    { id: 6, title: 'Kids sneakers', body: 'Durable sneakers for running and playing at school.' },
+    { id: 7, title: 'Marathon training plan', body: 'Sixteen weeks of running workouts for your first marathon.' },
+    { id: 8, title: 'Hiking socks', body: 'Merino socks that keep feet dry in boots on the trail.' }
+  ];
+  const STOP = new Set(['a', 'an', 'the', 'for', 'with', 'on', 'of', 'to', 'and', 'that', 'in', 'at', 'your', 'how', 'is', 'are', 'best', 'my']);
+  const LEMMA = { running: 'run', runs: 'run', runner: 'run', runners: 'run', ran: 'run', hiking: 'hike', hikes: 'hike', hiked: 'hike', training: 'train', trained: 'train', playing: 'play', activated: 'activate', workouts: 'workout', weeks: 'week', months: 'month', hurts: 'hurt', grippy: 'grip' };
+  const SYN = { sneaker: ['shoe'], shoe: ['sneaker', 'boot'], boot: ['shoe'] };
+  function stem(t) { if (LEMMA[t]) return LEMMA[t]; if (t.length > 3 && t.endsWith('ies')) return t.slice(0, -3) + 'y'; if (t.length > 3 && t.endsWith('s') && !t.endsWith('ss')) return t.slice(0, -1); return t; }
+  function analyze(text, o) {
+    return (text.toLowerCase().match(/[a-z0-9]+/g) || []).map((raw, pos) => {
+      if (o.stop && STOP.has(raw)) return { raw, pos, stop: true };
+      return { raw, pos, term: o.stem ? stem(raw) : raw };
+    });
+  }
+  function buildIndex(o) {
+    const idx = { title: {}, body: {} }, len = { title: {}, body: {} }, sum = { title: 0, body: 0 };
+    DOCS.forEach(d => ['title', 'body'].forEach(f => {
+      const toks = analyze(d[f], o).filter(t => !t.stop);
+      len[f][d.id] = toks.length; sum[f] += toks.length;
+      toks.forEach(t => { const p = idx[f][t.term] || (idx[f][t.term] = {}); (p[d.id] || (p[d.id] = [])).push(t.pos); });
+    }));
+    return { idx, len, avg: { title: sum.title / DOCS.length, body: sum.body / DOCS.length } };
+  }
+  function osa(a, b) {               // optimal string alignment distance (Damerau with adjacent transpositions)
+    const d = []; for (let i = 0; i <= a.length; i++) { d[i] = [i]; } for (let j = 0; j <= b.length; j++) d[0][j] = j;
+    for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) {
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+    return d[a.length][b.length];
+  }
+  const K1 = 1.2, B = 0.75;
+  function search(q, o) {
+    const I = buildIndex(o), N = DOCS.length, vocab = new Set([...Object.keys(I.idx.title), ...Object.keys(I.idx.body)]);
+    const qt = analyze(q, o);
+    const groups = [];                                   // one group per query term: [{term, why}]
+    qt.filter(t => !t.stop).forEach(t => {
+      const g = [{ term: t.term, why: t.raw !== t.term ? 'stem of “' + t.raw + '”' : 'as typed' }];
+      if (o.fuzzy && t.term.length >= 4) vocab.forEach(v => { if (v !== t.term && Math.abs(v.length - t.term.length) <= 1 && osa(v, t.term) === 1) g.push({ term: v, why: 'fuzzy: 1 edit from “' + t.term + '”' }); });
+      if (o.syn) (SYN[t.term] || []).forEach(s => { if (!g.some(x => x.term === s)) g.push({ term: s, why: 'synonym of “' + t.term + '”', w: 0.8 }); });
+      if (!groups.some(x => x[0].term === t.term)) groups.push(g);
+    });
+    const df = term => { const s = new Set([...Object.keys(I.idx.title[term] || {}), ...Object.keys(I.idx.body[term] || {})]); return s.size; };
+    const idf = term => Math.log(1 + (N - df(term) + 0.5) / (df(term) + 0.5));
+    const bm = (f, term, id) => { const tf = ((I.idx[f][term] || {})[id] || []).length; if (!tf) return 0; return idf(term) * tf * (K1 + 1) / (tf + K1 * (1 - B + B * I.len[f][id] / I.avg[f])); };
+    const results = DOCS.map(d => {
+      const parts = groups.map(g => g.reduce((acc, x) => acc + (x.w || 1) * (o.boost * bm('title', x.term, d.id) + bm('body', x.term, d.id)), 0));
+      const matchedGroups = parts.filter(p => p > 0).length;
+      return { doc: d, parts, score: parts.reduce((a, b) => a + b, 0), matchedGroups };
+    }).filter(r => r.score > 0 && (o.op === 'or' || r.matchedGroups === groups.length)).sort((a, b) => b.score - a.score);
+    const postings = []; groups.forEach(g => g.forEach(x => postings.push({ term: x.term, why: x.why, df: df(x.term), idf: idf(x.term), title: I.idx.title[x.term] || {}, body: I.idx.body[x.term] || {} })));
+    return { qt, groups, postings, results, matchTerms: new Set(postings.map(p => p.term)) };
+  }
+  const COLS = ['#ca8a04', '#2563eb', '#16a34a', '#dc2626', '#7c3aed', '#0891b2'];
+  function opts() { return { stem: $('sp-stem').checked, stop: $('sp-stop').checked, fuzzy: $('sp-fuzzy').checked, syn: $('sp-syn').checked, boost: +$('sp-boost').value, op: $('sp-op').value }; }
+  function hl(text, o, terms) {
+    return text.split(/([A-Za-z0-9]+)/).map(w => { if (!/^[A-Za-z0-9]+$/.test(w)) return esc(w); const lw = w.toLowerCase(); if (o.stop && STOP.has(lw)) return esc(w); const t = o.stem ? stem(lw) : lw; return terms.has(t) ? '<mark>' + esc(w) + '</mark>' : esc(w); }).join('');
+  }
+  function renderSp() {
+    const o = opts(), q = $('sp-q').value, r = search(q, o);
+    $('sp-toks').innerHTML = '<b style="font-size:.85rem;align-self:center">Query analysis:</b> ' + (r.qt.length ? r.qt.map(t => t.stop ? '<span class="stop" title="stop word removed">' + esc(t.raw) + '</span>' : '<span class="term">' + esc(t.term) + (t.raw !== t.term ? ' <small>← ' + esc(t.raw) + '</small>' : '') + '</span>').join('') : '<span>empty query</span>') +
+      r.groups.flatMap(g => g.slice(1)).map(x => '<span>+ ' + esc(x.term) + ' <small>(' + x.why + ')</small></span>').join('');
+    $('sp-post').innerHTML = '<tr><th>Term</th><th>Docs containing it (df)</th><th>IDF</th><th>Postings: doc → positions in title | body</th></tr>' + (r.postings.length ? r.postings.map(p => {
+      const ids = [...new Set([...Object.keys(p.title), ...Object.keys(p.body)])].sort((a, b) => a - b);
+      return '<tr><td><b>' + esc(p.term) + '</b><br><small style="color:var(--muted)">' + p.why + '</small></td><td>' + p.df + ' of ' + DOCS.length + '</td><td>' + p.idf.toFixed(2) + '</td><td style="font-family:Consolas,monospace;font-size:.8rem">' + (ids.length ? ids.map(id => 'd' + id + ': ' + (p.title[id] ? 'T' + JSON.stringify(p.title[id]) : '') + (p.title[id] && p.body[id] ? ' ' : '') + (p.body[id] ? 'B' + JSON.stringify(p.body[id]) : '')).join(' · ') : '<span style="color:var(--bad)">not in the index</span>') + '</td></tr>';
+    }).join('') : '<tr><td colspan="4">No searchable terms (everything was a stop word?)</td></tr>');
+    const max = r.results.length ? r.results[0].score : 1;
+    $('sp-hits').innerHTML = (r.results.length ? r.results.map((x, i) => '<div class="hit"><h4><span>' + (i + 1) + '. ' + hl(x.doc.title, o, r.matchTerms) + '</span><small>' + x.score.toFixed(2) + '</small></h4><p>' + hl(x.doc.body, o, r.matchTerms) + '</p>' +
+      '<div class="contrib" style="width:' + Math.max(4, x.score / max * 100) + '%">' + x.parts.map((p, j) => '<i title="' + esc(r.groups[j][0].term) + '" style="width:' + (x.score ? p / x.score * 100 : 0) + '%;background:' + COLS[j % COLS.length] + '"></i>').join('') + '</div></div>').join('') : '<div class="hit"><h4>No results</h4><p>' + (o.op === 'and' ? 'AND requires every term. Try OR, ' : 'Try ') + 'turning on stemming, fuzzy matching or synonyms.</p></div>') +
+      (r.groups.length ? '<div class="legend">Score by query term: ' + r.groups.map((g, j) => '<span><span style="color:' + COLS[j % COLS.length] + '">■</span> ' + esc(g[0].term) + (g.length > 1 ? ' (+' + (g.length - 1) + ')' : '') + '</span>').join('') + '</div>' : '');
+    return r;
+  }
+  const EX = ['trail running shoes', 'the best hiking boots', 'trial shoe', 'sneakers', 'marathon', 'runs'];
+  $('sp-chips').innerHTML = 'Try: ' + EX.map(e => '<button data-q="' + e + '">' + e + '</button>').join('');
+  document.querySelectorAll('#sp-chips button').forEach(b => b.onclick = () => { $('sp-q').value = b.dataset.q; renderSp(); });
+  $('sp-q').oninput = renderSp;
+  ['sp-stem', 'sp-stop', 'sp-fuzzy', 'sp-syn', 'sp-boost', 'sp-op'].forEach(id => { $(id).onchange = renderSp; });
+  renderSp();
+
+  /* ---------- 7. Cluster sizing ---------- */
+  function sizing(o) {
+    const [cpu, diskGB] = o.node.split(',').map(Number);
+    const rawGB = o.docs * o.kb / 1e6, indexGB = rawGB * 1.3;                     // ~30% index overhead over source
+    const primaries = Math.max(1, Math.ceil(indexGB / o.shardGB));
+    const copies = primaries * (1 + o.replicas), totalGB = indexGB * (1 + o.replicas);
+    const nodesDisk = Math.ceil(totalGB / (diskGB * 0.75));                     // 75% disk watermark
+    const perNode = cpu * 1000 / o.lat * 0.6;                                    // shard-queries/s per node at 60% CPU
+    const shardQps = o.qps * primaries;
+    const nodesCpu = Math.ceil(shardQps / perNode);
+    const nodes = Math.max(nodesDisk, nodesCpu, o.replicas + 1, 3);
+    const p99 = s => 0.5 * o.lat + 0.5 * o.lat * -Math.log(1 - Math.pow(0.99, 1 / s)) + 2;   // slowest of s shards, exponential tail
+    return { rawGB, indexGB, primaries, copies, totalGB, nodesDisk, nodesCpu, nodes, perNode, shardQps, p99: p99(primaries), p99f: p99, bound: nodesCpu > nodesDisk ? 'CPU (query load)' : 'disk (data volume)' };
+  }
+  const gb = v => v >= 1000 ? (v / 1000).toFixed(1) + ' TB' : v.toFixed(v < 10 ? 1 : 0) + ' GB';
+  const cnt = v => v >= 1e9 ? (v / 1e9).toFixed(1) + ' billion' : v >= 1e6 ? (v / 1e6).toFixed(0) + ' million' : Math.round(v).toLocaleString();
+  function renderCz() {
+    const o = { docs: Math.pow(10, +$('cz-d').value), kb: +$('cz-s').value, replicas: +$('cz-r').value, shardGB: +$('cz-t').value, qps: +$('cz-q').value, lat: +$('cz-l').value, node: $('cz-n').value };
+    $('cz-dv').textContent = cnt(o.docs); $('cz-sv').textContent = o.kb + ' KB'; $('cz-rv').textContent = o.replicas; $('cz-tv').textContent = o.shardGB + ' GB'; $('cz-qv').textContent = o.qps.toLocaleString(); $('cz-lv').textContent = o.lat + ' ms';
+    const r = sizing(o);
+    $('cz-kpis').innerHTML = [
+      ['Index size', gb(r.indexGB), '', gb(r.rawGB) + ' source × 1.3; ' + gb(r.totalGB) + ' with replicas'],
+      ['Primary shards', r.primaries, r.primaries > 200 ? 'meh' : '', r.copies + ' shard copies in total'],
+      ['Data nodes', r.nodes, r.nodes > 50 ? 'meh' : 'good', 'disk needs ' + r.nodesDisk + ', CPU needs ' + r.nodesCpu + ' → bound by ' + r.bound],
+      ['Query p99 (fan-out to ' + r.primaries + ')', Math.round(r.p99) + ' ms', r.p99 > 200 ? 'bad' : r.p99 > 80 ? 'meh' : 'good', 'vs ' + Math.round(r.p99f(1)) + ' ms on a single shard']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const S = [1, 2, 5, 10, 20, 50, 100];
+    $('cz-fan').innerHTML = '<tr><th>Shards per query</th>' + S.map(s => '<th>' + s + '</th>').join('') + '</tr><tr><td><b>p99 latency</b></td>' + S.map(s => '<td' + (s === r.primaries ? ' style="font-weight:700;color:var(--c)"' : '') + '>' + Math.round(r.p99f(s)) + ' ms</td>').join('') + '</tr>';
+    $('cz-note').innerHTML = 'Every query hits one copy of each of the ' + r.primaries + ' primaries, so query load is ' + Math.round(r.shardQps).toLocaleString() + ' shard-queries/s. ' +
+      (r.bound.startsWith('CPU') ? '<b>CPU-bound</b>: add replicas (more copies to spread queries) or nodes; bigger shards reduce fan-out per query. ' : '<b>Disk-bound</b>: the data volume sets the node count; consider hot-warm tiers or fewer replicas for old data. ') +
+      'Tail latency grows with fan-out because the coordinator waits for the slowest shard. Model: per-shard time = half fixed + half exponential, ~60% CPU target, 75% disk watermark.';
+    return r;
+  }
+  ['cz-d', 'cz-s', 'cz-r', 'cz-t', 'cz-q', 'cz-l', 'cz-n'].forEach(id => { $(id).oninput = renderCz; $(id).onchange = renderCz; });
+  renderCz();
+
+  window.__searchSim = { analyze, buildIndex, search, osa, sizing, DOCS };
+})();
+</script>
+</body>
+</html>

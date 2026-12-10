@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Design a Web Crawler</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #475569; --c-soft: #e2e8f0; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #1e293b; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .chart { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .path { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; font-size: .84rem; }
+  .path span { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); text-align: center; }
+  .path span small { display: block; color: var(--muted); font-size: .72rem; }
+  .path i { color: var(--muted); font-style: normal; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#475569">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🕷️ Design a web crawler</h1>
+    <p>Part 23 of the System Design series. Crawling billions of pages for a search engine, an archive or an AI training corpus: the URL frontier, politeness and robots.txt, DNS and fetching at scale, URL normalisation and deduplication with Bloom filters and content fingerprints, recrawl scheduling, crawler traps and distribution across machines. With a frontier politeness simulator and a capacity and Bloom-filter calculator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#req">1. Requirements &amp; estimates</a>
+    <a href="#arch">2. Architecture</a>
+    <a href="#frontier">3. Frontier and politeness ▶</a>
+    <a href="#fetch">4. Fetching, DNS, robots.txt</a>
+    <a href="#dedup">5. Deduplication</a>
+    <a href="#capacity">6. Capacity and Bloom filters ▶</a>
+    <a href="#recrawl">7. Freshness and recrawl</a>
+    <a href="#traps">8. Traps and robustness</a>
+    <a href="#clouds">9. Azure &amp; AWS reference</a>
+    <a href="#incidents">10. Real-world incidents</a>
+    <a href="#qa">11. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="req">
+    <h2>1. Requirements &amp; estimates</h2>
+    <div class="two">
+      <div>
+        <h3>Functional</h3>
+        <ul>
+          <li>Start from seed URLs, fetch pages, extract links, keep going; store content for indexing / analysis.</li>
+          <li>Respect robots.txt and crawl-delay; identify ourselves with a clear user agent.</li>
+          <li>Revisit pages according to how often they change and how important they are.</li>
+          <li>HTML first; optionally PDFs, images, JavaScript-rendered pages.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Numbers</h3>
+        <ul>
+          <li>1 billion pages per month ≈ 400 pages/s average, ~1,000/s peak.</li>
+          <li>~100 KB per HTML page (compressed ~25 KB): ~100 TB raw per month.</li>
+          <li>URLs seen: tens of billions (every page links to dozens), so "have we seen this URL?" is the hot data structure.</li>
+          <li><b>Politeness</b> is the real constraint: one host may allow one request every few seconds, so throughput comes from crawling <i>many hosts in parallel</i>.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="arch">
+    <h2>2. Architecture</h2>
+    <div class="path">
+      <span>Seeds</span><i>→</i>
+      <span>URL frontier<small>priority + per-host queues</small></span><i>→</i>
+      <span>Fetchers<small>async HTTP, DNS cache, robots</small></span><i>→</i>
+      <span>Content store<small>WARC files in blob</small></span><i>→</i>
+      <span>Parser<small>links, text, metadata</small></span><i>→</i>
+      <span>Content dedup<small>fingerprint</small></span><i>→</i>
+      <span>URL filter + normalise</span><i>→</i>
+      <span>URL seen?<small>Bloom / KV</small></span><i>→ new →</i>
+      <span>URL frontier</span>
+    </div>
+    <ul>
+      <li>A loop: every fetched page produces new URLs, which are filtered, deduplicated and queued. The frontier is the brain; fetchers are cheap I/O workers.</li>
+      <li><b>Distribution</b>: partition by <b>host</b> (hash of the registered domain) so that one machine owns all URLs of a host: politeness and robots caching stay local, and discovered URLs for other hosts are sent to their owners (batched).</li>
+      <li>Storage: raw responses in WARC files on object storage; URL metadata (last fetch, status, hash, next due time) in a key-value store; downstream indexing consumes a stream of new / changed documents.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="frontier">
+    <h2>3. Frontier and politeness ▶</h2>
+    <p class="lead">A plain FIFO queue hammers whichever host is at the front: big sites have thousands of URLs in a row. A Mercator-style frontier keeps one queue per host and a heap of "when may I hit this host next". Run 30 seconds of crawling with 20 fetchers over a skewed set of hosts.</p>
+    <div class="form">
+      <label><span>Frontier</span><select id="fr-m"><option value="fifo">Single FIFO (impolite)</option><option value="fifo-wait">FIFO, wait for busy host</option><option value="mercator" selected>Mercator: per-host queues</option></select></label>
+      <label><span>Fetcher threads <b id="fr-tv"></b></span><input type="range" id="fr-t" min="4" max="100" step="4" value="20"></label>
+      <label><span>Politeness delay per host <b id="fr-dv"></b></span><input type="range" id="fr-d" min="0.5" max="10" step="0.5" value="2"></label>
+      <label><span>Hosts in the frontier <b id="fr-hv"></b></span><input type="range" id="fr-h" min="10" max="500" step="10" value="200"></label>
+    </div>
+    <div class="kpis" id="fr-kpis"></div>
+    <svg id="fr-svg" class="chart" viewBox="0 0 760 220"></svg>
+    <div class="callout info" id="fr-note"></div>
+    <h3>Prioritisation</h3>
+    <p>Mercator also has <b>front queues</b> by priority (PageRank-like importance, freshness need, site quality) feeding the per-host <b>back queues</b>. A selector picks front queues with weighted randomness, so important pages go first without starving the rest.</p>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="fetch">
+    <h2>4. Fetching, DNS, robots.txt</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Async I/O</b>: a fetcher is mostly waiting on the network. One process with an event loop (HttpClient with many concurrent requests in .NET, asyncio / aiohttp in Python) handles thousands of connections.</li>
+          <li><b>DNS</b> is a hidden bottleneck: resolver latency of 10–200 ms per lookup. Run a local caching resolver, prefetch for queued hosts, respect TTLs.</li>
+          <li><b>Timeouts and size limits</b>: connect 5 s, total 30 s, body ≤ a few MB; abort slow-loris servers.</li>
+          <li><b>Conditional requests</b> (<code>If-Modified-Since</code>, <code>ETag</code>) on recrawls: a 304 costs almost nothing.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>robots.txt</b>: fetch per host, cache ~24 h, obey Disallow and Crawl-delay for our user agent; 5xx on robots means "don’t crawl" for now; 404 means everything is allowed.</li>
+          <li><b>Adaptive politeness</b>: back off when a host responds slowly or returns 429 / 503 (Retry-After); speed up a little for fast large hosts.</li>
+          <li><b>JavaScript rendering</b> with headless browsers is ~10–100× more expensive: render only pages that need it (detected empty shells), in a separate pool.</li>
+          <li><b>Sitemaps</b> and RSS feeds: cheap discovery and change hints from the site itself.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="dedup">
+    <h2>5. Deduplication</h2>
+    <div class="three">
+      <div>
+        <h3>URL normalisation</h3>
+        <p>Lower-case scheme and host, remove default ports and fragments (<code>#…</code>), resolve <code>../</code>, sort or drop tracking parameters (<code>utm_*</code>, session ids), honour <code>rel=canonical</code>. Many URLs collapse into one.</p>
+      </div>
+      <div>
+        <h3>URL seen test</h3>
+        <p>Tens of billions of URLs: a Bloom filter in memory answers "definitely new" or "probably seen" with ~10 bits per URL. False positives mean some new URLs are skipped (acceptable); no false negatives. Back it with a disk key-value store for exact metadata.</p>
+      </div>
+      <div>
+        <h3>Content duplicates</h3>
+        <p>~25–30% of the web is duplicate or near-duplicate (mirrors, printer versions). Exact: hash of normalised content. Near: SimHash / MinHash fingerprints, where pages differing by a few bits are treated as the same.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="capacity">
+    <h2>6. Capacity and Bloom filters ▶</h2>
+    <div class="form">
+      <label><span>Pages per month <b id="ca-pv"></b></span><input type="range" id="ca-p" min="7" max="11" step="0.1" value="9"></label>
+      <label><span>Average page size <b id="ca-sv"></b></span><input type="range" id="ca-s" min="20" max="500" step="10" value="100"></label>
+      <label><span>Average fetch time <b id="ca-fv"></b></span><input type="range" id="ca-f" min="100" max="3000" step="100" value="800"></label>
+      <label><span>Distinct URLs to remember <b id="ca-uv"></b></span><input type="range" id="ca-u" min="8" max="11.5" step="0.1" value="10.5"></label>
+      <label><span>Bloom filter false-positive rate <b id="ca-ev"></b></span><input type="range" id="ca-e" min="-5" max="-1" step="0.5" value="-2"></label>
+    </div>
+    <div class="kpis" id="ca-kpis"></div>
+    <div class="tablewrap"><table id="ca-table"></table></div>
+    <div class="callout info" id="ca-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="recrawl">
+    <h2>7. Freshness and recrawl</h2>
+    <ul>
+      <li>Pages change at very different rates: news home pages every minute, product pages daily, old articles never. Estimate each page’s change rate from its history (changed on N of the last M visits) and schedule the next visit accordingly; a Poisson model gives the probability of staleness.</li>
+      <li><b>Budget</b>: total fetches per day are fixed; allocate them where importance × change probability is highest. Recrawling a page that never changes is waste; never recrawling a news site is staleness.</li>
+      <li>The frontier is therefore a <b>priority queue keyed by next-due time</b>, not just a list of new URLs. New URLs and recrawls share fetcher capacity.</li>
+      <li>Change hints: sitemaps with <code>lastmod</code>, RSS, WebSub, IndexNow pings, HTTP <code>Last-Modified</code>.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="traps">
+    <h2>8. Traps and robustness</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Trap</th><th>Example</th><th>Defence</th></tr>
+      <tr><td>Infinite URL spaces</td><td>Calendars with "next month" forever, faceted search combinations</td><td>Max depth per host, max URLs per host, URL pattern detection</td></tr>
+      <tr><td>Session ids and parameters</td><td><code>?sid=…</code> making every URL unique</td><td>Parameter stripping, near-duplicate content detection per host</td></tr>
+      <tr><td>Spider traps</td><td>Dynamically generated link mazes, symbolic link loops</td><td>Path length / repetition limits, per-host budgets</td></tr>
+      <tr><td>Hostile or broken servers</td><td>Endless responses, wrong content types, malformed HTML</td><td>Size and time limits, tolerant parsers, sandboxed rendering</td></tr>
+      <tr><td>Spam and link farms</td><td>Millions of generated pages linking to each other</td><td>Host quality scores lower priority and budget</td></tr>
+    </table></div>
+    <p>Robustness: fetchers are stateless and disposable; frontier state is checkpointed (or kept in a durable queue / KV store) so a crash loses minutes, not the crawl.</p>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="clouds">
+    <h2>9. Azure &amp; AWS reference</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Component</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Fetchers</td><td>AKS (spot node pools), Container Apps jobs</td><td>EKS / ECS on Fargate Spot, EC2 spot fleets</td></tr>
+      <tr><td>Frontier, URL metadata</td><td>Cosmos DB / Azure Managed Redis; Service Bus for work distribution</td><td>DynamoDB / ElastiCache; SQS</td></tr>
+      <tr><td>Raw content (WARC)</td><td>Blob Storage / ADLS Gen2</td><td>S3</td></tr>
+      <tr><td>Parsing, dedup, link graph</td><td>Databricks / Synapse Spark</td><td>EMR / Glue</td></tr>
+      <tr><td>Index</td><td>Azure AI Search</td><td>OpenSearch Service</td></tr>
+      <tr><td>Egress IPs</td><td>NAT Gateway with multiple public IPs</td><td>NAT Gateway / Elastic IPs</td></tr>
+    </table></div>
+    <div class="callout info">Before building a crawler for analytics or AI data, check <b>Common Crawl</b>: a free monthly crawl of billions of pages in WARC format on S3.</div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="incidents">
+    <h2>10. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>Small sites knocked offline by a crawler</td><td>No per-host rate limit; many threads on one host</td><td>Per-host queues, crawl-delay, back off on errors and slow responses</td></tr>
+      <tr><td>Crawler IP ranges blocked by a CDN</td><td>Ignored robots.txt and 429s; unidentifiable user agent</td><td>Clear user agent with contact URL, honour robots and Retry-After</td></tr>
+      <tr><td>Crawl stuck on one site for days</td><td>Calendar trap generated unlimited URLs</td><td>Per-host URL budgets and depth limits</td></tr>
+      <tr><td>Throughput collapsed at scale</td><td>DNS lookups through a shared upstream resolver</td><td>Local caching resolvers, async DNS, prefetching</td></tr>
+      <tr><td>Index full of duplicates</td><td>No URL normalisation or near-duplicate detection</td><td>Canonicalisation, SimHash, rel=canonical</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="qa">
+    <h2>11. Interview Q&amp;A</h2>
+    <details><summary>How do you make a crawler polite?</summary>Respect robots.txt (cached per host), identify with a user agent and contact URL, and never have more than one outstanding request per host with a delay between requests (crawl-delay or adaptive based on response times). Implement it structurally: per-host queues in the frontier and a heap of next-allowed times, so a fetcher only ever receives a URL whose host is ready. Back off on 429 / 503.</details>
+    <details><summary>How do you know whether you have already seen a URL?</summary>Normalise the URL first, then check a Bloom filter in memory (about 10 bits per URL for a 1% false-positive rate) for a fast "definitely new" answer; confirm or store metadata in a disk-backed key-value store partitioned by host. False positives skip a few new URLs, which is acceptable.</details>
+    <details><summary>How do you distribute the crawl across machines?</summary>Partition by host (hash of the registered domain) so each machine owns all URLs of a host: politeness, robots and DNS caches are local. Discovered links for other hosts are batched and sent to their owners. Use consistent hashing so adding machines moves few hosts, and checkpoint frontier state.</details>
+    <details><summary>How do you decide what to recrawl?</summary>Estimate each page’s change rate from history and its importance; schedule the next visit to maximise freshness of important pages within a fixed fetch budget. Use sitemaps, feeds and conditional GETs to reduce cost. The frontier is a priority queue ordered by due time and priority.</details>
+    <details><summary>How do you avoid crawler traps?</summary>URL normalisation and parameter stripping, maximum depth and URL counts per host, repetition detection in paths, near-duplicate detection on content, and lower budgets for low-quality hosts. Monitor per-host URL growth and cut off outliers.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+  /* ---------- 3. Frontier ---------- */
+  const DUR = 30;
+  function frontierUrls(hosts) {
+    // skewed: host i has ~ 400 / (i+1)^0.9 urls; discovered in bursts (all urls of a page are on the same host)
+    const r = rng(9), urls = [];
+    const pending = [];
+    for (let h = 0; h < hosts; h++) pending.push({ h, n: Math.max(2, Math.round(400 / Math.pow(h + 1, 0.9))) });
+    while (pending.length) {
+      const i = Math.floor(Math.pow(r(), 2) * pending.length), p = pending[i];
+      const burst = Math.min(p.n, 5 + Math.floor(r() * 40));
+      for (let k = 0; k < burst; k++) urls.push(p.h);
+      p.n -= burst; if (p.n <= 0) pending.splice(i, 1);
+    }
+    return urls;
+  }
+  function crawl(mode, threads, delay, hosts) {
+    const urls = frontierUrls(hosts), r = rng(3), dt = 0.01;
+    const nextOk = new Array(hosts).fill(0), inFlight = new Array(hosts).fill(0);
+    const perHost = new Array(hosts).fill(0), busy = new Array(threads).fill(0), ends = [];
+    let violations = 0, done = 0, idleThreadSec = 0, qi = 0;
+    const queues = new Array(hosts).fill(0);                       // Mercator back queues: count of URLs per host
+    if (mode === 'mercator') urls.forEach(h => queues[h]++);
+    for (let t = 0; t < DUR; t += dt) {
+      for (let i = ends.length - 1; i >= 0; i--) if (ends[i][0] <= t) { inFlight[ends[i][1]]--; ends.splice(i, 1); }
+      const free = [];
+      for (let th = 0; th < threads; th++) if (busy[th] <= t) free.push(th);
+      if (!free.length) continue;
+      let ready = null, ri = 0;
+      if (mode === 'mercator') { ready = []; for (let h = 0; h < hosts; h++) if (queues[h] > 0 && nextOk[h] <= t && !inFlight[h]) ready.push(h); }
+      for (const th of free) {
+        let host = -1;
+        if (mode === 'fifo') { if (qi < urls.length) host = urls[qi++]; }
+        else if (mode === 'fifo-wait') { if (qi < urls.length && nextOk[urls[qi]] <= t && !inFlight[urls[qi]]) host = urls[qi++]; }
+        else if (ri < ready.length) { host = ready[ri++]; queues[host]--; }
+        if (host < 0) { idleThreadSec += dt; continue; }
+        if (t < nextOk[host] - 1e-9 || inFlight[host]) violations++;
+        const end = t + 0.3 + r() * 0.7;
+        busy[th] = end; inFlight[host]++; ends.push([end, host]);
+        nextOk[host] = Math.max(nextOk[host], end + delay);
+        perHost[host]++; done++;
+      }
+    }
+    const maxHost = Math.max(...perHost), cnt = new Array(hosts).fill(0);
+    urls.forEach(h => cnt[h]++);
+    const hostCap = cnt.reduce((a, c) => a + Math.min(c, Math.floor(DUR / (delay + 0.65)) + 1), 0) / DUR;
+    return { done, violations, rate: done / DUR, perHost, maxHost, maxHostRate: maxHost / DUR, hostsTouched: perHost.filter(x => x).length, idle: idleThreadSec / (threads * DUR), urls: urls.length, hostCap };
+  }
+  function renderFr() {
+    const m = $('fr-m').value, th = +$('fr-t').value, d = +$('fr-d').value, h = +$('fr-h').value;
+    $('fr-tv').textContent = th; $('fr-dv').textContent = d + ' s'; $('fr-hv').textContent = h;
+    const r = crawl(m, th, d, h);
+    const bound = Math.min(th / 0.65, r.hostCap);
+    $('fr-kpis').innerHTML = [
+      ['Pages fetched / s', r.rate.toFixed(1), '', r.done + ' in ' + DUR + ' s'],
+      ['Politeness violations', r.violations.toLocaleString(), r.violations ? 'bad' : 'good', 'requests too soon or concurrent on one host'],
+      ['Busiest host', (r.maxHostRate).toFixed(2) + '/s', r.maxHostRate > 1 / d + 0.05 ? 'bad' : 'good', 'allowed: ' + (1 / d).toFixed(2) + '/s'],
+      ['Fetchers idle', Math.round(r.idle * 100) + '%', r.idle > 0.5 ? 'bad' : r.idle > 0.2 ? 'meh' : 'good', r.hostsTouched + ' hosts touched']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    // chart: requests per host for top 40 hosts
+    const W = 760, H = 220, X0 = 44, Y0 = 12, PW = W - X0 - 12, PH = H - Y0 - 36, top = 40;
+    const vals = r.perHost.slice(0, top), max = Math.max(1, ...vals, DUR / d * 1.2), bw = PW / top;
+    const y = v => Y0 + PH - v / max * PH;
+    let s = '';
+    [0, 0.5, 1].forEach(f => { const v = Math.round(max * f); s += '<line x1="' + X0 + '" x2="' + (X0 + PW) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="var(--border)"/><text x="' + (X0 - 6) + '" y="' + (y(v) + 4) + '" font-size="10" text-anchor="end" fill="var(--muted)">' + v + '</text>'; });
+    vals.forEach((v, i) => s += '<rect x="' + (X0 + i * bw + 1) + '" y="' + y(v) + '" width="' + (bw - 2) + '" height="' + (Y0 + PH - y(v)) + '" fill="' + (v > DUR / d + 1 ? '#dc2626' : 'var(--c)') + '" opacity=".85"/>');
+    const lim = DUR / d;
+    s += '<line x1="' + X0 + '" x2="' + (X0 + PW) + '" y1="' + y(lim) + '" y2="' + y(lim) + '" stroke="var(--ok)" stroke-dasharray="5 4" stroke-width="1.6"/><text x="' + (X0 + PW - 4) + '" y="' + (y(lim) - 4) + '" font-size="10" text-anchor="end" fill="var(--ok)">polite limit: ' + lim.toFixed(0) + ' requests in ' + DUR + ' s</text>';
+    s += '<text x="' + (X0 + PW / 2) + '" y="' + (H - 8) + '" font-size="10" text-anchor="middle" fill="var(--muted)">requests per host in ' + DUR + ' s, 40 biggest hosts (largest first); red = over the polite limit</text>';
+    $('fr-svg').innerHTML = s;
+    $('fr-note').innerHTML = m === 'fifo' ? 'The FIFO queue sends whole bursts of same-host URLs to all fetchers at once: the biggest hosts receive many concurrent requests (red bars). Fast, and exactly how crawlers get blocked or take small sites down.' :
+      m === 'fifo-wait' ? 'Waiting when the head URL’s host is busy fixes politeness but causes head-of-line blocking: the whole crawl waits for one host’s delay, so most fetchers sit idle and throughput collapses.' :
+      'Per-host queues plus a ready-time heap: each fetcher takes any host whose delay has passed. Politeness is guaranteed by construction and throughput comes from breadth: at most min(fetchers ÷ fetch time, what the hosts allow) ≈ ' + bound.toFixed(0) + ' pages/s here' + (th / 0.65 > r.hostCap ? ', limited by the hosts: small sites run out of URLs and big ones are capped by the delay, so extra fetchers sit idle' : ', limited by the fetchers') + '. More hosts in the frontier, not more threads, is what scales a polite crawler.';
+    return r;
+  }
+  ['fr-m', 'fr-t', 'fr-d', 'fr-h'].forEach(id => { $(id).oninput = renderFr; $(id).onchange = renderFr; });
+  renderFr();
+
+  /* ---------- 6. Capacity ---------- */
+  function capacity(o) {
+    const perSec = o.pages / (30 * 86400), peak = perSec * 2;
+    const concurrent = peak * o.fetchMs / 1000;
+    const bwGbps = peak * o.kb * 8 / 1e6;
+    const storageTB = o.pages * o.kb * 0.3 / 1e9;            // compressed ~30%
+    const bitsPerItem = -Math.log(o.fp) / (Math.LN2 * Math.LN2);
+    const k = Math.max(1, Math.round(bitsPerItem * Math.LN2));
+    const bloomGB = o.urls * bitsPerItem / 8 / 1e9;
+    const setGB = o.urls * 8 * 1.5 / 1e9;                    // 64-bit hashes in a hash set
+    const rawGB = o.urls * 80 / 1e9;                         // full URLs ~80 bytes
+    const missed = o.pages * 10 * o.fp * 0.3;                // new links per month wrongly skipped (assume 30% of 10 links/page are new)
+    return { perSec, peak, concurrent, bwGbps, storageTB, bitsPerItem, k, bloomGB, setGB, rawGB, missed };
+  }
+  const big = v => v >= 1e12 ? (v / 1e12).toFixed(1) + 'T' : v >= 1e9 ? (v / 1e9).toFixed(1) + 'B' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(1) + 'k' : v.toFixed(0);
+  function renderCa() {
+    const o = { pages: Math.pow(10, +$('ca-p').value), kb: +$('ca-s').value, fetchMs: +$('ca-f').value, urls: Math.pow(10, +$('ca-u').value), fp: Math.pow(10, +$('ca-e').value) };
+    $('ca-pv').textContent = big(o.pages); $('ca-sv').textContent = o.kb + ' KB'; $('ca-fv').textContent = o.fetchMs + ' ms'; $('ca-uv').textContent = big(o.urls); $('ca-ev').textContent = (o.fp * 100).toPrecision(2).replace(/\.?0+$/, '') + '%';
+    const r = capacity(o);
+    const machines = Math.ceil(r.concurrent / 2000);
+    $('ca-kpis').innerHTML = [
+      ['Peak fetch rate', big(r.peak) + '/s', '', 'average ' + big(r.perSec) + '/s'],
+      ['Concurrent connections', big(r.concurrent), '', '~' + machines + ' fetcher machine' + (machines > 1 ? 's' : '') + ' at 2,000 each'],
+      ['Download bandwidth', r.bwGbps.toFixed(2) + ' Gbit/s', r.bwGbps > 10 ? 'meh' : '', 'at peak'],
+      ['Content storage / month', r.storageTB.toFixed(0) + ' TB', '', 'compressed WARC']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('ca-table').innerHTML = '<tr><th>"URL seen?" structure for ' + big(o.urls) + ' URLs</th><th>Memory</th><th>Errors</th></tr>' +
+      '<tr><td>Set of full URL strings</td><td class="bad">' + r.rawGB.toFixed(0) + ' GB</td><td>exact</td></tr>' +
+      '<tr><td>Hash set of 64-bit URL fingerprints</td><td class="meh">' + r.setGB.toFixed(0) + ' GB</td><td>tiny collision chance</td></tr>' +
+      '<tr><td>Bloom filter (' + r.bitsPerItem.toFixed(1) + ' bits per URL, ' + r.k + ' hash functions)</td><td class="good">' + r.bloomGB.toFixed(1) + ' GB</td><td>' + (o.fp * 100).toPrecision(2).replace(/\.?0+$/, '') + '% of new URLs wrongly treated as seen</td></tr>';
+    $('ca-note').innerHTML = 'Bloom filter size is m = −n·ln(p) / (ln 2)² bits with k = (m/n)·ln 2 hash functions. At ' + (o.fp * 100).toPrecision(2).replace(/\.?0+$/, '') + '% the crawler would skip ~' + big(r.missed) + ' genuinely new URLs a month: ' + (o.fp >= 0.01 ? 'often acceptable, since important pages are linked from many places and get other chances.' : 'very few, at the price of more memory.') + ' Partitioned by host across machines, each shard’s filter is small; rebuild it periodically from the URL store as it fills (Bloom filters cannot delete).';
+    return r;
+  }
+  ['ca-p', 'ca-s', 'ca-f', 'ca-u', 'ca-e'].forEach(id => { $(id).oninput = renderCa; });
+  renderCa();
+
+  window.__crawlSim = { frontierUrls, crawl, capacity };
+})();
+</script>
+</body>
+</html>

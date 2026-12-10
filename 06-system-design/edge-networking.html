@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DNS, Load Balancers, CDN &amp; API Gateways</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #2563eb; --c-soft: #dbeafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #172554; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  #lb-table tr[data-a] { cursor: pointer; }
+  #lb-table tr.sel td { background: var(--c-soft); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .srv { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin: 10px 0; }
+  .srv div { border: 1px solid var(--border); border-radius: 10px; padding: 8px; background: var(--card); font-size: .8rem; text-align: center; }
+  .srv .bar { height: 70px; background: var(--bg); border-radius: 6px; position: relative; overflow: hidden; margin: 6px 0; border: 1px solid var(--border); }
+  .srv .bar i { position: absolute; left: 0; right: 0; bottom: 0; background: var(--c); opacity: .8; }
+  .srv .bar i.hot { background: var(--bad); }
+  .srv b { font-family: Consolas, monospace; }
+  .chart { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .path { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; font-size: .84rem; }
+  .path span { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); text-align: center; }
+  .path span small { display: block; color: var(--muted); font-size: .72rem; }
+  .path i { color: var(--muted); font-style: normal; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } .srv { grid-template-columns: repeat(3, 1fr); } }
+</style>
+</head>
+<body style="--accent:#2563eb">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🌍 DNS, load balancers, CDN &amp; API gateways</h1>
+    <p>Part 3 of the System Design series. Everything between the user and your service: how DNS resolves and routes, why TTLs make DNS failover slow, layer 4 vs layer 7 load balancing and which algorithm to use, global traffic with anycast, CDNs and cache keys, and what an API gateway should and shouldn't do. With a load-balancing simulator, a failover simulator and a CDN calculator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#path">1. The request path</a>
+    <a href="#dns">2. DNS: resolution, records, TTLs</a>
+    <a href="#failover">3. DNS vs anycast failover ▶</a>
+    <a href="#lb">4. Load balancers: L4 vs L7</a>
+    <a href="#algos">5. Load-balancing algorithms ▶</a>
+    <a href="#global">6. Global traffic management</a>
+    <a href="#cdn">7. CDN: caching at the edge ▶</a>
+    <a href="#gateway">8. API gateways &amp; reverse proxies</a>
+    <a href="#clouds">9. Azure &amp; AWS building blocks</a>
+    <a href="#incidents">10. Real-world incidents</a>
+    <a href="#qa">11. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="path">
+    <h2>1. The request path</h2>
+    <p class="lead">Before a request reaches your code it passes through several layers, each of which can route, cache, protect, or fail. In an interview, drawing this path and saying what each hop does is the fastest way to show you understand the edge.</p>
+    <div class="path">
+      <span>📱 Client<small>browser / app</small></span><i>→</i>
+      <span>DNS<small>name → IP, routing policy</small></span><i>→</i>
+      <span>CDN / edge<small>TLS, cache, WAF</small></span><i>→</i>
+      <span>Global LB<small>anycast, region choice</small></span><i>→</i>
+      <span>Regional LB<small>L4 / L7, health</small></span><i>→</i>
+      <span>API gateway<small>auth, limits, routing</small></span><i>→</i>
+      <span>Service<small>instances</small></span>
+    </div>
+    <div class="callout info">Not every system has every hop, and products often combine several (Azure Front Door and Amazon CloudFront are CDN + global L7 load balancer + WAF). Name the <b>function</b> first, then the product that provides it.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="dns">
+    <h2>2. DNS: resolution, records, TTLs</h2>
+    <p class="lead">DNS is a globally distributed, heavily cached, eventually consistent key-value store. The caching is what makes it fast and resilient, and also what makes changes slow to take effect.</p>
+    <div class="two">
+      <div>
+        <h3>Resolving <code>api.shop.example</code></h3>
+        <ol>
+          <li>App / OS stub resolver checks its cache, then asks a <b>recursive resolver</b> (ISP, corporate, 8.8.8.8, VPC resolver).</li>
+          <li>The recursive resolver, if not cached, asks a <b>root</b> server → gets the <code>.example</code> TLD servers.</li>
+          <li>Asks the <b>TLD</b> servers → gets the <b>authoritative</b> name servers for <code>shop.example</code>.</li>
+          <li>Asks the authoritative server (Route 53, Azure DNS) → gets the answer with a <b>TTL</b>.</li>
+          <li>Every layer caches the answer for up to the TTL. Most lookups never leave the first cache.</li>
+        </ol>
+      </div>
+      <div class="tablewrap"><table>
+        <tr><th>Record</th><th>Use</th></tr>
+        <tr><td>A / AAAA</td><td>Name → IPv4 / IPv6 address</td></tr>
+        <tr><td>CNAME</td><td>Alias to another name (not allowed at the zone apex)</td></tr>
+        <tr><td>ALIAS / alias record</td><td>Provider-specific apex alias to a load balancer or CDN (Route 53 alias, Azure DNS alias)</td></tr>
+        <tr><td>NS / SOA</td><td>Delegation and zone authority</td></tr>
+        <tr><td>MX / TXT</td><td>Mail; verification, SPF / DKIM</td></tr>
+        <tr><td>SRV</td><td>Service host + port (used by some discovery systems)</td></tr>
+        <tr><td>CAA</td><td>Which CAs may issue certificates for the domain</td></tr>
+      </table></div>
+    </div>
+    <div class="tablewrap"><table>
+      <tr><th>DNS routing policy</th><th>How it decides</th><th>Products</th></tr>
+      <tr><td>Weighted</td><td>Split by percentage (canary a new region / stack)</td><td>Route 53 weighted, Traffic Manager weighted</td></tr>
+      <tr><td>Latency / performance</td><td>Region with lowest measured latency from the resolver</td><td>Route 53 latency, Traffic Manager performance</td></tr>
+      <tr><td>Geolocation / geoproximity</td><td>By the client's (resolver's) location: residency, localisation</td><td>Route 53 geo, Traffic Manager geographic</td></tr>
+      <tr><td>Failover</td><td>Primary while health checks pass, else secondary</td><td>Route 53 failover, Traffic Manager priority</td></tr>
+    </table></div>
+    <div class="callout warn"><b>DNS knows the resolver, not the user.</b> Geo and latency routing see the recursive resolver's IP (EDNS Client Subnet helps when supported). Users on a corporate or public resolver far away can be routed to the wrong region. And because answers are cached, DNS-based routing reacts at the speed of the <b>TTL</b>, plus however long misbehaving clients ignore it.</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="failover">
+    <h2>3. DNS vs anycast failover ▶</h2>
+    <p class="lead">A region goes down at t = 0. With DNS failover, health checks must first notice, then every cached answer must expire. Some clients and resolvers ignore TTLs (long-lived processes, old JVM settings, embedded devices) and keep sending traffic to the dead region much longer. With an <b>anycast</b> global load balancer, clients keep the same IP and the edge simply routes elsewhere once its probes fail.</p>
+    <div class="form">
+      <label><span>Clients that ignore TTL <b id="fo-sv"></b></span><input type="range" id="fo-s" min="0" max="20" value="5"></label>
+      <label><span>…and hold the old IP for up to <b id="fo-hv"></b></span><input type="range" id="fo-h" min="5" max="60" step="5" value="30"></label>
+      <label>Highlight <select id="fo-sel">
+        <option value="dns300">DNS failover, TTL 300 s</option>
+        <option value="dns60" selected>DNS failover, TTL 60 s</option>
+        <option value="dns30">DNS failover, TTL 30 s, fast probes</option>
+        <option value="anycast">Anycast global LB</option>
+      </select></label>
+    </div>
+    <svg class="chart" id="fo-svg" viewBox="0 0 760 240"></svg>
+    <div class="tablewrap"><table id="fo-table"></table></div>
+    <div class="callout info"><b>Takeaways</b>: low TTLs (30–60 s) for records you may fail over, fast health checks, and for real high availability an anycast front door (Azure Front Door, AWS Global Accelerator, CloudFront) so clients never need a new IP. Also remember planned failovers: <b>existing keep-alive connections</b> stay on the old region until they close, so drain them explicitly.</div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="lb">
+    <h2>4. Load balancers: L4 vs L7</h2>
+    <p class="lead">A load balancer spreads requests over healthy instances and hides their failures. The key distinction is what it can see: <b>layer 4</b> sees TCP/UDP connections; <b>layer 7</b> terminates HTTP and sees every request.</p>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Layer 4 (transport)</th><th>Layer 7 (application)</th></tr>
+      <tr><td>Balances</td><td>Connections (flows, by 5-tuple hash)</td><td>Individual requests</td></tr>
+      <tr><td>Sees</td><td>IPs and ports</td><td>Host, path, headers, cookies, method, gRPC service</td></tr>
+      <tr><td>Can do</td><td>Very high throughput, low latency, any protocol, preserve client IP, static IPs</td><td>Path / host routing, TLS termination, retries, header rewrites, WAF, canary weights, auth offload</td></tr>
+      <tr><td>Cost</td><td>Cheap per request, little CPU</td><td>More CPU (TLS, parsing), per-request pricing</td></tr>
+      <tr><td>Products</td><td>Azure Load Balancer, AWS NLB, Kubernetes Service (kube-proxy)</td><td>Application Gateway, AWS ALB, Front Door, CloudFront, Envoy, NGINX, gateway controllers</td></tr>
+    </table></div>
+    <div class="two">
+      <div>
+        <h3>Health checks</h3>
+        <ul>
+          <li><b>Active</b>: probe an endpoint every N seconds, remove after K failures. <b>Passive</b>: eject instances that return errors (outlier detection).</li>
+          <li>Probe a <b>shallow</b> readiness endpoint (can this instance serve?), not deep dependencies; if the DB is down, every instance fails the probe and the LB removes them all.</li>
+          <li>Detection time = interval × threshold; trade speed against flapping.</li>
+          <li><b>Connection draining</b>: let in-flight requests finish before removing an instance (deploys, scale-in).</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Things that surprise people</h3>
+        <ul>
+          <li><b>Long-lived connections defeat L4 balancing</b>: HTTP/2 and gRPC multiplex many requests on one connection, so an L4 balancer pins all of them to one backend. Use an L7 / gRPC-aware proxy or client-side balancing.</li>
+          <li><b>Sticky sessions</b> concentrate load and break failover; keep services stateless and store sessions externally.</li>
+          <li><b>New instances</b> get hammered by least-connections (they have zero connections) while their caches are cold: use slow start / warm-up.</li>
+          <li><b>The LB is a component too</b>: managed LBs are redundant across zones; self-managed ones need pairs (VRRP / keepalived) or DNS across several.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="algos">
+    <h2>5. Load-balancing algorithms ▶</h2>
+    <p class="lead">20,000 requests over six servers at the chosen utilisation, the same traffic for every algorithm. Pick a situation: everything uniform, one server degraded (a noisy neighbour or a GC-heavy instance running 4× slower), a mixed fleet with two larger servers, or one client sending 30% of traffic. Click a row to see per-server load.</p>
+    <div class="tabs" id="lb-scen">
+      <button class="on" data-s="uniform">Uniform fleet</button>
+      <button data-s="degraded">One server degraded</button>
+      <button data-s="hetero">Mixed server sizes</button>
+      <button data-s="hot">One hot client</button>
+    </div>
+    <div class="form">
+      <label><span>Fleet utilisation <b id="lb-lv"></b></span><input type="range" id="lb-l" min="50" max="95" step="5" value="80"></label>
+    </div>
+    <div class="tablewrap"><table id="lb-table"></table></div>
+    <div class="srv" id="lb-srv"></div>
+    <div class="callout info" id="lb-story"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="global">
+    <h2>6. Global traffic management</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Approach</th><th>How</th><th>Strengths</th><th>Weaknesses</th></tr>
+      <tr><td><b>GeoDNS / latency DNS</b></td><td>Return a different regional IP per resolver location</td><td>Simple, cheap, any protocol</td><td>Slow failover (TTL), resolver-based location, client caching</td></tr>
+      <tr><td><b>Anycast</b></td><td>The same IP announced from many edge locations via BGP; the network delivers to the nearest one</td><td>Instant failover from the client's view, DDoS absorption, one static IP</td><td>Needs a provider with a global edge (or your own BGP)</td></tr>
+      <tr><td><b>Global L7 proxy</b></td><td>Anycast edge terminates TLS, then routes HTTP to the best healthy origin region</td><td>Per-request routing, health-aware, caching, WAF, session affinity if needed</td><td>HTTP(S) only, extra hop for uncacheable requests (mitigated by warm connections to origins)</td></tr>
+      <tr><td><b>Client-side</b></td><td>Apps know several endpoints and fail over themselves</td><td>Fast, no dependency</td><td>Logic in every client, harder to change</td></tr>
+    </table></div>
+    <p><b>Active-active vs active-passive</b>: active-active serves from all regions all the time (capacity proven, faster failover, but data replication and conflict handling are harder); active-passive keeps a warm or cold standby (simpler data story, but failover is rarely exercised and often fails when needed). Covered in depth in the multi-region lesson.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="cdn">
+    <h2>7. CDN: caching at the edge ▶</h2>
+    <p class="lead">A CDN serves content from points of presence close to users. It cuts latency, offloads the origin, and absorbs spikes and attacks. Its effectiveness is all about the <b>hit ratio</b>, which depends on cache keys and TTLs.</p>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Pull CDN</b> (normal): the edge fetches from the origin on a miss. <b>Push</b>: you upload content ahead of time (large media launches).</li>
+          <li><b>Cache key</b>: URL plus whichever headers / query strings / cookies vary the response. Too much in the key → low hit ratio; too little → users see each other's content.</li>
+          <li><b>TTL</b> via <code>Cache-Control: public, max-age=…, s-maxage=…</code>, <code>stale-while-revalidate</code>, <code>stale-if-error</code> (serve stale when the origin is down).</li>
+          <li><b>Invalidation</b>: prefer <b>versioned URLs</b> (<code>app.3f9c1.js</code>) to purges. Purges are slow to propagate and a purge-all sends a stampede to the origin.</li>
+          <li><b>Origin shield</b>: a mid-tier cache so a miss in 200 PoPs doesn't mean 200 origin requests.</li>
+          <li><b>Dynamic content</b> still benefits: TLS termination near the user, warm connections and optimised routing to the origin, edge compute for redirects, auth checks, A/B.</li>
+          <li><b>Private content</b>: signed URLs / cookies with short expiry; never cache responses that depend on the user unless the key includes the user.</li>
+        </ul>
+      </div>
+      <div>
+        <div class="form">
+          <label><span>Requests/s at the edge <b id="cd-rv"></b></span><input type="range" id="cd-r" min="1000" max="500000" step="1000" value="100000"></label>
+          <label><span>Average object size <b id="cd-sv"></b></span><input type="range" id="cd-s" min="1" max="2000" step="1" value="200"></label>
+          <label><span>Edge hit ratio <b id="cd-hv"></b></span><input type="range" id="cd-h" min="0" max="99" value="90"></label>
+          <label><span>Origin shield (catches half of edge misses) <b id="cd-shv"></b></span><input type="checkbox" id="cd-sh" checked></label>
+        </div>
+        <div class="kpis" id="cd-kpis" style="grid-template-columns:1fr 1fr"></div>
+        <p class="simnote" id="cd-note"></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="gateway">
+    <h2>8. API gateways &amp; reverse proxies</h2>
+    <p class="lead">An API gateway is an L7 reverse proxy for APIs with policy: it's the single front door that handles cross-cutting concerns so services don't each reimplement them.</p>
+    <div class="two">
+      <div>
+        <h3>Belongs in the gateway</h3>
+        <ul>
+          <li>Routing by host / path / version to backend services</li>
+          <li>Authentication (validate JWT / API key), coarse authorisation</li>
+          <li>Rate limiting, quotas, per-tenant plans</li>
+          <li>TLS, CORS, request size limits, IP filtering, WAF integration</li>
+          <li>Request / response transformation for legacy clients, versioning</li>
+          <li>Observability: access logs, correlation IDs, metrics</li>
+          <li>Developer portal, subscription keys (API Management products)</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Doesn't belong in the gateway</h3>
+        <ul>
+          <li>Business logic and orchestration of many services (that becomes a distributed monolith); use a <a href="../05-microservices/service-communication.html">BFF</a> or a real service instead</li>
+          <li>Fine-grained, data-dependent authorisation (the service owns its data)</li>
+          <li>Long synchronous fan-out chains</li>
+        </ul>
+        <div class="tablewrap"><table>
+          <tr><th></th><th>Load balancer</th><th>API gateway</th><th>Service mesh</th></tr>
+          <tr><td>Traffic</td><td>North-south</td><td>North-south (APIs)</td><td>East-west (service to service)</td></tr>
+          <tr><td>Focus</td><td>Distribute, health</td><td>API policy, product</td><td>mTLS, retries, telemetry between services</td></tr>
+          <tr><td>Examples</td><td>ALB, App Gateway</td><td>Azure APIM, Amazon API Gateway, Kong</td><td>Istio, Linkerd</td></tr>
+        </table></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="clouds">
+    <h2>9. Azure &amp; AWS building blocks</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Function</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Authoritative DNS</td><td>Azure DNS (public and private zones)</td><td>Route 53 (hosted zones)</td></tr>
+      <tr><td>DNS-based global routing</td><td>Traffic Manager</td><td>Route 53 routing policies + health checks</td></tr>
+      <tr><td>Anycast global L7 + CDN + WAF</td><td>Azure Front Door</td><td>CloudFront (+ AWS WAF)</td></tr>
+      <tr><td>Anycast global L4</td><td>Cross-region Load Balancer</td><td>Global Accelerator</td></tr>
+      <tr><td>Regional L7</td><td>Application Gateway (+ WAF), Application Gateway for Containers</td><td>Application Load Balancer</td></tr>
+      <tr><td>Regional L4</td><td>Azure Load Balancer (Standard)</td><td>Network Load Balancer</td></tr>
+      <tr><td>API gateway</td><td>API Management</td><td>Amazon API Gateway</td></tr>
+      <tr><td>DDoS</td><td>DDoS Protection</td><td>Shield (Standard / Advanced)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="incidents">
+    <h2>10. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>Regional failover "worked" but 20% of users saw errors for an hour</td><td>DNS TTL of 3600 s, plus mobile apps caching the resolved IP</td><td>Low TTLs on failover records; anycast front door for critical paths</td></tr>
+      <tr><td>All instances marked unhealthy at once; total outage</td><td>Health check called the database; a short DB blip failed every probe</td><td>Shallow readiness probes; let dependency failures degrade, not de-register</td></tr>
+      <tr><td>One pod at 100% CPU, others idle, for a gRPC service</td><td>L4 balancing of long-lived HTTP/2 connections</td><td>L7 / gRPC-aware balancing or client-side load balancing</td></tr>
+      <tr><td>Users saw another user's account page</td><td>CDN cached a personalised response; cache key had no user / auth component</td><td><code>Cache-Control: private</code> for personalised responses; review cache rules</td></tr>
+      <tr><td>Origin overloaded right after a deploy</td><td>Purge-all on the CDN; every edge missed simultaneously</td><td>Versioned assets instead of purges; origin shield; stale-while-revalidate</td></tr>
+      <tr><td>Newly added server crashed repeatedly at scale-out</td><td>Least-connections sent it a burst while its caches and JIT were cold</td><td>Slow start / warm-up period on the load balancer</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="qa">
+    <h2>11. Interview Q&amp;A</h2>
+    <details><summary>What happens when you type a URL into a browser?</summary>DNS resolution (browser and OS caches, recursive resolver, possibly root → TLD → authoritative), TCP handshake (or QUIC for HTTP/3), TLS handshake with certificate validation, HTTP request to the edge (CDN may answer from cache), otherwise forwarded through load balancers and gateway to a service, which may call caches and databases. The response streams back; the browser parses HTML and fetches sub-resources, mostly from the CDN.</details>
+    <details><summary>L4 vs L7 load balancer: when do you use which?</summary>L4 for raw throughput, non-HTTP protocols, static IPs and preserving client IPs. L7 when you need routing by path or host, TLS termination, per-request balancing (HTTP/2, gRPC), WAF, retries or canary weights. Commonly both: L4 in front for scale and IPs, L7 behind it, or a managed L7 that's already distributed.</details>
+    <details><summary>Which load-balancing algorithm would you choose?</summary>Least outstanding requests (or power of two choices, which approximates it cheaply in a distributed balancer) for most HTTP services: it adapts to slow or degraded instances. Round robin is fine for uniform, short requests. Weighted variants for mixed instance sizes. Consistent hashing only when you need affinity (caches, sharded state), with protection against hot keys.</details>
+    <details><summary>Why is DNS failover slow, and what do you do about it?</summary>Health checks must detect the failure, then cached answers expire only after their TTL, and some clients ignore TTLs entirely. Use low TTLs for failover records, fast health checks, and for critical paths an anycast global load balancer (Front Door, Global Accelerator) where clients keep the same IP and the edge reroutes in seconds.</details>
+    <details><summary>How does a CDN help a dynamic API?</summary>TLS and TCP terminate close to the user (fewer long round trips), the edge keeps warm, optimised connections to the origin, short-TTL or stale-while-revalidate caching of semi-static responses, edge compute for redirects and auth checks, plus WAF and DDoS absorption.</details>
+    <details><summary>How do you invalidate CDN content safely?</summary>Prefer immutable, versioned URLs for static assets (content hash in the file name) with long TTLs, so there's nothing to purge. For mutable content use short TTLs with stale-while-revalidate, targeted purges by path or tag, never purge-all on a busy site, and an origin shield to absorb misses.</details>
+    <details><summary>What should an API gateway do, and what shouldn't it?</summary>Do: routing, authentication, rate limiting and quotas, TLS, request validation and size limits, transformations for versioning, logging and metrics, developer onboarding. Don't: business logic, orchestration of many services, data-dependent authorisation. Keep it thin and highly available; it's on every request's path.</details>
+    <details><summary>How do sticky sessions affect scaling?</summary>They pin a user to an instance, so load is uneven, scale-out doesn't rebalance existing users, and when that instance dies the session is lost. Prefer stateless services with session state in a distributed cache or token. Use affinity only for cache locality or legacy apps, with a fallback.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 3. DNS vs anycast failover ---------- */
+  const FO = [
+    { id: 'dns300', name: 'DNS failover, TTL 300 s', detect: 90, ttl: 300, dns: true },
+    { id: 'dns60', name: 'DNS failover, TTL 60 s', detect: 90, ttl: 60, dns: true },
+    { id: 'dns30', name: 'DNS failover, TTL 30 s, fast probes', detect: 30, ttl: 30, dns: true },
+    { id: 'anycast', name: 'Anycast global LB', detect: 20, ttl: 0, dns: false }
+  ];
+  const T_END = 1800;
+  function foErr(o, t, stale, holdS) {           // % of requests failing t seconds after the region died
+    if (t < o.detect) return 100;
+    if (!o.dns) return 0;
+    const x = t - o.detect;
+    const normal = Math.max(0, 1 - x / o.ttl), sticky = Math.max(0, 1 - x / holdS);
+    return 100 * ((1 - stale) * normal + stale * sticky);
+  }
+  function failover(stale, holdMin) {
+    const holdS = holdMin * 60;
+    return FO.map(o => {
+      let area = 0, t99 = null, t95 = null;
+      for (let t = 0; t <= T_END; t++) {
+        const e = foErr(o, t, stale, holdS); area += e / 100;
+        if (t95 === null && e <= 5) t95 = t;
+        if (t99 === null && e <= 1) t99 = t;
+      }
+      return { ...o, area, t95, t99 };
+    });
+  }
+  const fmtT = s => s === null ? '> 30 min' : s >= 60 ? (s / 60).toFixed(s % 60 ? 1 : 0) + ' min' : s + ' s';
+  function renderFo() {
+    const stale = +$('fo-s').value / 100, hold = +$('fo-h').value, sel = $('fo-sel').value;
+    $('fo-sv').textContent = Math.round(stale * 100) + '%'; $('fo-hv').textContent = hold + ' min';
+    const res = failover(stale, hold);
+    const W = 760, H = 240, X0 = 46, Y0 = 16, PW = W - X0 - 14, PH = H - Y0 - 34, x = t => X0 + t / T_END * PW, y = e => Y0 + PH - e / 100 * PH;
+    let s = '';
+    [0, 25, 50, 75, 100].forEach(v => s += '<line x1="' + X0 + '" x2="' + (X0 + PW) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="var(--border)"/><text x="' + (X0 - 6) + '" y="' + (y(v) + 4) + '" font-size="10" text-anchor="end" fill="var(--muted)">' + v + '%</text>');
+    [0, 300, 600, 900, 1200, 1500, 1800].forEach(t => s += '<text x="' + x(t) + '" y="' + (H - 14) + '" font-size="10" text-anchor="middle" fill="var(--muted)">' + (t / 60) + ' min</text>');
+    s += '<text x="' + (X0 + PW) + '" y="' + (H - 2) + '" font-size="10" text-anchor="end" fill="var(--muted)">time since the region failed · % of requests failing</text>';
+    const cols = { dns300: '#dc2626', dns60: '#f59e0b', dns30: '#7c3aed', anycast: '#16a34a' };
+    res.forEach(r => {
+      const pts = []; for (let t = 0; t <= T_END; t += 5) pts.push(x(t).toFixed(1) + ',' + y(foErr(r, t, stale, hold * 60)).toFixed(1));
+      s += '<polyline fill="none" stroke="' + cols[r.id] + '" stroke-width="' + (r.id === sel ? 3.2 : 1.4) + '" opacity="' + (r.id === sel ? 1 : .55) + '" points="' + pts.join(' ') + '"/>';
+    });
+    $('fo-svg').innerHTML = s;
+    $('fo-table').innerHTML = '<tr><th>Option</th><th>Detect</th><th>Back to 95% success</th><th>Back to 99%</th><th>Failed request-seconds (×rate)</th></tr>' +
+      res.map(r => '<tr' + (r.id === sel ? ' style="font-weight:700"' : '') + '><td><span style="color:' + cols[r.id] + '">■</span> ' + r.name + '</td><td>' + r.detect + ' s</td><td>' + fmtT(r.t95) + '</td><td>' + fmtT(r.t99) + '</td><td>' + Math.round(r.area).toLocaleString() + '</td></tr>').join('');
+    return res;
+  }
+  ['fo-s', 'fo-h', 'fo-sel'].forEach(id => { $(id).oninput = renderFo; $(id).onchange = renderFo; });
+  renderFo();
+
+  /* ---------- 5. Load-balancing algorithms ---------- */
+  function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  const SCEN = {
+    uniform: { speeds: [1, 1, 1, 1, 1, 1], hot: 0 },
+    degraded: { speeds: [1, 1, 1, 1, 1, 0.25], hot: 0 },
+    hetero: { speeds: [2, 2, 1, 1, 1, 1], hot: 0, weights: [2, 2, 1, 1, 1, 1] },
+    hot: { speeds: [1, 1, 1, 1, 1, 1], hot: 0.3 }
+  };
+  const ALGOS = [
+    { id: 'rr', name: 'Round robin' },
+    { id: 'random', name: 'Random' },
+    { id: 'wrr', name: 'Weighted round robin' },
+    { id: 'least', name: 'Least outstanding requests' },
+    { id: 'p2c', name: 'Power of two choices' },
+    { id: 'hash', name: 'Hash by client (affinity)' }
+  ];
+  function simulate(alg, scen, load, N) {
+    N = N || 20000;
+    const S = SCEN[scen], n = S.speeds.length, mean = 10;
+    const lambda = load * S.speeds.reduce((a, b) => a + b, 0) / mean;
+    const rA = rng(11), rS = rng(22), rC = rng(33), rP = rng(44);
+    const free = new Array(n).fill(0), fin = Array.from({ length: n }, () => []), ptr = new Array(n).fill(0), count = new Array(n).fill(0), busy = new Array(n).fill(0);
+    const wl = []; (S.weights || new Array(n).fill(1)).forEach((w, i) => { for (let k = 0; k < w; k++) wl.push(i); });
+    const out = (i, t) => { while (ptr[i] < fin[i].length && fin[i][ptr[i]] <= t) ptr[i]++; return fin[i].length - ptr[i]; };
+    let t = 0, maxQ = 0; const lat = new Float64Array(N);
+    for (let k = 0; k < N; k++) {
+      t += -Math.log(1 - rA()) / lambda;
+      const base = -Math.log(1 - rS()) * mean;
+      const client = rC() < S.hot ? 0 : 1 + Math.floor(rC() * 500);
+      const pa = rP(), pb = rP();
+      let i;
+      if (alg === 'rr') i = k % n;
+      else if (alg === 'random') i = Math.floor(pa * n);
+      else if (alg === 'wrr') i = wl[k % wl.length];
+      else if (alg === 'least') { let best = Infinity; for (let j = 0; j < n; j++) { const c = (k + j) % n, o = out(c, t); if (o < best) { best = o; i = c; } } }
+      else if (alg === 'p2c') { const a = Math.floor(pa * n); let b = Math.floor(pb * (n - 1)); if (b >= a) b++; i = out(a, t) <= out(b, t) ? a : b; }
+      else i = (Math.imul(client, 2654435761) >>> 0) % n;
+      const svc = base / S.speeds[i], start = Math.max(t, free[i]), f = start + svc;
+      maxQ = Math.max(maxQ, out(i, t) + 1);
+      free[i] = f; fin[i].push(f); count[i]++; busy[i] += svc; lat[k] = f - t;
+    }
+    const sorted = Array.from(lat).sort((a, b) => a - b), q = p => sorted[Math.min(N - 1, Math.floor(p * N))];
+    const util = busy.map(b => b / t);
+    return { p50: q(0.5), p99: q(0.99), mean: sorted.reduce((a, b) => a + b, 0) / N, maxQ, shares: count.map(c => c / N), util, speeds: S.speeds };
+  }
+  let scen = 'uniform', selA = 'least';
+  const STORY = {
+    uniform: 'With identical servers and short requests every algorithm is close; round robin is perfectly fine. Least-outstanding and power of two choices still trim the tail because they avoid servers that happen to have a queue right now.',
+    degraded: 'One server is 4× slower but still passes health checks. Round robin and random keep sending it a full share, so its queue grows without bound and the p99 explodes. Weighted round robin does not help either: weights are static and cannot see that the server is struggling. Least-outstanding and power of two choices notice the queue and route around it: this is why they are the default in modern proxies (Envoy, NGINX least_conn, ALB least outstanding requests).',
+    hetero: 'Two servers have twice the capacity. Plain round robin overloads the small ones; weighted round robin fixes it if you configure the weights correctly. Least-outstanding gets there without any configuration.',
+    hot: 'One client sends 30% of all traffic. Per-request algorithms spread it out; hashing by client pins it to one server, which is overloaded while the others idle. Affinity is only worth it when you need locality (caches, sharded state), and then you need hot-key protection.'
+  };
+  function renderLb() {
+    const load = +$('lb-l').value / 100; $('lb-lv').textContent = Math.round(load * 100) + '%';
+    const res = ALGOS.map(a => ({ a, r: simulate(a.id, scen, load) }));
+    const best = Math.min(...res.map(x => x.r.p99));
+    const cls = v => v <= best * 1.5 ? 'good' : v <= best * 4 ? 'meh' : 'bad';
+    const ms = v => v >= 1000 ? (v / 1000).toFixed(1) + ' s' : v.toFixed(0) + ' ms';
+    $('lb-table').innerHTML = '<tr><th>Algorithm</th><th>p50</th><th>p99</th><th>Max queue</th><th>Busiest server load</th></tr>' + res.map(({ a, r }) =>
+      '<tr data-a="' + a.id + '"' + (a.id === selA ? ' class="sel"' : '') + '><td><b>' + a.name + '</b></td><td>' + ms(r.p50) + '</td><td class="' + cls(r.p99) + '">' + ms(r.p99) + '</td><td>' + r.maxQ + '</td>' + (Math.max(...r.util) > 1 ? '<td class="bad">' + Math.round(Math.max(...r.util) * 100) + '% (overloaded)' : '<td>' + Math.round(Math.max(...r.util) * 100) + '%') + '</td></tr>').join('');
+    document.querySelectorAll('#lb-table tr[data-a]').forEach(tr => tr.onclick = () => { selA = tr.dataset.a; renderLb(); });
+    const r = res.find(x => x.a.id === selA).r;
+    $('lb-srv').innerHTML = r.util.map((u, i) => '<div>Server ' + (i + 1) + (r.speeds[i] !== 1 ? ' <small>(' + (r.speeds[i] > 1 ? r.speeds[i] + '× bigger' : '4× slower') + ')</small>' : '') +
+      '<div class="bar"><i class="' + (u > 0.97 ? 'hot' : '') + '" style="height:' + Math.min(100, u * 100) + '%"></i></div><b>' + Math.round(Math.min(1, u) * 100) + '%</b> ' + (u > 1 ? '<span style="color:var(--bad)">overloaded (' + Math.round(u * 100) + '% offered)</span>' : 'busy') + '<br>' + Math.round(r.shares[i] * 100) + '% of requests</div>').join('');
+    $('lb-story').innerHTML = STORY[scen];
+    return res;
+  }
+  document.querySelectorAll('#lb-scen button').forEach(b => b.onclick = () => {
+    scen = b.dataset.s; document.querySelectorAll('#lb-scen button').forEach(x => x.classList.toggle('on', x === b)); renderLb();
+  });
+  $('lb-l').onchange = renderLb; $('lb-l').oninput = () => { $('lb-lv').textContent = $('lb-l').value + '%'; };
+  renderLb();
+
+  /* ---------- 7. CDN calculator ---------- */
+  function cdn(rps, kb, hit, shield) {
+    const miss = rps * (1 - hit), origin = miss * (shield ? 0.5 : 1);
+    const edgeMs = 20, originMs = 180, shieldMs = 60;
+    const lat = hit * edgeMs + (1 - hit) * (shield ? 0.5 * (edgeMs + shieldMs) + 0.5 * (edgeMs + originMs) : edgeMs + originMs);
+    return { origin, originGbps: origin * kb * 1000 * 8 / 1e9, edgeGbps: rps * kb * 1000 * 8 / 1e9, lat };
+  }
+  function renderCdn() {
+    const rps = +$('cd-r').value, kb = +$('cd-s').value, hit = +$('cd-h').value / 100, sh = $('cd-sh').checked;
+    $('cd-rv').textContent = rps.toLocaleString(); $('cd-sv').textContent = kb >= 1000 ? (kb / 1000).toFixed(1) + ' MB' : kb + ' KB'; $('cd-hv').textContent = Math.round(hit * 100) + '%'; $('cd-shv').textContent = sh ? 'on' : 'off';
+    const r = cdn(rps, kb, hit, sh), none = cdn(rps, kb, 0, false);
+    $('cd-kpis').innerHTML = [
+      ['Origin requests/s', Math.round(r.origin).toLocaleString(), r.origin > 20000 ? 'bad' : r.origin > 5000 ? 'meh' : 'good', 'vs ' + rps.toLocaleString() + ' without a CDN'],
+      ['Origin egress', r.originGbps.toFixed(2) + ' Gbps', r.originGbps > 10 ? 'bad' : r.originGbps > 2 ? 'meh' : 'good', 'edge serves ' + r.edgeGbps.toFixed(1) + ' Gbps'],
+      ['Average latency', Math.round(r.lat) + ' ms', r.lat > 100 ? 'bad' : r.lat > 50 ? 'meh' : 'good', 'vs ' + Math.round(none.lat) + ' ms all from origin'],
+      ['Origin offload', Math.round((1 - r.origin / rps) * 100) + '%', 'good', sh ? 'edge + shield' : 'edge only']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('cd-note').innerHTML = 'Going from 90% to 99% hit ratio cuts origin load by 10×, not 9%: the miss rate is what the origin sees. Assumes ~20 ms to the edge, ~180 ms edge → distant origin, ~60 ms edge → shield.';
+    return r;
+  }
+  ['cd-r', 'cd-s', 'cd-h', 'cd-sh'].forEach(id => { $(id).oninput = renderCdn; $(id).onchange = renderCdn; });
+  renderCdn();
+
+  window.__edgeSim = { simulate, failover, cdn, SCEN, ALGOS };
+})();
+</script>
+</body>
+</html>

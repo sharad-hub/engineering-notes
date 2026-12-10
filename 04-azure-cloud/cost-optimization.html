@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Azure Cost Optimization &amp; FinOps: Investigating Bills, Reservations, Savings Plans, Autoscale (and AWS)</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #65a30d; --c-soft: #ecfccb; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #1a2e05; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  .tabs button.on { background: var(--c); color: #fff; border-color: var(--c); }
+  .ce td.num, .ce th.num { text-align: right; font-family: Consolas, monospace; }
+  .ce td.up { color: var(--bad); font-weight: 600; } .ce td.down { color: var(--ok); }
+  .ce .barcell { width: 26%; }
+  .ce .bar { height: 10px; background: var(--bad); border-radius: 3px; }
+  .ce .bar.neg { background: var(--ok); }
+  .causes { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 6px 14px; margin: 10px 0; font-size: .86rem; }
+  .causes label { display: flex; gap: 6px; align-items: flex-start; }
+  .causes label.right { color: var(--ok); } .causes label.wrong { color: var(--bad); } .causes label.missed { color: var(--warn); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .wf { display: flex; flex-direction: column; gap: 5px; margin: 10px 0; }
+  .wf .row { display: grid; grid-template-columns: 210px 1fr 100px; gap: 8px; align-items: center; font-size: .84rem; }
+  .wf .track { position: relative; height: 18px; background: var(--bg); border: 1px solid var(--border); border-radius: 5px; }
+  .wf .seg { position: absolute; top: 0; bottom: 0; border-radius: 4px; }
+  .wf b { font-family: Consolas, monospace; text-align: right; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } .wf .row { grid-template-columns: 120px 1fr 80px; } }
+</style>
+</head>
+<body style="--accent:#65a30d">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure Cloud topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>💰 Cost optimization &amp; FinOps</h1>
+    <p>Part 17 of the Azure &amp; AWS Cloud series. The FinOps loop, getting cost visibility with tags, budgets and anomaly alerts, investigating a sudden bill increase, the main savings levers, reservations vs savings plans vs spot, architecture decisions that drive cost (egress, logs, private endpoints), and the AWS tools. With a cost analysis investigation and a savings waterfall simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#finops">1. The FinOps loop</a>
+    <a href="#visibility">2. Visibility first</a>
+    <a href="#bill">3. “The bill went up 40%” ▶</a>
+    <a href="#levers">4. The savings levers</a>
+    <a href="#commit">5. Reservations, savings plans, spot</a>
+    <a href="#wf">6. Savings waterfall ▶</a>
+    <a href="#arch">7. Architecture drives cost</a>
+    <a href="#aws">8. The AWS side</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="finops">
+    <h2>1. The FinOps loop</h2>
+    <p>Cloud cost is an engineering concern, not just a finance one: every architecture and scaling decision is a spending decision. <b>FinOps</b> is the practice of making teams accountable for their cloud spend, in three repeating phases:</p>
+    <ul>
+      <li><b>Inform</b>: allocate every cost to a team, product or customer (tags, subscriptions), show it to them (showback) or charge it (chargeback), and track <b>unit economics</b> such as cost per order or cost per tenant.</li>
+      <li><b>Optimize</b>: rate optimization (commitments, licensing, pricing models) and usage optimization (right-sizing, autoscale, turning things off, better architecture).</li>
+      <li><b>Operate</b>: budgets, anomaly alerts, policies, reviews in sprint planning, cost checks in design reviews and pull requests.</li>
+    </ul>
+    <p>Rising cost is not bad by itself if revenue or usage rose with it. The question is whether <b>cost per unit of value</b> is stable or falling.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="visibility">
+    <h2>2. Visibility first</h2>
+    <ul>
+      <li><b>Cost Management + Billing</b>: cost analysis by service, resource group, resource, meter, tag, location; amortized view to spread reservations over their term; forecasts.</li>
+      <li><b>Tagging</b>: <code>costCenter</code>, <code>owner</code>, <code>env</code>, <code>app</code> enforced with Azure Policy (deny or modify/inherit from the resource group). Untagged cost is unowned cost.</li>
+      <li><b>Budgets</b> per subscription or resource group with alerts at actual and forecast thresholds; action groups can trigger automation (for example, shut down a sandbox).</li>
+      <li><b>Anomaly alerts</b> catch an unexpected daily spike within a day or two instead of at month end.</li>
+      <li><b>Exports</b> of cost data (FOCUS format) to storage for Power BI or Fabric dashboards with unit costs.</li>
+      <li><b>Azure Advisor</b> cost recommendations: idle and underused resources, right-sizing, reservation and savings plan purchase recommendations.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="bill">
+    <h2>3. “The bill went up 40%” ▶</h2>
+    <p class="lead">Last month cost $28,000; this month $39,200. Slice the cost data like you would in Cost analysis (amortized costs), then tick the causes you believe explain the increase and check your diagnosis.</p>
+    <div class="tabs" id="bl-tabs"></div>
+    <div class="tablewrap"><table class="ce" id="bl-table"></table></div>
+    <div class="causes" id="bl-causes"></div>
+    <button id="bl-check">Check diagnosis</button>
+    <div class="callout info" id="bl-note" style="margin-top:10px"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="levers">
+    <h2>4. The savings levers</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Lever</th><th>Typical saving</th><th>How</th></tr>
+      <tr><td><b>Delete waste</b></td><td>5–15% in most estates</td><td>Unattached disks, old snapshots, idle public IPs, empty App Service plans, forgotten test environments, stopped-but-not-deallocated VMs</td></tr>
+      <tr><td><b>Right-size</b></td><td>20–50% of the resource</td><td>Use CPU/memory percentiles over weeks, not peaks of a day; newer VM generations and AMD/Arm (Cobalt, Ampere) sizes are cheaper per core</td></tr>
+      <tr><td><b>Autoscale &amp; scale to zero</b></td><td>Depends on how peaky the load is</td><td>VMSS/AKS autoscaler, KEDA, Container Apps and Functions scale to zero, SQL serverless auto-pause</td></tr>
+      <tr><td><b>Schedules</b></td><td>~65% of non-prod compute</td><td>Run dev/test 12 hours on weekdays only; start/stop VMs, scale AKS node pools to zero at night</td></tr>
+      <tr><td><b>Commitments</b></td><td>Up to ~40% (1 year) to ~65% (3 years)</td><td>Reservations and savings plans for the steady baseline (section 5)</td></tr>
+      <tr><td><b>Licensing</b></td><td>Large for Windows / SQL Server</td><td>Azure Hybrid Benefit for existing licences, Dev/Test subscriptions without licence charges, Linux where possible</td></tr>
+      <tr><td><b>Spot</b></td><td>Up to ~90% of compute</td><td>Interruptible work: batch, CI agents, AKS spot node pools for tolerant workloads</td></tr>
+      <tr><td><b>Data tiering</b></td><td>50–90% of storage</td><td>Lifecycle policies (see the storage lesson), archive old backups, shorter log retention</td></tr>
+      <tr><td><b>Telemetry</b></td><td>Often 10–30% of the bill</td><td>Sampling, log levels, Basic/Auxiliary log tables, DCR filters (see the monitoring lesson)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="commit">
+    <h2>5. Reservations, savings plans, spot</h2>
+    <ul>
+      <li><b>Reservations</b>: commit to a specific resource type (a VM size family in a region, SQL vCores, Cosmos DB RU/s, Redis, App Service, storage capacity) for 1 or 3 years. Highest discount; with instance size flexibility a reservation covers other sizes in the same family. Can be exchanged within limits.</li>
+      <li><b>Savings plan for compute</b>: commit to an hourly spend (e.g. $20/hour) for 1 or 3 years across VMs, App Service Premium, Functions Premium, Container Apps and more, in any region. Slightly lower discount, much more flexible.</li>
+      <li>Typical approach: savings plan for the stable compute baseline that may move between services or regions; reservations for very stable resources such as databases. Commit only to the <b>minimum</b> you will use every hour: unused commitment is wasted, and the excess above it is billed at pay-as-you-go anyway.</li>
+      <li><b>Spot VMs</b>: spare capacity with up to ~90% discount that Azure can evict with 30 seconds’ notice. Only for workloads that tolerate interruption (and design for it: checkpoints, idempotent jobs).</li>
+      <li>Benefits apply automatically; review utilization monthly in Cost Management and adjust scope (shared across subscriptions is usually best).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="wf">
+    <h2>6. Savings waterfall ▶</h2>
+    <p class="lead">A compute estate (VMs or AKS nodes) sized for its peak and running all month at pay-as-you-go. Apply levers in the usual order (eliminate and reduce usage first, then commit to what remains) and watch the monthly cost fall. Discounts are rough typical values.</p>
+    <div class="form">
+      <label><span>Cores provisioned for peak <b id="wf-pv"></b></span><input type="range" id="wf-p" min="16" max="2000" step="8" value="400"></label>
+      <label><span>Minimum load as share of peak <b id="wf-bv"></b></span><input type="range" id="wf-b" min="5" max="100" step="5" value="40"></label>
+      <label><span>Peak hours per day <b id="wf-hv"></b></span><input type="range" id="wf-h" min="1" max="24" step="1" value="8"></label>
+      <label><span>Share that is dev/test <b id="wf-nv"></b></span><input type="range" id="wf-n" min="0" max="80" step="5" value="30"></label>
+      <label><span>Share that is interruptible batch <b id="wf-sv"></b></span><input type="range" id="wf-s" min="0" max="60" step="5" value="10"></label>
+      <label><span>Commitment</span><select id="wf-c"><option value="none">None</option><option value="sp1">Savings plan, 1 year</option><option value="sp3">Savings plan, 3 years</option><option value="ri1">Reservation, 1 year</option><option value="ri3" selected>Reservation, 3 years</option></select></label>
+      <label><span>Commitment covers <b id="wf-cvv"></b></span><input type="range" id="wf-cv" min="0" max="150" step="5" value="100"></label>
+      <label class="ck"><input type="checkbox" id="wf-as" checked> Autoscale production</label>
+      <label class="ck"><input type="checkbox" id="wf-sch" checked> Schedule dev/test (weekdays 12 h)</label>
+      <label class="ck"><input type="checkbox" id="wf-spot" checked> Spot for batch</label>
+    </div>
+    <div class="wf" id="wf-rows"></div>
+    <div class="kpis" id="wf-kpis"></div>
+    <div class="callout info" id="wf-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="arch">
+    <h2>7. Architecture drives cost</h2>
+    <ul>
+      <li><b>Data transfer</b>: inbound is free; outbound to the internet, between regions and (on AWS) between AZs is charged. Chatty cross-region calls, replicating everything everywhere, and serving large files without a CDN add up fast.</li>
+      <li><b>Per-GB networking</b>: private endpoints, NAT gateways, Azure Firewall and VPN/ExpressRoute gateways charge per hour and per GB processed. Hundreds of private endpoints across environments are a real line item.</li>
+      <li><b>Telemetry</b>: verbose logs and traces from many microservices can cost more than the services themselves.</li>
+      <li><b>Per-tenant cost</b>: database-per-tenant gives isolation but a minimum cost per tenant; pooled models are cheaper per tenant (see the multi-tenant API lesson). Know your cost per customer.</li>
+      <li><b>Idle minimums</b>: Premium SKUs, always-on instances, min replicas and provisioned throughput are paid even at zero traffic; choose consumption-based services for spiky or low-volume workloads.</li>
+      <li><b>Caching and CDN</b> reduce compute, database RU/DTU and egress at once.</li>
+      <li>Put cost into design reviews: estimate monthly cost with the pricing calculator for each option, as one of the trade-offs.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="aws">
+    <h2>8. The AWS side</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Azure</th><th>AWS</th><th>Notes</th></tr>
+      <tr><td>Cost Management cost analysis</td><td>Cost Explorer, Cost and Usage Report (CUR 2.0 / FOCUS exports)</td><td></td></tr>
+      <tr><td>Budgets, anomaly alerts</td><td>AWS Budgets, Cost Anomaly Detection</td><td></td></tr>
+      <tr><td>Azure Advisor (cost)</td><td>Compute Optimizer, Trusted Advisor, Cost Optimization Hub</td><td></td></tr>
+      <tr><td>Reservations</td><td>Reserved Instances (EC2, RDS, ElastiCache, OpenSearch, Redshift)</td><td></td></tr>
+      <tr><td>Savings plan for compute</td><td>Compute Savings Plans / EC2 Instance Savings Plans</td><td>Compute SP also covers Fargate and Lambda</td></tr>
+      <tr><td>Spot VMs</td><td>Spot Instances (2-minute interruption notice)</td><td></td></tr>
+      <tr><td>Azure Hybrid Benefit</td><td>Bring your own licence on dedicated hosts; License Manager</td><td>Azure is generally cheaper for Windows / SQL Server licensing</td></tr>
+      <tr><td>Cobalt / Ampere Arm VMs</td><td>Graviton</td><td>Typically 20–40% better price-performance</td></tr>
+      <tr><td>Blob lifecycle</td><td>S3 lifecycle, Intelligent-Tiering</td><td></td></tr>
+      <tr><td>Tags + policy</td><td>Cost allocation tags, tag policies in Organizations</td><td></td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>The Azure bill went up 40% this month. How do you investigate?</summary>Use amortized cost analysis and compare month over month, grouped by service, then resource group, then meter, to find which lines grew. Check whether usage grew too (more orders) or only cost. Look for the usual suspects: a reservation or savings plan that expired (costs jump to pay-as-you-go), new resources without owners (a forgotten load test), log ingestion spikes after a deploy, data transfer after an architecture change, autoscale stuck at max, a SKU upgrade. Confirm in activity logs who changed what, fix the causes, then prevent recurrence: anomaly alerts, budgets, tag policies, reservation expiry alerts with auto-renew, and cost checks in reviews.</details>
+    <details><summary>Reservations or savings plans?</summary>Reservations give the biggest discount for a specific SKU family and region, good for stable databases and VM fleets that won’t change. Savings plans commit to an hourly spend across many compute services and regions, slightly less discount but flexible as you modernize (VMs to containers, region moves). Commit only to the always-on baseline, review utilization monthly, and mix both.</details>
+    <details><summary>How do you cut the cost of non-production environments?</summary>Schedules (stop at night and weekends), smaller SKUs, scale-to-zero services, Dev/Test pricing for licences, shared non-prod clusters with namespaces instead of one cluster per team, ephemeral environments per pull request torn down after merge, budgets with alerts, and auto-deletion of sandboxes.</details>
+    <details><summary>What hidden costs show up in cloud-native architectures?</summary>Data transfer between regions and zones, NAT gateway and firewall per-GB processing, private endpoint hours and data processing, log and trace ingestion, minimum instance counts on premium plans, per-request API gateway charges at high volume, and storage transactions for millions of small files.</details>
+    <details><summary>How do you make teams care about cost?</summary>Make it visible and owned: tagging and subscriptions per team, showback dashboards with unit costs, budgets and anomaly alerts routed to the owning team, cost as a non-functional requirement in design reviews, and celebrating savings. Central FinOps buys commitments and sets guardrails; teams optimize their own usage.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  // ---------- “bill went up” dataset ----------
+  const LINES = [
+    { service: 'Virtual Machines', rg: 'rg-erp-prod', meter: 'D8s v5 (reservation expired 2nd)', env: 'prod', owner: 'finance-it', last: 3000, now: 4800 },
+    { service: 'Virtual Machines (AKS nodes)', rg: 'rg-orders-prod', meter: 'D4s v5', env: 'prod', owner: 'orders', last: 6500, now: 6900 },
+    { service: 'Azure SQL Database', rg: 'rg-orders-prod', meter: 'vCore General Purpose', env: 'prod', owner: 'orders', last: 5000, now: 5100 },
+    { service: 'Azure SQL Database', rg: 'rg-loadtest', meter: 'vCore Business Critical 16', env: 'test', owner: '(untagged)', last: 0, now: 2300 },
+    { service: 'Virtual Machines (AKS nodes)', rg: 'rg-loadtest', meter: 'D8s v5', env: 'test', owner: '(untagged)', last: 0, now: 800 },
+    { service: 'Log Analytics', rg: 'rg-monitoring', meter: 'Analytics Logs data ingestion', env: 'prod', owner: 'platform', last: 2200, now: 6400 },
+    { service: 'Bandwidth', rg: 'rg-orders-prod', meter: 'Inter-region data transfer out', env: 'prod', owner: 'orders', last: 200, now: 1700 },
+    { service: 'Storage', rg: 'rg-orders-prod', meter: 'Hot LRS data stored', env: 'prod', owner: 'orders', last: 1800, now: 1900 },
+    { service: 'App Service', rg: 'rg-web-prod', meter: 'P1v3', env: 'prod', owner: 'web', last: 2400, now: 2400 },
+    { service: 'Azure Cosmos DB', rg: 'rg-catalog-prod', meter: 'Autoscale RU/s', env: 'prod', owner: 'catalog', last: 3000, now: 3000 },
+    { service: 'Azure Front Door', rg: 'rg-edge', meter: 'Requests + data transfer', env: 'prod', owner: 'platform', last: 1900, now: 1900 },
+    { service: 'Other (Key Vault, DNS, ...)', rg: 'various', meter: 'various', env: 'prod', owner: 'various', last: 2000, now: 2000 }
+  ];
+  const DIMS = { service: 'Service', rg: 'Resource group', meter: 'Meter', env: 'Tag: env', owner: 'Tag: owner' };
+  function breakdown(by) {
+    const m = new Map();
+    for (const l of LINES) { const k = l[by]; if (!m.has(k)) m.set(k, { key: k, last: 0, now: 0 }); const g = m.get(k); g.last += l.last; g.now += l.now; }
+    const rows = [...m.values()].map(g => Object.assign(g, { delta: g.now - g.last }));
+    rows.sort((a, b) => b.delta - a.delta || b.now - a.now);
+    const last = LINES.reduce((s, l) => s + l.last, 0), now = LINES.reduce((s, l) => s + l.now, 0);
+    return { rows, last, now, delta: now - last };
+  }
+  const CAUSES = [
+    { id: 'logs', text: 'Log ingestion jumped (verbose logging after a deploy)', real: true, amount: 4200, fix: 'Revert the log level, add sampling or a DCR filter, move verbose tables to Basic logs, and alert on daily ingestion.' },
+    { id: 'loadtest', text: 'A forgotten load-test environment is still running', real: true, amount: 3100, fix: 'Delete rg-loadtest, require owner/expiry tags by policy, and give load tests an automatic teardown.' },
+    { id: 'ri', text: 'A reservation expired, so VMs fell back to pay-as-you-go', real: true, amount: 1800, fix: 'Buy a new reservation or savings plan, turn on auto-renew and alert on expiry 30 days ahead.' },
+    { id: 'egress', text: 'New cross-region data transfer', real: true, amount: 1500, fix: 'Find the chatty cross-region path (e.g. an app reading from a replica in another region) and co-locate it, or cache.' },
+    { id: 'growth', text: 'Organic traffic growth in production', real: false, partial: true, fix: 'Real but small: AKS nodes and SQL grew about $500 together, in line with traffic.' },
+    { id: 'price', text: 'Azure raised its prices', real: false, fix: 'Meters with unchanged usage (App Service, Front Door, Cosmos) cost exactly the same: no price change.' },
+    { id: 'storage', text: 'Storage growth', real: false, fix: 'Storage grew $100: normal.' },
+    { id: 'cosmos', text: 'Cosmos DB autoscale running at max', real: false, fix: 'Cosmos DB cost is flat month over month.' }
+  ];
+  function diagnose(picked) {
+    const res = CAUSES.map(c => ({ id: c.id, status: c.real ? (picked.includes(c.id) ? 'right' : 'missed') : (picked.includes(c.id) ? (c.partial ? 'partial' : 'wrong') : 'ok'), fix: c.fix, amount: c.amount || 0 }));
+    const explained = res.filter(r => r.status === 'right').reduce((s, r) => s + r.amount, 0);
+    return { res, explained, share: explained / 11200, perfect: res.every(r => r.status === 'right' || r.status === 'ok') };
+  }
+
+  // ---------- savings waterfall ----------
+  const PAYG = 0.048;      // $ per core-hour, illustrative
+  const DISC = { none: 0, sp1: 0.28, sp3: 0.5, ri1: 0.36, ri3: 0.58 };
+  function waterfall(o) {
+    const H = 730, steps = [];
+    const prodShare = 1 - o.dev - o.batch;
+    let cores = o.peak;                                                       // average cores billed
+    let cost = cores * H * PAYG;
+    steps.push({ name: 'All cores, 24/7, pay-as-you-go', cost });
+    let prodAvg = o.peak * prodShare, devAvg = o.peak * o.dev, batchAvg = o.peak * o.batch;
+    const prodMin = o.peak * prodShare * o.base;
+    if (o.autoscale) { prodAvg = prodMin + (o.peak * prodShare - prodMin) * o.hours / 24; steps.push({ name: 'Autoscale production', cost: (prodAvg + devAvg + batchAvg) * H * PAYG }); }
+    if (o.schedule) { devAvg = devAvg * 60 / 168; steps.push({ name: 'Schedule dev/test', cost: (prodAvg + devAvg + batchAvg) * H * PAYG }); }
+    let batchCost = batchAvg * H * PAYG;
+    if (o.spot) { batchCost = batchAvg * H * PAYG * 0.2; steps.push({ name: 'Spot for batch', cost: (prodAvg + devAvg) * H * PAYG + batchCost }); }
+    // commitment on the always-on production baseline
+    const always = o.autoscale ? prodMin : o.peak * prodShare;               // cores used every hour
+    const committed = always * o.coverage;
+    const d = DISC[o.commit];
+    const prodPeak = o.peak * prodShare;
+    const levels = o.autoscale ? [[prodMin, (24 - o.hours) / 24], [prodPeak, o.hours / 24]] : [[prodPeak, 1]];   // [cores, share of the day]
+    if (d > 0 && committed > 0) {
+      const overflow = levels.reduce((sum, [c, f]) => sum + f * Math.max(0, c - committed), 0);       // cores above the commitment, paid at PAYG
+      const unused = levels.reduce((sum, [c, f]) => sum + f * Math.max(0, committed - c), 0);         // committed cores paid but idle
+      const prodCost = committed * H * PAYG * (1 - d) + overflow * H * PAYG;
+      steps.push({ name: 'Commitment (' + o.commit.toUpperCase() + ')', cost: prodCost + devAvg * H * PAYG + batchCost, unused });
+    }
+    const final = steps[steps.length - 1].cost;
+    return { steps, start: steps[0].cost, final, saving: 1 - final / steps[0].cost, always, committed, overCommitted: committed > always * 1.001 && DISC[o.commit] > 0 };
+  }
+
+  // ---------- rendering ----------
+  const money = v => (v < 0 ? '-' : '') + '$' + Math.abs(Math.round(v)).toLocaleString();
+  let dim = 'service';
+  function renderBill() {
+    const r = breakdown(dim);
+    $('bl-tabs').innerHTML = 'Group by: ' + Object.keys(DIMS).map(k => '<button data-k="' + k + '" class="' + (k === dim ? 'on' : '') + '">' + DIMS[k] + '</button>').join('');
+    $('bl-tabs').querySelectorAll('button').forEach(b => b.onclick = () => { dim = b.dataset.k; renderBill(); });
+    const mx = Math.max(...r.rows.map(x => Math.abs(x.delta)), 1);
+    $('bl-table').innerHTML = '<tr><th>' + DIMS[dim] + '</th><th class="num">Last month</th><th class="num">This month</th><th class="num">Change</th><th class="barcell"></th></tr>' +
+      r.rows.map(x => '<tr><td>' + x.key + '</td><td class="num">' + money(x.last) + '</td><td class="num">' + money(x.now) + '</td><td class="num ' + (x.delta > 0 ? 'up' : x.delta < 0 ? 'down' : '') + '">' + (x.delta > 0 ? '+' : '') + money(x.delta) + '</td><td class="barcell">' + (x.delta ? '<div class="bar' + (x.delta < 0 ? ' neg' : '') + '" style="width:' + (Math.abs(x.delta) / mx * 100).toFixed(0) + '%"></div>' : '') + '</td></tr>').join('') +
+      '<tr><th>Total</th><th class="num">' + money(r.last) + '</th><th class="num">' + money(r.now) + '</th><th class="num">+' + money(r.delta) + ' (' + Math.round(r.delta / r.last * 100) + '%)</th><th></th></tr>';
+    return r;
+  }
+  function renderCauses(result) {
+    $('bl-causes').innerHTML = CAUSES.map(c => { const st = result ? result.res.find(x => x.id === c.id).status : ''; return '<label class="' + (st === 'right' ? 'right' : st === 'wrong' ? 'wrong' : st === 'missed' ? 'missed' : '') + '"><input type="checkbox" value="' + c.id + '"' + (result && picked.includes(c.id) ? ' checked' : '') + '> <span>' + c.text + (st === 'missed' ? ' (missed)' : '') + '</span></label>'; }).join('');
+  }
+  let picked = [];
+  $('bl-check').onclick = () => {
+    picked = [...document.querySelectorAll('#bl-causes input:checked')].map(i => i.value);
+    const r = diagnose(picked);
+    renderCauses(r);
+    $('bl-note').innerHTML = (r.perfect ? '<b>Spot on.</b> ' : '<b>You explained ' + money(r.explained) + ' of the $11,200 increase.</b> ') + r.res.filter(x => x.status !== 'ok').map(x => '<br>• ' + CAUSES.find(c => c.id === x.id).text + ': ' + x.fix).join('');
+  };
+
+  function renderWf() {
+    const o = { peak: +$('wf-p').value, base: +$('wf-b').value / 100, hours: +$('wf-h').value, dev: +$('wf-n').value / 100, batch: +$('wf-s').value / 100, commit: $('wf-c').value, coverage: +$('wf-cv').value / 100, autoscale: $('wf-as').checked, schedule: $('wf-sch').checked, spot: $('wf-spot').checked };
+    if (o.dev + o.batch > 0.9) o.batch = Math.max(0, 0.9 - o.dev);
+    $('wf-pv').textContent = o.peak; $('wf-bv').textContent = Math.round(o.base * 100) + '%'; $('wf-hv').textContent = o.hours + ' h'; $('wf-nv').textContent = Math.round(o.dev * 100) + '%'; $('wf-sv').textContent = Math.round(o.batch * 100) + '%'; $('wf-cvv').textContent = Math.round(o.coverage * 100) + '% of always-on';
+    const r = waterfall(o);
+    $('wf-rows').innerHTML = r.steps.map((s, i) => {
+      const prev = i ? r.steps[i - 1].cost : s.cost, w = s.cost / r.start * 100, cut = (prev - s.cost) / r.start * 100;
+      return '<div class="row"><span>' + s.name + '</span><div class="track"><div class="seg" style="left:0;width:' + w.toFixed(1) + '%;background:var(--c)"></div>' + (i && cut > 0 ? '<div class="seg" style="left:' + w.toFixed(1) + '%;width:' + cut.toFixed(1) + '%;background:var(--c-soft);border:1px dashed var(--c)"></div>' : '') + '</div><b>' + money(s.cost) + '</b></div>';
+    }).join('');
+    $('wf-kpis').innerHTML = [
+      ['Monthly cost', money(r.final), '', 'from ' + money(r.start)],
+      ['Saving', Math.round(r.saving * 100) + '%', r.saving > 0.5 ? 'good' : r.saving > 0.2 ? 'meh' : 'bad', money(r.start - r.final) + ' per month'],
+      ['Always-on production cores', Math.round(r.always), '', 'safe to commit to'],
+      ['Committed cores', Math.round(r.committed), r.overCommitted ? 'bad' : 'good', r.overCommitted ? 'more than is always used' : 'within the baseline']].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const notes = [];
+    if (r.overCommitted) notes.push('You committed to more cores than production uses every hour: off-peak, part of the commitment is paid but unused. Commit to the minimum and let the rest run at pay-as-you-go.');
+    if (!o.autoscale && o.commit !== 'none') notes.push('Without autoscale you are committing to peak capacity for 1–3 years. Reduce usage first, then commit to what remains.');
+    if (o.commit === 'none' && r.always > 0) notes.push('About ' + Math.round(r.always) + ' cores run every hour: a commitment on that baseline is the next big saving.');
+    if (!notes.length) notes.push('Usage was reduced first (autoscale, schedules, spot), then the remaining always-on baseline was covered by a commitment: the right order.');
+    $('wf-note').innerHTML = notes.join(' ');
+    return r;
+  }
+  ['wf-p', 'wf-b', 'wf-h', 'wf-n', 'wf-s', 'wf-cv'].forEach(id => { $(id).oninput = renderWf; });
+  ['wf-c', 'wf-as', 'wf-sch', 'wf-spot'].forEach(id => { $(id).onchange = renderWf; });
+  renderBill(); renderCauses(null); renderWf();
+
+  window.__costSim = { breakdown, diagnose, waterfall };
+})();
+</script>
+</body>
+</html>

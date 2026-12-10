@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Design Proximity Search and Ride-Hailing</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #65a30d; --c-soft: #ecfccb; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #1a2e05; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .chart { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--card); cursor: crosshair; }
+  .path { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; font-size: .84rem; }
+  .path span { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); text-align: center; }
+  .path span small { display: block; color: var(--muted); font-size: .72rem; }
+  .path i { color: var(--muted); font-style: normal; }
+  .states { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font: .8rem Consolas, monospace; margin: 10px 0; }
+  .states span { border: 1px solid var(--c); border-radius: 6px; padding: 3px 8px; background: var(--c-soft); }
+  .states span.bad { border-color: var(--bad); background: transparent; color: var(--bad); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#65a30d">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🚕 Design proximity search and ride-hailing</h1>
+    <p>Part 19 of the System Design series. Two related designs: "find nearby places" (Yelp-style, read-heavy, mostly static data) and "find a nearby driver now" (Uber-style, millions of moving points updated every few seconds). Geospatial indexes (geohash, quadtrees, S2 and H3), location ingestion, matching and dispatch without double assignment, trip state, surge pricing and city-based sharding. With a geo-index playground and a location-update load calculator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#req">1. Requirements</a>
+    <a href="#geo">2. Geospatial indexing</a>
+    <a href="#play">3. Geo-index playground ▶</a>
+    <a href="#places">4. Nearby places (Yelp-style)</a>
+    <a href="#ingest">5. Driver location ingestion</a>
+    <a href="#load">6. Location load calculator ▶</a>
+    <a href="#match">7. Matching and dispatch</a>
+    <a href="#trip">8. Trip lifecycle &amp; consistency</a>
+    <a href="#surge">9. ETAs, surge pricing &amp; sharding</a>
+    <a href="#clouds">10. Azure &amp; AWS reference</a>
+    <a href="#incidents">11. Real-world incidents</a>
+    <a href="#qa">12. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="req">
+    <h2>1. Requirements</h2>
+    <div class="two">
+      <div>
+        <h3>Nearby places</h3>
+        <ul>
+          <li>Search businesses within a radius (or the visible map), filter by category, rating, open now; show details and reviews.</li>
+          <li>~200M places, read-heavy (100k+ searches/s), places change rarely (minutes of staleness are fine).</li>
+          <li>p99 search latency &lt; 200 ms.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Ride-hailing</h3>
+        <ul>
+          <li>Drivers send their location every ~4 s; riders see nearby cars; a ride request is matched to a good driver in seconds.</li>
+          <li>Millions of drivers online at peak → hundreds of thousands of location writes per second.</li>
+          <li>A driver is never assigned two trips; a trip is never lost; payments exactly once (payment lesson).</li>
+          <li>Location data is ephemeral for matching, but the trip route is kept for billing and safety.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="geo">
+    <h2>2. Geospatial indexing</h2>
+    <p class="lead">A B-tree index on latitude and another on longitude can't answer "within 2 km" efficiently: each finds a long strip, and intersecting two strips touches far too many rows. Geo indexes map 2D space into cells that preserve locality.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Index</th><th>Idea</th><th>Strengths</th><th>Weaknesses</th><th>Used by</th></tr>
+      <tr><td><b>Geohash</b></td><td>Interleave lat / lon bits into a base32 string; shared prefix ≈ nearby (precision 6 ≈ 1.2 × 0.6 km)</td><td>Works in any key-value store or B-tree (prefix range scans); easy to shard</td><td>Edge effects: neighbours across a cell border have different prefixes (query the 8 neighbours); cell sizes vary with latitude</td><td>Redis GEO (52-bit geohash in a sorted set), Elasticsearch geohash grids, DynamoDB geo libraries</td></tr>
+      <tr><td><b>Quadtree</b></td><td>Recursively split a square into four until each leaf holds ≤ N points</td><td>Adapts to density (small cells downtown, big cells in the desert)</td><td>In-memory structure; rebalancing with moving points; harder to shard</td><td>Classic interview answer for Yelp-style search</td></tr>
+      <tr><td><b>S2</b> (Google)</td><td>Project the sphere onto a cube, Hilbert curve on each face → 64-bit cell IDs at 30 levels</td><td>Uniform-ish cells, good region coverings, 64-bit IDs index in any store</td><td>Library dependency</td><td>Google Maps, Foursquare, MongoDB 2dsphere, Uber (earlier)</td></tr>
+      <tr><td><b>H3</b> (Uber)</td><td>Hexagonal hierarchical grid, 16 resolutions</td><td>All neighbours equidistant: ideal for aggregations (supply / demand, surge) and k-ring searches</td><td>Hexagons don't nest perfectly</td><td>Uber marketplace, many mobility and logistics platforms</td></tr>
+      <tr><td><b>R-tree</b> (GiST)</td><td>Tree of bounding rectangles</td><td>Polygons, lines, complex shapes; exact queries</td><td>Heavier writes</td><td>PostGIS, SQL Server spatial, Oracle Spatial</td></tr>
+    </table></div>
+<pre><span class="kw"># Redis GEO: a sorted set scored by a 52-bit geohash</span>
+GEOADD drivers:london:available -0.1276 51.5072 driver:981
+GEOSEARCH drivers:london:available FROMLONLAT -0.1300 51.5100 BYRADIUS 2 km ASC COUNT 20 WITHDIST
+
+<span class="kw">-- PostGIS: exact distance with a GiST index</span>
+SELECT id, name FROM places
+WHERE ST_DWithin(geog, ST_MakePoint(-0.13, 51.51)::geography, 2000) AND category = 'coffee'
+ORDER BY geog &lt;-&gt; ST_MakePoint(-0.13, 51.51)::geography LIMIT 20;</pre>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="play">
+    <h2>3. Geo-index playground ▶</h2>
+    <p class="lead">1,500 drivers in a city with three busy districts. <b>Click the map</b> to move the rider, pick an index and a search radius, and compare how many points each index has to examine to find the same answers.</p>
+    <div class="form">
+      <label><span>Index</span><select id="gp-i"><option value="brute">No index (scan everything)</option><option value="grid" selected>Fixed grid (geohash-style)</option><option value="quad">Quadtree (adaptive)</option></select></label>
+      <label><span>Search radius <b id="gp-rv"></b></span><input type="range" id="gp-r" min="15" max="160" step="5" value="50"></label>
+      <label><span>Grid level (2^L × 2^L cells) <b id="gp-lv"></b></span><input type="range" id="gp-l" min="1" max="6" step="1" value="4"></label>
+      <label><span>Quadtree leaf capacity <b id="gp-cv"></b></span><input type="range" id="gp-c" min="4" max="128" step="4" value="24"></label>
+    </div>
+    <svg id="gp-svg" class="chart" viewBox="0 0 760 420"></svg>
+    <div class="kpis" id="gp-kpis"></div>
+    <div class="callout info" id="gp-note"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="places">
+    <h2>4. Nearby places (Yelp-style)</h2>
+    <div class="path">
+      <span>Client</span><i>→</i>
+      <span>Search service<small>stateless</small></span><i>→</i>
+      <span>Geo index<small>replicated, in memory or search engine</small></span><i>→ IDs →</i>
+      <span>Place cache / DB<small>details, ratings</small></span>
+    </div>
+    <ul>
+      <li><b>Data is small and static</b>: 200M places × ~100 bytes of index data ≈ 20 GB, fits in memory on every search replica. Scale reads by adding replicas rather than sharding; rebuild or update the index from the places database via change events (a few minutes of lag is fine).</li>
+      <li><b>Query</b>: covering cells for the radius (geohash prefix + neighbours, or S2 covering) → candidate IDs → exact distance filter → filters (category, open now) → rank (distance, rating, popularity, personalisation) → hydrate the top 20 from the place cache.</li>
+      <li><b>Adaptive radius</b>: in sparse areas expand the search ring until enough results; in dense areas cap the candidates per cell.</li>
+      <li><b>Off-the-shelf</b>: Elasticsearch / OpenSearch <code>geo_point</code> with <code>geo_distance</code> filters, Azure AI Search geo-filters, PostGIS, Cosmos DB / MongoDB geospatial indexes all handle this well; a custom quadtree is an interview exercise, rarely a production need.</li>
+      <li><b>Reviews and photos</b> are a separate, ordinary CRUD + blob storage design.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="ingest">
+    <h2>5. Driver location ingestion</h2>
+    <div class="path">
+      <span>🚗 Driver app<small>GPS every 4 s, batched</small></span><i>→</i>
+      <span>Gateway<small>WebSocket / MQTT / HTTP</small></span><i>→</i>
+      <span>Location service<small>partitioned by city / cell</small></span><i>→</i>
+      <span>In-memory geo index<small>Redis GEO / H3 buckets</small></span>
+    </div>
+    <div class="path">
+      <span>Location service</span><i>→</i>
+      <span>Stream<small>Kafka / Event Hubs</small></span><i>→</i>
+      <span>Trip route store<small>only during trips</small></span><i>+</i>
+      <span>Analytics<small>supply heatmaps, ETAs</small></span>
+    </div>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Only latest position matters for matching</b>: overwrite in memory, no durable write per update. If the index is lost, it rebuilds itself within one update interval.</li>
+          <li><b>Partition by geography</b> (city or coarse H3 cell): a match query touches one partition; drivers crossing a boundary move between partitions.</li>
+          <li><b>Separate indexes by state</b>: available drivers vs on-trip; matching searches only available ones.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Expire stale drivers</b>: TTL or a last-seen timestamp; a driver whose app died must disappear from matching within ~30 s.</li>
+          <li><b>Smooth GPS noise</b> (Kalman filter, snap to road) before using positions for ETAs and billing.</li>
+          <li><b>Trip routes</b> are durable: every update during a trip goes to a log for fare calculation, disputes and safety.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="load">
+    <h2>6. Location load calculator ▶</h2>
+    <div class="form">
+      <label><span>Drivers online (peak) <b id="ll-dv"></b></span><input type="range" id="ll-d" min="4" max="6.8" step="0.1" value="6"></label>
+      <label><span>Update interval <b id="ll-iv"></b></span><input type="range" id="ll-i" min="1" max="30" step="1" value="4"></label>
+      <label><span>Bytes per update (with protocol overhead) <b id="ll-bv"></b></span><input type="range" id="ll-b" min="50" max="600" step="10" value="200"></label>
+      <label><span>Average driving speed <b id="ll-sv"></b></span><input type="range" id="ll-s" min="10" max="80" step="5" value="30"></label>
+      <label><span>Ride requests per second <b id="ll-qv"></b></span><input type="range" id="ll-q" min="10" max="20000" step="10" value="2000"></label>
+      <label><span>Share of drivers on a trip <b id="ll-tv"></b></span><input type="range" id="ll-t" min="0" max="90" step="5" value="50"></label>
+    </div>
+    <div class="kpis" id="ll-kpis"></div>
+    <div class="callout info" id="ll-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="match">
+    <h2>7. Matching and dispatch</h2>
+    <div class="two">
+      <div>
+        <ol>
+          <li><b>Candidates</b>: available drivers within a few H3 rings of the pickup (expand rings until ≥ N candidates or a max radius).</li>
+          <li><b>ETA, not distance</b>: compute road ETAs for the top ~20 candidates with the routing engine (a driver 300 m away across a river may be 10 minutes away).</li>
+          <li><b>Score</b>: ETA, driver rating, vehicle type, acceptance likelihood, fairness; batch matching (solve several requests together every ~2 s as an assignment problem) beats greedy first-come matching in dense areas.</li>
+          <li><b>Offer</b> to the chosen driver with a 10–15 s timeout; on decline or timeout, offer to the next candidate.</li>
+        </ol>
+      </div>
+      <div>
+        <h3>Never assign a driver twice</h3>
+<pre><span class="kw">-- atomic state transition: only one trip can win</span>
+UPDATE driver SET state = 'OFFERED', trip_id = @trip, version = version + 1
+WHERE id = @driver AND state = 'AVAILABLE' AND version = @v;
+<span class="kw">-- 0 rows → someone else got this driver; try the next candidate</span></pre>
+        <p>The same in Redis with a Lua script or <code>SET driver:981:lock trip_42 NX EX 20</code> as a short offer lock, with the durable trip store as the source of truth. The dispatch service for a city can also be a single-writer partition, which avoids races by design.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="trip">
+    <h2>8. Trip lifecycle &amp; consistency</h2>
+    <div class="states"><span>REQUESTED</span>→<span>MATCHING</span>→<span>DRIVER_ASSIGNED</span>→<span>ARRIVING</span>→<span>IN_PROGRESS</span>→<span>COMPLETED</span>→<span>PAID</span> &nbsp;or&nbsp; <span class="bad">CANCELLED</span><span class="bad">NO_DRIVERS</span></div>
+    <ul>
+      <li><b>Trip service</b> owns the state machine in a strongly consistent store (SQL / Spanner / Cosmos DB with conditional writes); every transition is validated (can't complete a trip that never started) and emitted as an event.</li>
+      <li><b>Both apps</b> get updates over persistent connections (real-time lesson); on reconnect they re-read the trip state. The server is the source of truth, never the phone.</li>
+      <li><b>Idempotent commands</b>: "start trip" sent twice over a flaky network must not create two starts: command IDs or conditional transitions.</li>
+      <li><b>Fare</b> computed from the recorded route, distance and time with the price locked at request time (upfront pricing); payment via the payment system with an idempotency key per trip.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="surge">
+    <h2>9. ETAs, surge pricing &amp; sharding</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>ETAs</b>: a road graph with live traffic speeds (from drivers' own GPS traces), contraction hierarchies for fast shortest paths, plus an ML correction from historical trips. Cache ETAs between H3 cells.</li>
+          <li><b>Surge</b>: per H3 cell every minute, compare open requests (demand) with available drivers (supply) and recent conversion; raise the multiplier to rebalance. Smooth over neighbouring cells and time to avoid flicker.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Shard by city / region</b>: almost all interactions are local, so each city's matching, location index and surge run independently, and a city can be placed in the nearest cloud region. Global services: accounts, payments, trip history.</li>
+          <li><b>Hot cities</b>: split by H3 cells at coarse resolution; matching queries near a boundary query neighbouring partitions.</li>
+          <li><b>Disaster recovery</b>: location data rebuilds itself; trips in progress must survive a regional failure (replicated trip store, apps cache their trip and resync).</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="clouds">
+    <h2>10. Azure &amp; AWS reference</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Component</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Maps, routing, geocoding</td><td>Azure Maps</td><td>Amazon Location Service</td></tr>
+      <tr><td>Live location index</td><td>Azure Managed Redis (GEO commands)</td><td>ElastiCache / MemoryDB (GEO commands)</td></tr>
+      <tr><td>Places search</td><td>Azure AI Search (geo filters), Cosmos DB geospatial, PostgreSQL + PostGIS</td><td>OpenSearch (geo_point), DynamoDB + geohash, Aurora PostgreSQL + PostGIS</td></tr>
+      <tr><td>Location stream</td><td>Event Hubs, IoT Hub / Event Grid MQTT for device telemetry</td><td>Kinesis, IoT Core</td></tr>
+      <tr><td>Trip store</td><td>Azure SQL / Cosmos DB with conditional writes</td><td>Aurora / DynamoDB conditional writes</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="incidents">
+    <h2>11. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>Two riders were assigned the same driver</td><td>Read-then-write assignment without a condition; two dispatchers raced</td><td>Conditional state transition or single writer per city partition</td></tr>
+      <tr><td>Riders matched to drivers who had gone home</td><td>Drivers removed from the index only on explicit logout; app killed by the OS</td><td>TTL / last-seen expiry on location entries</td></tr>
+      <tr><td>Search near a cell border missed the nearest coffee shop</td><td>Geohash query used only the user's own cell</td><td>Query the cell plus its 8 neighbours (or an S2 / H3 covering)</td></tr>
+      <tr><td>Location service overloaded after an app release</td><td>New version sent updates every second instead of every 4 s</td><td>Server-controlled update intervals, adaptive by speed and state; rate limits per device</td></tr>
+      <tr><td>Surge multiplier oscillated every minute</td><td>Per-cell pricing with no smoothing; drivers chased surges back and forth</td><td>Spatial and temporal smoothing, hysteresis</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="qa">
+    <h2>12. Interview Q&amp;A</h2>
+    <details><summary>How do you find the nearest drivers quickly?</summary>Keep available drivers' latest positions in an in-memory geospatial index partitioned by city or coarse cell (Redis GEO, H3 buckets, an in-process quadtree). Search the rider's cell and neighbouring rings, expanding until enough candidates; filter by exact distance, then rank the top ~20 by road ETA from the routing engine.</details>
+    <details><summary>Geohash, quadtree, S2 or H3?</summary>Geohash is simple and works in any key-value store with prefix scans, but needs neighbour-cell queries and has uneven cells. A quadtree adapts to density and suits an in-memory index of static places. S2 gives good coverings and 64-bit IDs. H3's hexagons make neighbour rings and aggregations (supply / demand, surge) uniform. For ride-hailing I'd use H3 for bucketing and aggregation; for places search, the geo features of a search engine or PostGIS.</details>
+    <details><summary>How do you handle 1 million location updates per second?</summary>Treat them as ephemeral state: batched updates from the app, accepted by stateless gateways, applied to an in-memory index partitioned by geography (each shard ~50–100k updates/s), with no durable write per update except during trips (to a log). Lower the frequency when the driver is idle or stationary, make the interval server-controlled, and expire entries that stop updating.</details>
+    <details><summary>How do you prevent assigning one driver to two riders?</summary>Assignment is a conditional state transition on the driver record (available → offered, guarded by state or version), or a short-lived lock with the durable store as the source of truth, or a single-writer dispatcher per city. The losing request moves on to the next candidate.</details>
+    <details><summary>How would you design "nearby restaurants" for 100k QPS?</summary>Places change rarely, so precompute: a geo index (S2 cells / geohash or a search engine with geo_point) replicated on many read replicas, fed by change events from the places database. Query covering cells, filter and rank, hydrate from a cache. Cache popular tiles / queries at the edge. Shard only if the index outgrows memory.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const big = v => v >= 1e9 ? (v / 1e9).toFixed(1) + 'B' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(v >= 1e4 ? 0 : 1) + 'k' : v.toFixed(v < 10 ? 1 : 0);
+  function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+  /* ---------- 3. Geo-index playground ---------- */
+  const W = 760, H = 420;
+  function makePoints(n) {
+    const r = rng(19), pts = [], centers = [[210, 150, 55], [520, 250, 70], [610, 90, 35]];
+    const gauss = () => { let u = 0, v = 0; while (u === 0) u = r(); v = r(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+    for (let i = 0; i < n; i++) {
+      let x, y;
+      if (r() < 0.72) { const c = centers[Math.floor(r() * 3)]; x = c[0] + gauss() * c[2]; y = c[1] + gauss() * c[2] * 0.8; }
+      else { x = r() * W; y = r() * H; }
+      pts.push({ x: Math.max(1, Math.min(W - 1, x)), y: Math.max(1, Math.min(H - 1, y)), id: i });
+    }
+    return pts;
+  }
+  const PTS = makePoints(1500);
+  const inCircle = (p, q) => (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y) <= q.r * q.r;
+  function brute(q) { return { scanned: PTS.length, units: 1, found: PTS.filter(p => inCircle(p, q)), cells: [] }; }
+  function grid(q, L) {
+    const n = Math.pow(2, L), cw = W / n, ch = H / n, buckets = new Map();
+    PTS.forEach(p => { const k = Math.min(n - 1, Math.floor(p.x / cw)) + ',' + Math.min(n - 1, Math.floor(p.y / ch)); (buckets.get(k) || buckets.set(k, []).get(k)).push(p); });
+    const x0 = Math.max(0, Math.floor((q.x - q.r) / cw)), x1 = Math.min(n - 1, Math.floor((q.x + q.r) / cw));
+    const y0 = Math.max(0, Math.floor((q.y - q.r) / ch)), y1 = Math.min(n - 1, Math.floor((q.y + q.r) / ch));
+    let scanned = 0; const found = [], cells = [];
+    for (let i = x0; i <= x1; i++) for (let j = y0; j <= y1; j++) {
+      // skip cells whose rectangle doesn't touch the circle
+      const nx = Math.max(i * cw, Math.min(q.x, (i + 1) * cw)), ny = Math.max(j * ch, Math.min(q.y, (j + 1) * ch));
+      if ((nx - q.x) * (nx - q.x) + (ny - q.y) * (ny - q.y) > q.r * q.r) continue;
+      const b = buckets.get(i + ',' + j) || []; scanned += b.length; cells.push({ x: i * cw, y: j * ch, w: cw, h: ch, n: b.length });
+      b.forEach(p => { if (inCircle(p, q)) found.push(p); });
+    }
+    return { scanned, units: cells.length, found, cells, n, cw, ch };
+  }
+  function buildQuad(pts, x, y, w, h, cap, depth) {
+    const node = { x, y, w, h, pts: null, kids: null };
+    if (pts.length <= cap || depth >= 10) { node.pts = pts; return node; }
+    const hw = w / 2, hh = h / 2, parts = [[], [], [], []];
+    pts.forEach(p => parts[(p.x >= x + hw ? 1 : 0) + (p.y >= y + hh ? 2 : 0)].push(p));
+    node.kids = [buildQuad(parts[0], x, y, hw, hh, cap, depth + 1), buildQuad(parts[1], x + hw, y, hw, hh, cap, depth + 1), buildQuad(parts[2], x, y + hh, hw, hh, cap, depth + 1), buildQuad(parts[3], x + hw, y + hh, hw, hh, cap, depth + 1)];
+    return node;
+  }
+  const quadCache = {};
+  function quad(q, cap) {
+    const root = quadCache[cap] || (quadCache[cap] = buildQuad(PTS, 0, 0, W, H, cap, 0));
+    let scanned = 0, visited = 0; const found = [], cells = [], leaves = [];
+    (function walk(n) {
+      const nx = Math.max(n.x, Math.min(q.x, n.x + n.w)), ny = Math.max(n.y, Math.min(q.y, n.y + n.h));
+      const hit = (nx - q.x) * (nx - q.x) + (ny - q.y) * (ny - q.y) <= q.r * q.r;
+      if (n.pts) leaves.push({ x: n.x, y: n.y, w: n.w, h: n.h });
+      if (!hit) { if (n.kids) n.kids.forEach(k => walkLeaves(k)); return; }
+      visited++;
+      if (n.pts) { scanned += n.pts.length; cells.push({ x: n.x, y: n.y, w: n.w, h: n.h, n: n.pts.length }); n.pts.forEach(p => { if (inCircle(p, q)) found.push(p); }); }
+      else n.kids.forEach(walk);
+    })(root);
+    function walkLeaves(n) { if (n.pts) leaves.push({ x: n.x, y: n.y, w: n.w, h: n.h }); else n.kids.forEach(walkLeaves); }
+    return { scanned, units: visited, found, cells, leaves };
+  }
+  let Q = { x: 300, y: 180 };
+  function search(kind, q, L, cap) { return kind === 'brute' ? brute(q) : kind === 'grid' ? grid(q, L) : quad(q, cap); }
+  function renderGp() {
+    const kind = $('gp-i').value, r = +$('gp-r').value, L = +$('gp-l').value, cap = +$('gp-c').value;
+    $('gp-rv').textContent = r + ' px (≈ ' + (r * 20 / 1000).toFixed(1) + ' km)'; $('gp-lv').textContent = L + ' (' + Math.pow(2, L) + '×' + Math.pow(2, L) + ')'; $('gp-cv').textContent = cap;
+    const q = { x: Q.x, y: Q.y, r }, res = search(kind, q, L, cap), found = new Set(res.found.map(p => p.id));
+    let s = '';
+    if (kind === 'grid') { for (let i = 1; i < res.n; i++) { s += '<line x1="' + i * res.cw + '" x2="' + i * res.cw + '" y1="0" y2="' + H + '" stroke="var(--border)"/><line y1="' + i * res.ch + '" y2="' + i * res.ch + '" x1="0" x2="' + W + '" stroke="var(--border)"/>'; } }
+    if (kind === 'quad') res.leaves.forEach(c => s += '<rect x="' + c.x + '" y="' + c.y + '" width="' + c.w + '" height="' + c.h + '" fill="none" stroke="var(--border)"/>');
+    res.cells.forEach(c => s += '<rect x="' + c.x + '" y="' + c.y + '" width="' + c.w + '" height="' + c.h + '" fill="var(--c)" fill-opacity=".14" stroke="var(--c)" stroke-width="1.2"/>');
+    s += PTS.map(p => '<circle cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + (found.has(p.id) ? 3.2 : 1.8) + '" fill="' + (found.has(p.id) ? '#16a34a' : 'var(--muted)') + '" opacity="' + (found.has(p.id) ? 1 : 0.55) + '"/>').join('');
+    s += '<circle cx="' + q.x + '" cy="' + q.y + '" r="' + r + '" fill="none" stroke="#dc2626" stroke-width="2" stroke-dasharray="5 3"/><circle cx="' + q.x + '" cy="' + q.y + '" r="6" fill="#dc2626"/><text x="' + (q.x + 9) + '" y="' + (q.y - 8) + '" font-size="12" font-weight="700" fill="#dc2626">rider</text>';
+    $('gp-svg').innerHTML = s;
+    const sc = res.scanned;
+    $('gp-kpis').innerHTML = [
+      ['Drivers found', res.found.length, '', 'within the radius'],
+      ['Points examined', sc.toLocaleString(), sc > 600 ? 'bad' : sc > res.found.length * 4 + 40 ? 'meh' : 'good', 'of ' + PTS.length.toLocaleString() + ' (' + Math.round(sc / PTS.length * 100) + '%)'],
+      [kind === 'quad' ? 'Tree nodes visited' : 'Cells touched', kind === 'brute' ? '—' : res.units, '', kind === 'quad' ? res.cells.length + ' leaves scanned' : ''],
+      ['Wasted checks', sc ? Math.round((1 - res.found.length / sc) * 100) + '%' : '0%', '', 'examined but outside the circle']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('gp-note').innerHTML = kind === 'brute' ? 'Without an index every driver is checked for every request. Fine for 1,500, hopeless for a million drivers and thousands of requests per second.' :
+      kind === 'grid' ? 'A fixed grid only examines the cells that touch the circle. Too coarse (low level) and a downtown cell holds hundreds of drivers; too fine and a large radius touches many nearly empty cells. Real geohash searches pick a precision near the radius and query the cell plus its 8 neighbours. Click in a dense district and in the suburbs to compare.' :
+      'The quadtree splits only where drivers are dense, so cells are small downtown and large in empty areas: the work per query stays roughly proportional to the answer size. The cost: moving drivers must be removed and reinserted, and the tree is harder to shard than fixed cells.';
+    return res;
+  }
+  $('gp-svg').onclick = e => { const b = $('gp-svg').getBoundingClientRect(); Q = { x: (e.clientX - b.left) / b.width * W, y: (e.clientY - b.top) / b.height * H }; renderGp(); };
+  ['gp-i', 'gp-r', 'gp-l', 'gp-c'].forEach(id => { $(id).oninput = renderGp; $(id).onchange = renderGp; });
+  renderGp();
+
+  /* ---------- 6. Location load ---------- */
+  function load(o) {
+    const ups = o.drivers / o.interval, mbps = ups * o.bytes * 8 / 1e6;
+    const staleM = o.speed / 3.6 * o.interval / 2;                  // average distance moved since last update
+    const shards = Math.ceil(ups / 50000);
+    const tripPerDay = o.drivers * o.trip * 86400 / o.interval * 0.5 * 60;   // durable route points/day at ~60 bytes, half the day active
+    return { ups, mbps, staleM, shards, memMB: o.drivers * 120 / 1e6, matchQps: o.req * 1.5, etaCalls: o.req * 20, routeBytesDay: tripPerDay };
+  }
+  function renderLl() {
+    const o = { drivers: Math.round(Math.pow(10, +$('ll-d').value)), interval: +$('ll-i').value, bytes: +$('ll-b').value, speed: +$('ll-s').value, req: +$('ll-q').value, trip: +$('ll-t').value / 100 };
+    $('ll-dv').textContent = big(o.drivers); $('ll-iv').textContent = o.interval + ' s'; $('ll-bv').textContent = o.bytes + ' B'; $('ll-sv').textContent = o.speed + ' km/h'; $('ll-qv').textContent = big(o.req) + '/s'; $('ll-tv').textContent = Math.round(o.trip * 100) + '%';
+    const r = load(o);
+    $('ll-kpis').innerHTML = [
+      ['Location updates', big(r.ups) + '/s', r.ups > 5e5 ? 'meh' : '', (r.mbps >= 1000 ? (r.mbps / 1000).toFixed(1) + ' Gbit/s' : r.mbps.toFixed(0) + ' Mbit/s') + ' ingress'],
+      ['Index shards', r.shards, '', 'at ~50k updates/s each; ' + (r.memMB >= 1000 ? (r.memMB / 1000).toFixed(1) + ' GB' : r.memMB.toFixed(0) + ' MB') + ' of state'],
+      ['Position staleness', Math.round(r.staleM) + ' m', r.staleM > 100 ? 'bad' : r.staleM > 40 ? 'meh' : 'good', 'average distance moved since last update'],
+      ['ETA computations', big(r.etaCalls) + '/s', r.etaCalls > 1e5 ? 'meh' : '', '~20 candidates per ride request']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('ll-note').innerHTML = 'Halving the interval doubles the write load but halves staleness: ' + o.interval + ' s at ' + o.speed + ' km/h means positions are on average ' + Math.round(r.staleM) + ' m old. Use adaptive intervals: frequent while moving towards a pickup or on a trip, rare while parked. Durable trip routes add ~' + (r.routeBytesDay / 1e9).toFixed(1) + ' GB/day. ETA calls usually cost more than location updates: cache cell-to-cell ETAs and compute exact ones only for the final candidates.';
+    return r;
+  }
+  ['ll-d', 'll-i', 'll-b', 'll-s', 'll-q', 'll-t'].forEach(id => { $(id).oninput = renderLl; $(id).onchange = renderLl; });
+  renderLl();
+
+  window.__geoSim = { PTS, brute, grid, quad, search, load, setQ: q => { Q = q; } };
+})();
+</script>
+</body>
+</html>

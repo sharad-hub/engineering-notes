@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Azure Storage: Blob Tiers, Redundancy, Files, Queues, Tables (and S3)</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #ea580c; --c-soft: #ffedd5; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #431407; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  svg.chart { width: 100%; height: 190px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; }
+  svg.chart text { font: 11px "Segoe UI", sans-serif; fill: var(--muted); }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: .78rem; color: var(--muted); margin-top: 4px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#ea580c">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure Cloud topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🗄️ Storage: Blob tiers, redundancy, Files, Queues and Tables</h1>
+    <p>Part 4 of the Azure &amp; AWS Cloud series. Storage accounts and redundancy (LRS to RA-GZRS), Blob access tiers and lifecycle policies, data protection (soft delete, versioning, immutability), secure access without keys, Data Lake Gen2, Files, Queue and Table storage, scalability targets, and the S3 equivalents. With a 24-month tiering cost simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#account">1. Storage accounts &amp; redundancy</a>
+    <a href="#blob">2. Blob storage &amp; access tiers</a>
+    <a href="#lifecycle">3. Lifecycle management</a>
+    <a href="#sim">4. Tiering cost simulator ▶</a>
+    <a href="#protect">5. Data protection</a>
+    <a href="#access">6. Secure access</a>
+    <a href="#others">7. Data Lake, Files, Queues, Tables</a>
+    <a href="#aws">8. The AWS side: S3 &amp; co</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="account">
+    <h2>1. Storage accounts &amp; redundancy</h2>
+    <p>A <b>storage account</b> (general-purpose v2) is a namespace for Blob, Files, Queue and Table services with one endpoint per service (<code>https://stordersprod.blob.core.windows.net</code>), one redundancy setting and one set of network/security settings.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Redundancy</th><th>Copies</th><th>Survives</th><th>Notes</th></tr>
+      <tr><td>LRS</td><td>3 in one datacenter</td><td>Disk / rack failure</td><td>Cheapest; not for important data alone</td></tr>
+      <tr><td>ZRS</td><td>3 across availability zones</td><td>A zone outage</td><td>Synchronous; good default for production in one region</td></tr>
+      <tr><td>GRS</td><td>LRS + 3 async copies in the paired region</td><td>A region outage (after failover)</td><td>RPO typically &lt; 15 min, not guaranteed; secondary not readable</td></tr>
+      <tr><td>GZRS</td><td>ZRS + async copy to the paired region</td><td>Zone and region</td><td>Highest durability</td></tr>
+      <tr><td>RA-GRS / RA-GZRS</td><td>As above, secondary <b>readable</b></td><td>Read during a regional outage</td><td>Apps can read from <code>-secondary</code> endpoint</td></tr>
+    </table></div>
+    <p>Redundancy protects against infrastructure failure, <b>not</b> against deletion or corruption by your own code: that is what soft delete, versioning and backups are for.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="blob">
+    <h2>2. Blob storage &amp; access tiers</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Tier</th><th>Storage price</th><th>Access price</th><th>Minimum stay</th><th>Latency</th></tr>
+      <tr><td>Hot</td><td>Highest</td><td>Lowest</td><td>—</td><td>ms</td></tr>
+      <tr><td>Cool</td><td>~45% lower</td><td>Per-GB read fee</td><td>30 days</td><td>ms</td></tr>
+      <tr><td>Cold</td><td>~80% lower</td><td>Higher read fee</td><td>90 days</td><td>ms</td></tr>
+      <tr><td>Archive</td><td>~90% lower</td><td>Rehydration fee</td><td>180 days</td><td><b>Hours</b> (rehydrate first; high priority &lt; 1 h for small blobs)</td></tr>
+    </table></div>
+    <ul>
+      <li>Blob types: <b>block</b> blobs (files, up to ~190 TiB), <b>append</b> blobs (logs), <b>page</b> blobs (VM disks).</li>
+      <li>Moving or deleting a blob before the minimum stay incurs an <b>early deletion</b> charge for the remaining days.</li>
+      <li>Upload large files in blocks in parallel (the SDK does it); use <code>BlobClient.UploadAsync(stream)</code> with transfer options, and SAS for direct client uploads.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="lifecycle">
+    <h2>3. Lifecycle management</h2>
+<pre>{
+  "rules": [{
+    "name": "invoices", "enabled": true, "type": "Lifecycle",
+    "definition": {
+      "filters": { "blobTypes": ["blockBlob"], "prefixMatch": ["invoices/"] },
+      "actions": { "baseBlob": {
+          "tierToCool":    { "daysAfterModificationGreaterThan": 30 },
+          "tierToCold":    { "daysAfterModificationGreaterThan": 90 },
+          "tierToArchive": { "daysAfterModificationGreaterThan": 365 },
+          "delete":        { "daysAfterModificationGreaterThan": 2555 } },
+        "version": { "delete": { "daysAfterCreationGreaterThan": 90 } } }
+    } }]
+}</pre>
+    <p>Rules run once a day per account. Use <code>daysAfterLastAccessTimeGreaterThan</code> (with access tracking enabled) to tier by real usage, and <code>enableAutoTierToHotFromCool</code> to bring re-read blobs back. AWS equivalent: S3 lifecycle rules, or <b>S3 Intelligent-Tiering</b> which moves objects automatically for a small monitoring fee.</p>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="sim">
+    <h2>4. Tiering cost simulator ▶</h2>
+    <p class="lead">Documents uploaded every month, kept for a retention period. Compare a lifecycle policy with keeping everything hot. Prices are rough list prices per GB-month (LRS), illustrative only.</p>
+    <div class="form">
+      <label><span>New data per month <b id="lc-nv"></b></span><input type="range" id="lc-n" min="0.1" max="50" step="0.1" value="5"></label>
+      <label><span>Retention <b id="lc-rv"></b></span><input type="range" id="lc-r" min="1" max="84" step="1" value="36"></label>
+      <label><span>Move to Cool after <b id="lc-c1v"></b></span><input type="range" id="lc-c1" min="0" max="365" step="5" value="30"></label>
+      <label><span>Move to Cold after <b id="lc-c2v"></b></span><input type="range" id="lc-c2" min="0" max="730" step="5" value="90"></label>
+      <label><span>Move to Archive after <b id="lc-c3v"></b></span><input type="range" id="lc-c3" min="0" max="1825" step="5" value="365"></label>
+      <label><span>Old data read per month <b id="lc-pv"></b></span><input type="range" id="lc-p" min="0" max="100" step="1" value="2"></label>
+      <label><span>Redundancy</span><select id="lc-red"><option value="1">LRS</option><option value="1.25" selected>ZRS</option><option value="2">GRS</option><option value="2.25">GZRS</option></select></label>
+    </div>
+    <svg class="chart" id="lc-chart" viewBox="0 0 600 190" preserveAspectRatio="none"></svg>
+    <div class="legend"><span><i style="background:#dc2626"></i>Hot</span><span><i style="background:#2563eb"></i>Cool</span><span><i style="background:#0891b2"></i>Cold</span><span><i style="background:#64748b"></i>Archive</span><span>stacked TB stored per month, months 1–36</span></div>
+    <div class="kpis" id="lc-kpis"></div>
+    <div class="callout info" id="lc-note"></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="protect">
+    <h2>5. Data protection</h2>
+    <ul>
+      <li><b>Soft delete</b> for blobs and containers (7–365 days): undelete after accidental deletion.</li>
+      <li><b>Versioning</b>: every overwrite keeps the previous version; combine with lifecycle rules to delete old versions.</li>
+      <li><b>Point-in-time restore</b> for block blobs (requires versioning, change feed, soft delete).</li>
+      <li><b>Immutability</b> (WORM): time-based retention or legal hold, at container or version level, for compliance (SEC 17a-4). Locked policies can’t be shortened, even by Microsoft support.</li>
+      <li><b>Azure Backup</b> for blobs (vaulted backups to another account) and for Files; protects against ransomware wiping an account.</li>
+      <li>Delete locks on the account; Defender for Storage for malware scanning and anomaly detection.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="access">
+    <h2>6. Secure access</h2>
+<pre>var blobs = new BlobServiceClient(new Uri("https://stordersprod.blob.core.windows.net"), new DefaultAzureCredential());
+
+<span class="kw">// short-lived upload URL for a browser, signed with Entra credentials (user delegation SAS)</span>
+var key = await blobs.GetUserDelegationKeyAsync(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddMinutes(15));
+var sas = new BlobSasBuilder { BlobContainerName = "uploads", BlobName = $"{userId}/{fileId}", Resource = "b",
+                               ExpiresOn = DateTimeOffset.UtcNow.AddMinutes(15) };
+sas.SetPermissions(BlobSasPermissions.Create | BlobSasPermissions.Write);
+var url = new BlobUriBuilder(blobClient.Uri) { Sas = sas.ToSasQueryParameters(key, blobs.AccountName) }.ToUri();</pre>
+    <ul>
+      <li>Apps: managed identity + data roles (identity lesson). Disable shared key access so account keys and key-based SAS stop working.</li>
+      <li>Clients: <b>user delegation SAS</b>, narrow (one blob or prefix), write-only for uploads, minutes long. Account-key SAS can’t be revoked except by rotating the key.</li>
+      <li>Network: private endpoint and public access disabled, or firewall rules (networking lesson). Disable anonymous blob access.</li>
+      <li>Encryption at rest is always on (Microsoft-managed keys); customer-managed keys in Key Vault for compliance.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="others">
+    <h2>7. Data Lake, Files, Queues, Tables</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Service</th><th>What</th><th>Use / instead consider</th></tr>
+      <tr><td>Data Lake Storage Gen2</td><td>Blob with <b>hierarchical namespace</b>: real directories, atomic renames, POSIX ACLs</td><td>Analytics (Databricks, Synapse, Fabric): enable it for lakes</td></tr>
+      <tr><td>Azure Files</td><td>Managed SMB / NFS file shares; Azure File Sync to on-premises servers</td><td>Lift-and-shift apps needing a file share, shared config; AKS persistent volumes (ReadWriteMany)</td></tr>
+      <tr><td>Queue storage</td><td>Simple, cheap, huge queues; 64 KB messages, at-least-once, no ordering, no topics</td><td>Simple background work; use Service Bus for sessions, DLQ semantics, topics, transactions</td></tr>
+      <tr><td>Table storage</td><td>Key/attribute store with PartitionKey + RowKey</td><td>Cheap lookups; Cosmos DB for Table for global distribution and SLAs</td></tr>
+    </table></div>
+    <p><b>Scale</b>: a standard account handles roughly 20,000 requests/s and tens of Gbps; blobs are partitioned by account + container + blob name, so spread hot data across names and use multiple accounts for extreme throughput. 503 "ServerBusy" means throttling: retry with backoff (the SDK does).</p>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="aws">
+    <h2>8. The AWS side: S3 &amp; co</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Azure</th><th>AWS</th><th>Notes</th></tr>
+      <tr><td>Blob Hot / Cool / Cold / Archive</td><td>S3 Standard / Standard-IA / Glacier Instant Retrieval / Glacier Flexible &amp; Deep Archive</td><td>S3 Intelligent-Tiering automates it; S3 One Zone-IA ~ LRS-like</td></tr>
+      <tr><td>LRS / ZRS / GRS</td><td>S3 stores across ≥ 3 AZs by default; Cross-Region Replication for another region</td><td>S3 durability is per region by default</td></tr>
+      <tr><td>Soft delete / versioning / immutability</td><td>Versioning + MFA delete / Object Lock</td><td></td></tr>
+      <tr><td>User delegation SAS</td><td>Pre-signed URLs</td><td>Signed with the caller’s IAM credentials</td></tr>
+      <tr><td>Data Lake Gen2</td><td>S3 + Lake Formation (S3 has no true directories; S3 Express One Zone for low latency)</td><td></td></tr>
+      <tr><td>Azure Files</td><td>EFS (NFS), FSx for Windows (SMB)</td><td></td></tr>
+      <tr><td>Queue storage</td><td>SQS</td><td>SQS is closer to Service Bus queues in features</td></tr>
+      <tr><td>Table storage</td><td>DynamoDB</td><td>DynamoDB is a full NoSQL database (closer to Cosmos DB)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>Which redundancy would you choose for production data?</summary>ZRS as the baseline in a region with zones (survives a zone outage synchronously). GZRS or RA-GZRS if the data must survive a regional disaster or be readable during one, accepting asynchronous replication (RPO of minutes) and higher cost. LRS only for reproducible or non-critical data. And always add soft delete, versioning or backups, since replication copies deletions too.</details>
+    <details><summary>How do you cut storage costs for documents that are rarely read after a month?</summary>Lifecycle rules: cool after 30 days, cold or archive later, delete at end of retention; or tier by last access time. Mind minimum stays (early deletion fees), read/retrieval charges, archive rehydration latency (hours), and per-blob transaction costs for millions of small files.</details>
+    <details><summary>How should a browser upload a large file?</summary>Not through your API: the API authorizes the user and returns a short-lived, write-only user delegation SAS (S3 pre-signed URL) for one blob path; the browser uploads directly in blocks; an Event Grid BlobCreated event triggers processing (virus scan, thumbnailing) and the API records metadata.</details>
+    <details><summary>Queue storage vs Service Bus?</summary>Queue storage is simple, very cheap and scales to huge backlogs, but has small messages, no ordering, no topics, no sessions, no transactions and a basic poison handling. Service Bus is a full broker: sessions (FIFO per key), DLQ, duplicate detection, scheduled messages, topics/subscriptions with filters, transactions. Use Service Bus for business messaging.</details>
+    <details><summary>What does Data Lake Gen2 add on top of Blob?</summary>A hierarchical namespace: directories are real objects, so renames and deletes of folders are atomic and fast, and POSIX-like ACLs can be set per directory and file. Analytics engines rely on this for performance and fine-grained security; it is the same storage account and APIs otherwise.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const PRICE = { hot: 0.018, cool: 0.01, cold: 0.0036, archive: 0.002 };       // $/GB-month LRS (illustrative)
+  const READ = { hot: 0, cool: 0.01, cold: 0.03, archive: 0.022 };              // $/GB retrieval
+  const MIN = { hot: 0, cool: 30, cold: 90, archive: 180 };                     // days
+
+  function lifecycle(o) {
+    const M = 36, tiers = ['hot', 'cool', 'cold', 'archive'];
+    const th = { cool: o.cool || Infinity, cold: o.cold || Infinity, archive: o.arch || Infinity };
+    const tierAt = days => days >= th.archive ? 'archive' : days >= th.cold ? 'cold' : days >= th.cool ? 'cool' : 'hot';
+    const entry = t => t === 'hot' ? 0 : th[t];
+    const monthly = [];
+    let total = 0, totalHot = 0, retrieval = 0, early = 0, archiveReads = 0;
+    for (let m = 1; m <= M; m++) {
+      const vol = { hot: 0, cool: 0, cold: 0, archive: 0 };
+      let readCost = 0, earlyCost = 0, allGb = 0;
+      for (let w = 1; w <= m; w++) {
+        const ageDays = (m - w) * 30, gb = o.newTb * 1000;
+        if (m - w >= o.ret) {                                 // deleted this month?
+          if (m - w === o.ret) { const t = tierAt((o.ret - 1) * 30 + 29); const stay = o.ret * 30 - entry(t); if (stay < MIN[t]) earlyCost += gb * PRICE[t] * o.red * (MIN[t] - stay) / 30; }
+          continue;
+        }
+        const t = tierAt(ageDays);
+        vol[t] += gb; allGb += gb;
+        if (ageDays >= 30) { const r = gb * o.readPct; readCost += r * READ[t]; if (t === 'archive' && r > 0) archiveReads += r; }
+      }
+      const storage = tiers.reduce((s, t) => s + vol[t] * PRICE[t], 0) * o.red;
+      const hotOnly = allGb * PRICE.hot * o.red;
+      monthly.push({ m, vol, cost: storage + readCost + earlyCost, hotOnly });
+      total += storage + readCost + earlyCost; totalHot += hotOnly; retrieval += readCost; early += earlyCost;
+    }
+    return { monthly, total, totalHot, retrieval, early, archiveReads, savings: totalHot ? 1 - total / totalHot : 0 };
+  }
+  const money = v => v >= 1e6 ? '$' + (v / 1e6).toFixed(2) + 'M' : v >= 1e4 ? '$' + Math.round(v / 1000) + 'k' : '$' + Math.round(v).toLocaleString();
+  const days = v => +v === 0 ? 'never' : v + ' days';
+  function draw(r) {
+    const W = 600, H = 190, P = 26, mx = Math.max(1, ...r.monthly.map(x => x.vol.hot + x.vol.cool + x.vol.cold + x.vol.archive)), bw = (W - 2 * P) / r.monthly.length;
+    const col = { hot: '#dc2626', cool: '#2563eb', cold: '#0891b2', archive: '#64748b' };
+    let h = '';
+    r.monthly.forEach((x, i) => { let y = H - 18; ['hot', 'cool', 'cold', 'archive'].forEach(t => { const hh = x.vol[t] / mx * (H - 34); if (hh > 0) { y -= hh; h += '<rect x="' + (P + i * bw + 1).toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + (bw - 2).toFixed(1) + '" height="' + hh.toFixed(1) + '" fill="' + col[t] + '"/>'; } }); });
+    [1, 12, 24, 36].forEach(m => { h += '<text x="' + (P + (m - 1) * bw) + '" y="' + (H - 4) + '">m' + m + '</text>'; });
+    h += '<text x="2" y="14">' + (mx / 1000).toFixed(0) + ' TB</text>';
+    $('lc-chart').innerHTML = h;
+  }
+  function render() {
+    const o = { newTb: +$('lc-n').value, ret: +$('lc-r').value, cool: +$('lc-c1').value, cold: +$('lc-c2').value, arch: +$('lc-c3').value, readPct: +$('lc-p').value / 100, red: +$('lc-red').value };
+    $('lc-nv').textContent = o.newTb + ' TB'; $('lc-rv').textContent = o.ret + ' months'; $('lc-c1v').textContent = days(o.cool); $('lc-c2v').textContent = days(o.cold); $('lc-c3v').textContent = days(o.arch); $('lc-pv').textContent = Math.round(o.readPct * 100) + '%';
+    const r = lifecycle(o); draw(r);
+    const last = r.monthly[r.monthly.length - 1];
+    $('lc-kpis').innerHTML = [['3-year cost with policy', money(r.total), '', 'storage + reads + early deletion'], ['All hot', money(r.totalHot), '', 'same data, no policy'], ['Savings', Math.round(r.savings * 100) + '%', r.savings > 0.3 ? 'good' : r.savings > 0 ? 'meh' : 'bad', 'month 36: ' + money(last.cost) + ' vs ' + money(last.hotOnly)], ['Retrieval + early deletion', money(r.retrieval + r.early), r.retrieval + r.early > (r.totalHot - r.total) * 0.5 && r.retrieval + r.early > 100 ? 'bad' : 'good', money(r.early) + ' early deletion']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const notes = [];
+    if (r.savings < 0) notes.push('The policy costs <b>more</b> than keeping data hot: frequent reads of tiered data pay retrieval fees on every read. Tier by last access time instead, or keep frequently read data hot.');
+    if (r.early > 0) notes.push('Data is deleted before its minimum stay in the last tier (cool 30, cold 90, archive 180 days), so you pay early deletion fees of ' + money(r.early) + '. Align archive timing with retention.');
+    if (r.archiveReads > 0) notes.push('About ' + (r.archiveReads / 1000).toFixed(1) + ' TB was read from Archive over 3 years: every such read needs rehydration taking hours. Users opening an archived invoice will wait; consider Cold instead.');
+    if (!notes.length) notes.push('Data spends most of its life in cheaper tiers while recent data stays hot. Lifecycle rules are one of the easiest cloud cost wins.');
+    $('lc-note').innerHTML = notes.join(' ');
+    return r;
+  }
+  ['lc-n', 'lc-r', 'lc-c1', 'lc-c2', 'lc-c3', 'lc-p'].forEach(id => { $(id).oninput = render; });
+  $('lc-red').onchange = render;
+  render();
+
+  window.__storSim = { lifecycle };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Exceptions, IDisposable and Resource Management</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #be123c; --c-soft: #ffe4e6; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #4c0519; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .code { font-family: Consolas, monospace; font-size: .86rem; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .code div { padding: 2px 12px; white-space: pre; display: flex; justify-content: space-between; gap: 10px; }
+  .code div.run { background: var(--c-soft); }
+  .code div small { font-family: "Segoe UI", sans-serif; color: var(--c); font-weight: 700; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } .code div { white-space: pre-wrap; } }
+</style>
+</head>
+<body style="--accent:#be123c">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← .NET / C# topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🪤 Exceptions, IDisposable and resource management</h1>
+    <p>Part 5 of the .NET / C# series. How exceptions really propagate (two-pass handling, filters, finally), throw vs throw ex, wrapping, exceptions in async code, when to use exceptions versus Try methods or result types, and deterministic cleanup with IDisposable, using, IAsyncDisposable, SafeHandle and finalizers. With an exception-flow tracer and an exception cost calculator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#basics">1. Exception basics</a>
+    <a href="#flow">2. How an exception travels</a>
+    <a href="#tracer">3. Exception flow tracer ▶</a>
+    <a href="#practices">4. Best practices</a>
+    <a href="#async">5. Exceptions in async code</a>
+    <a href="#cost">6. Exceptions vs Try / Result ▶</a>
+    <a href="#dispose">7. IDisposable &amp; using</a>
+    <a href="#finalizers">8. Finalizers &amp; SafeHandle</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="basics">
+    <h2>1. Exception basics</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Exception</th><th>Means</th><th>Typical response</th></tr>
+      <tr><td><code>ArgumentException</code>, <code>ArgumentNullException</code>, <code>ArgumentOutOfRangeException</code></td><td>Caller passed bad input (a bug at the call site)</td><td>Fix the caller; validate at public boundaries</td></tr>
+      <tr><td><code>InvalidOperationException</code></td><td>Object is in the wrong state for this call</td><td>Fix the sequence of calls</td></tr>
+      <tr><td><code>NullReferenceException</code></td><td>Always a bug</td><td>Never catch; use nullable reference types</td></tr>
+      <tr><td><code>TimeoutException</code>, <code>HttpRequestException</code>, <code>IOException</code>, <code>DbException</code></td><td>Environment / transient problems</td><td>Retry with policy, degrade, report</td></tr>
+      <tr><td><code>OperationCanceledException</code></td><td>Cancellation requested</td><td>Let it flow; usually not an error to log</td></tr>
+      <tr><td><code>OutOfMemoryException</code>, <code>StackOverflowException</code></td><td>Process is in trouble</td><td>StackOverflow cannot be caught at all; crash and restart</td></tr>
+    </table></div>
+    <p>Throwing captures a <b>stack trace</b> and unwinds frames until a matching <code>catch</code> is found. If none is found on a thread, the process crashes (by design: continuing in an unknown state is worse).</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="flow">
+    <h2>2. How an exception travels</h2>
+    <ol>
+      <li><b>First pass (search)</b>: the runtime walks up the stack looking for a <code>catch</code> whose type matches and whose <code>when</code> filter returns true. Filters run <i>during this search</i>, before any <code>finally</code> has executed, with the stack still intact.</li>
+      <li><b>Second pass (unwind)</b>: it runs every <code>finally</code> (and <code>using</code> disposal) between the throw point and the handler, innermost first, then runs the catch body.</li>
+      <li>After the catch, execution continues after its try statement; the outer <code>finally</code> blocks run when their try statements complete.</li>
+    </ol>
+    <div class="callout info">This is why exception filters are great for logging: <code>catch (Exception ex) when (Log(ex))</code> with <code>Log</code> returning false records the exception with the original stack and locals still present, without catching it.</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="tracer">
+    <h2>3. Exception flow tracer ▶</h2>
+    <p class="lead">Choose where an exception is thrown and what type it is. Highlighted lines run, numbered in execution order.</p>
+    <div class="form">
+      <label><span>Throw at</span><select id="ex-w"><option value="none">nowhere (happy path)</option><option value="s1">Step1()</option><option value="s2" selected>Step2()</option><option value="s3">Step3()</option></select></label>
+      <label><span>Exception type</span><select id="ex-t"><option value="tr" selected>TimeoutException (Retryable = true)</option><option value="tn">TimeoutException (Retryable = false)</option><option value="io">InvalidOperationException</option><option value="arg">ArgumentException</option></select></label>
+      <label><span>Generic catch does</span><select id="ex-r"><option value="wrap" selected>throw new OrderException("…", ex)</option><option value="rethrow">throw;</option><option value="throwex">throw ex;</option><option value="swallow">log and return false</option></select></label>
+    </div>
+    <div class="code" id="ex-code"></div>
+    <div class="kpis" id="ex-kpis"></div>
+    <div class="callout info" id="ex-note"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="practices">
+    <h2>4. Best practices</h2>
+    <div class="two">
+      <div>
+        <h3>Do</h3>
+        <ul>
+          <li>Catch only what you can handle, where you can handle it; let the rest reach a global handler (ASP.NET Core exception middleware / <code>IExceptionHandler</code>) that logs once and returns ProblemDetails.</li>
+          <li>Use <code>throw;</code> to rethrow (keeps the stack trace) or wrap with the original as <code>InnerException</code>.</li>
+          <li>Use guard helpers: <code>ArgumentNullException.ThrowIfNull(x)</code>, <code>ArgumentOutOfRangeException.ThrowIfNegative(n)</code>.</li>
+          <li>Create custom exceptions only when callers will catch them specifically; include useful data, never secrets.</li>
+          <li>Preserve async exceptions with <code>ExceptionDispatchInfo.Capture(ex).Throw()</code> when crossing threads manually.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Don’t</h3>
+        <ul>
+          <li><code>catch (Exception) { }</code>: swallowing hides bugs and corrupts state.</li>
+          <li><code>throw ex;</code>: resets the stack trace to the rethrow line.</li>
+          <li>Use exceptions for normal control flow (validation of user input, "not found" in a loop): they are slow and noisy.</li>
+          <li>Log and rethrow at every layer: the same error appears five times in the logs.</li>
+          <li>Throw from <code>Dispose</code>, finalizers, static constructors (<code>TypeInitializationException</code> makes the type unusable) or <code>finally</code> (replaces the original exception).</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="async">
+    <h2>5. Exceptions in async code</h2>
+    <ul>
+      <li>An exception in an <code>async Task</code> method is stored in the task and rethrown at <code>await</code>, with the original stack trace preserved.</li>
+      <li><code>await Task.WhenAll(a, b)</code> rethrows only the <b>first</b> exception; inspect <code>whenAllTask.Exception.InnerExceptions</code> (an <code>AggregateException</code>) for all of them. <code>.Wait()</code> / <code>.Result</code> wrap in <code>AggregateException</code> (and risk deadlocks: async lesson).</li>
+      <li><code>async void</code> exceptions go straight to the synchronization context / thread pool and crash the process. Only use <code>async void</code> for UI event handlers.</li>
+      <li>Fire-and-forget tasks whose exceptions are never observed raise <code>TaskScheduler.UnobservedTaskException</code> when finalized and are otherwise lost: always await, or attach handling.</li>
+      <li>Cancellation surfaces as <code>OperationCanceledException</code> / <code>TaskCanceledException</code>; HttpClient timeouts also throw <code>TaskCanceledException</code> (with a <code>TimeoutException</code> inner exception in modern .NET).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="cost">
+    <h2>6. Exceptions vs Try / Result ▶</h2>
+    <p class="lead">Throwing costs microseconds (stack trace capture, unwinding); a Try method costs nanoseconds. That only matters when failures are frequent. Estimate it.</p>
+    <div class="form">
+      <label><span>Operations per second <b id="ec-nv"></b></span><input type="range" id="ec-n" min="2" max="6" step="0.1" value="4"></label>
+      <label><span>Share that fail <b id="ec-fv"></b></span><input type="range" id="ec-f" min="0" max="100" step="1" value="20"></label>
+      <label><span>Cost per throw / catch <b id="ec-cv"></b></span><input type="range" id="ec-c" min="2" max="50" step="1" value="12"></label>
+      <label><span>Stack depth to the catch <b id="ec-dv"></b></span><input type="range" id="ec-d" min="1" max="40" step="1" value="10"></label>
+    </div>
+    <div class="kpis" id="ec-kpis"></div>
+<pre><span class="kw">// expected failures: Try pattern or a result type</span>
+if (!int.TryParse(input, out var qty)) return Results.ValidationProblem(…);
+if (!cache.TryGetValue(key, out var value)) { … }
+
+public readonly record struct Result&lt;T&gt;(T? Value, string? Error) { public bool Ok =&gt; Error is null; }</pre>
+    <div class="callout info" id="ec-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="dispose">
+    <h2>7. IDisposable &amp; using</h2>
+<pre>using var conn = new SqlConnection(cs);           <span class="kw">// disposed at the end of the enclosing scope</span>
+await using var stream = File.OpenRead(path);     <span class="kw">// IAsyncDisposable: DisposeAsync awaited</span>
+
+using (var scope = provider.CreateScope()) { … }  <span class="kw">// block form: disposed at the closing brace</span>
+
+public sealed class ReportWriter : IDisposable
+{
+    private readonly FileStream _fs;
+    private bool _disposed;
+    public void Dispose()
+    {
+        if (_disposed) return;            <span class="kw">// idempotent</span>
+        _fs.Dispose();
+        _disposed = true;
+    }
+}</pre>
+    <ul>
+      <li><code>Dispose</code> releases resources <b>deterministically</b>: connections back to the pool, file handles, sockets, locks, timers, event subscriptions. The GC only reclaims memory, at an unknown time.</li>
+      <li><code>using</code> compiles to <code>try / finally</code>, so disposal happens even when an exception is thrown. Multiple <code>using var</code> declarations dispose in reverse order.</li>
+      <li><b>DI owns what it creates</b>: never dispose services injected into you; the container disposes scoped and transient disposables at the end of the scope (singletons at shutdown). Transient disposables resolved from the root provider live until shutdown: a leak.</li>
+      <li>Don’t dispose <code>HttpClient</code> per request (socket exhaustion; use <code>IHttpClientFactory</code>, ASP.NET Core course).</li>
+      <li>Dispose doesn’t mean "free memory now"; it means "release the non-memory resource now".</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="finalizers">
+    <h2>8. Finalizers &amp; SafeHandle</h2>
+    <ul>
+      <li>A <b>finalizer</b> (<code>~Type()</code>) runs on the finalizer thread some time after the object becomes unreachable. Objects with finalizers survive at least one extra GC (they are promoted while queued), cost more to allocate, and a slow or blocked finalizer stalls all finalization (memory leaks lesson).</li>
+      <li>You almost never need one: wrap native handles in a <code>SafeHandle</code> subclass, which has a reliable critical finalizer and handles races. Your class then just implements <code>Dispose</code>.</li>
+      <li>The full <code>Dispose(bool disposing)</code> pattern with <code>GC.SuppressFinalize(this)</code> is only for unsealed classes that own unmanaged resources directly; for sealed classes holding managed disposables, a simple <code>Dispose</code> is enough.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>throw vs throw ex?</summary>throw; rethrows the current exception and keeps its original stack trace. throw ex; throws the same object but resets the stack trace to the current line, losing where it actually failed. To add context, wrap: throw new MyException("context", ex), keeping the original as InnerException.</details>
+    <details><summary>What are exception filters for?</summary>catch (X ex) when (condition) only catches if the condition is true. The filter runs during the first (search) pass, before finally blocks and with the stack intact, so it can decide without unwinding: retry only transient errors, catch only specific SQL error numbers, or log with full context and return false to avoid catching.</details>
+    <details><summary>When should you not use exceptions?</summary>For expected outcomes on hot paths: user input validation, "not found", parsing, cache misses. Use Try methods, nullable returns or result types; reserve exceptions for exceptional, unexpected conditions. Throwing costs microseconds and pollutes logs and debugging when used as control flow.</details>
+    <details><summary>Dispose vs finalizer?</summary>Dispose is called explicitly (or by using) to release resources deterministically; a finalizer is called by the GC at an unpredictable time as a safety net for unmanaged resources and makes objects more expensive. Prefer SafeHandle over writing finalizers, call Dispose via using, and suppress finalization when disposed.</details>
+    <details><summary>How do exceptions behave with Task.WhenAll?</summary>Awaiting WhenAll rethrows the first exception only; the returned task’s Exception property is an AggregateException holding all of them. To handle every failure, keep a reference to the WhenAll task and inspect task.Exception.InnerExceptions in the catch, or await tasks individually.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 3. Exception flow tracer ---------- */
+  const LINES = [
+    'bool Handle()', '{', '    using var conn = Open();', '    try', '    {', '        Step1();', '        try { Step2(); }',
+    '        catch (TimeoutException ex) when (ex.Retryable) { Log("retry later"); }', '        finally { Log("inner finally"); }',
+    '        Step3();', '        return true;', '    }', '    catch (InvalidOperationException) { Log("invalid op"); throw; }',
+    '    catch (Exception ex) { Log("failed"); GENERIC }', '    finally { Log("outer finally"); }', '}   // conn.Dispose() runs here'
+  ];
+  const L = { open: 2, s1: 5, s2: 6, filter: 7, innerFin: 8, s3: 9, ret: 10, catchIO: 12, catchEx: 13, outerFin: 14, dispose: 15 };
+  function flow(where, type, generic) {
+    const steps = [];      // [line, label]
+    const push = (l, t) => steps.push([l, t]);
+    push(L.open, 'open connection');
+    let outcome, keepsStack = true, propagated = null;
+    const isTimeout = type === 'tr' || type === 'tn', exName = isTimeout ? 'TimeoutException' : type === 'io' ? 'InvalidOperationException' : 'ArgumentException';
+    const outerCatch = () => {
+      if (type === 'io') { push(L.catchIO, 'catch (InvalidOperationException): log, throw;'); propagated = 'InvalidOperationException'; return; }
+      const g = { wrap: 'throw new OrderException(…, ex)', rethrow: 'throw;', throwex: 'throw ex;', swallow: 'log, return false' }[generic];
+      push(L.catchEx, 'catch (Exception): ' + g);
+      if (generic === 'wrap') propagated = 'OrderException (inner: ' + exName + ')';
+      else if (generic === 'rethrow') propagated = exName;
+      else if (generic === 'throwex') { propagated = exName; keepsStack = false; }
+      else propagated = null;
+    };
+    if (where === 'none') { push(L.s1, 'Step1 ok'); push(L.s2, 'Step2 ok'); push(L.innerFin, 'inner finally'); push(L.s3, 'Step3 ok'); push(L.ret, 'return true (pending)'); push(L.outerFin, 'outer finally'); push(L.dispose, 'dispose'); return { steps, outcome: 'returns true', propagated: null, keepsStack }; }
+    push(L.s1, where === 's1' ? 'throws ' + exName : 'Step1 ok');
+    if (where === 's1') {
+      outerCatch(); push(L.outerFin, 'outer finally'); push(L.dispose, 'dispose');
+      return { steps, outcome: propagated ? 'throws ' + propagated : 'returns false', propagated, keepsStack };
+    }
+    if (where === 's2') {
+      push(L.s2, 'throws ' + exName);
+      if (isTimeout) {
+        push(L.filter, 'first pass: filter evaluated → ' + (type === 'tr'));
+        if (type === 'tr') { push(L.filter, 'second pass: catch body runs'); push(L.innerFin, 'inner finally'); push(L.s3, 'Step3 ok'); push(L.ret, 'return true (pending)'); push(L.outerFin, 'outer finally'); push(L.dispose, 'dispose'); return { steps, outcome: 'returns true (handled locally)', propagated: null, keepsStack }; }
+      }
+      push(L.innerFin, 'second pass: inner finally');
+      outerCatch(); push(L.outerFin, 'outer finally'); push(L.dispose, 'dispose');
+      return { steps, outcome: propagated ? 'throws ' + propagated : 'returns false', propagated, keepsStack };
+    }
+    push(L.s2, 'Step2 ok'); push(L.innerFin, 'inner finally'); push(L.s3, 'throws ' + exName);
+    outerCatch(); push(L.outerFin, 'outer finally'); push(L.dispose, 'dispose');
+    return { steps, outcome: propagated ? 'throws ' + propagated : 'returns false', propagated, keepsStack };
+  }
+  function renderEx() {
+    const w = $('ex-w').value, t = $('ex-t').value, g = $('ex-r').value, r = flow(w, t, g);
+    const gtxt = { wrap: 'throw new OrderException("…", ex);', rethrow: 'throw;', throwex: 'throw ex;', swallow: 'return false;' }[g];
+    const order = {}; r.steps.forEach(([l, lab], i) => { (order[l] = order[l] || []).push((i + 1) + '. ' + lab); });
+    $('ex-code').innerHTML = LINES.map((ln, i) => '<div class="' + (order[i] ? 'run' : '') + '"><span>' + ln.replace('GENERIC', gtxt).replace(/</g, '&lt;') + '</span><small>' + (order[i] ? order[i].join(' · ') : '') + '</small></div>').join('');
+    const disposedAfterFinally = r.steps.findIndex(s => s[0] === L.dispose) > r.steps.findIndex(s => s[0] === L.outerFin);
+    $('ex-kpis').innerHTML = [['Outcome', r.outcome.length > 26 ? r.outcome.slice(0, 26) + '…' : r.outcome, r.propagated ? 'bad' : 'good', r.outcome], ['Stack trace', r.propagated ? (r.keepsStack ? 'preserved' : 'RESET') : 'n/a', r.propagated ? (r.keepsStack ? 'good' : 'bad') : '', g === 'throwex' && r.propagated ? 'points at the throw ex line' : 'points at the real failure'], ['Connection disposed', 'yes', 'good', disposedAfterFinally ? 'after outer finally, even on exceptions' : ''], ['Lines executed', r.steps.length, '', 'in the order shown']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('ex-note').innerHTML = w === 'none' ? 'Even on the happy path, <code>return true</code> doesn’t leave immediately: the outer finally and the disposal run first, then the value is returned.' :
+      w === 's2' && t === 'tr' ? 'The filter runs <b>before</b> the inner finally (first pass), the catch handles it, then the inner finally runs and execution continues with Step3. The exception never leaves the method.' :
+      w === 's2' && t === 'tn' ? 'The filter is evaluated first and returns false, so the search continues outward to catch (Exception). Only then does unwinding run the inner finally, then the catch body. Filters let you decide without unwinding.' :
+      g === 'swallow' && t !== 'io' ? 'Swallowing turns a ' + (t === 'arg' ? 'programming bug' : 'failure') + ' into “false” with no stack trace for the caller. Sometimes right at a boundary (with logging); usually it hides bugs.' :
+      g === 'throwex' && t !== 'io' ? '<code>throw ex;</code> rethrows the same object but the stack trace now starts at the catch block: the line that actually failed is lost. Use <code>throw;</code> or wrap.' :
+      t === 'io' ? 'The InvalidOperationException arm is more specific and listed first, so it handles it and rethrows with <code>throw;</code>, preserving the stack trace. Then the outer finally and disposal still run.' :
+      'Cleanup always runs: inner finally (if the throw was inside that try), outer finally, then the using disposal, in that order, before the exception leaves the method.';
+    return r;
+  }
+  ['ex-w', 'ex-t', 'ex-r'].forEach(id => { $(id).onchange = renderEx; });
+  renderEx();
+
+  /* ---------- 6. Cost ---------- */
+  function cost(o) {
+    const fails = o.ops * o.fail;
+    const usPerThrow = o.cost * (1 + o.depth / 20);          // deeper stacks unwind more frames
+    const cpu = fails * usPerThrow / 1e6;                    // cores
+    const tryCpu = fails * 0.02 / 1e6;                       // ~20 ns for a Try result
+    return { fails, usPerThrow, cpu, tryCpu };
+  }
+  const big = v => v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(1) + 'k' : v.toFixed(0);
+  function renderEc() {
+    const o = { ops: Math.round(Math.pow(10, +$('ec-n').value)), fail: +$('ec-f').value / 100, cost: +$('ec-c').value, depth: +$('ec-d').value };
+    $('ec-nv').textContent = big(o.ops); $('ec-fv').textContent = Math.round(o.fail * 100) + '%'; $('ec-cv').textContent = o.cost + ' µs'; $('ec-dv').textContent = o.depth + ' frames';
+    const r = cost(o);
+    $('ec-kpis').innerHTML = [['Exceptions per second', big(r.fails), r.fails > 1000 ? 'bad' : r.fails > 100 ? 'meh' : 'good', 'also: log noise, debugger breaks'], ['Cost per exception', r.usPerThrow.toFixed(1) + ' µs', '', 'throw + unwind ' + o.depth + ' frames + catch'], ['CPU on exceptions', (r.cpu * 100).toFixed(1) + '% of a core', r.cpu > 0.2 ? 'bad' : r.cpu > 0.05 ? 'meh' : 'good', 'pure overhead'], ['Same with Try / Result', (r.tryCpu * 100).toFixed(3) + '%', 'good', '~20 ns per failed check']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('ec-note').innerHTML = o.fail < 0.01 ? 'With rare failures, exceptions cost nothing measurable: use them for unexpected conditions and keep code simple.' : 'When ' + Math.round(o.fail * 100) + '% of calls “fail” as a normal outcome (invalid input, not found), they are not exceptional: model them as return values. Besides CPU, every exception is logged, counted in metrics and stops debuggers. (Modern .NET made exception handling several times faster, but it is still orders of magnitude slower than a return value.)';
+    return r;
+  }
+  ['ec-n', 'ec-f', 'ec-c', 'ec-d'].forEach(id => { $(id).oninput = renderEc; });
+  renderEc();
+
+  window.__exSim = { flow, cost };
+})();
+</script>
+</body>
+</html>

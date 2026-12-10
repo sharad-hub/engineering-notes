@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Routing, Minimal APIs vs Controllers, Binding and Validation</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #be185d; --c-soft: #fce7f3; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #500724; } }
+  .form { display: grid; grid-template-columns: 140px 1fr; gap: 8px 14px; margin: 10px 0; align-items: end; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form select, .form input[type=text] { font: .92rem Consolas, monospace; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .presets { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+  .presets button { font: .8rem Consolas, monospace; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg); color: var(--text); cursor: pointer; }
+  .presets button:hover { border-color: var(--c); }
+  .chk { display: flex; align-items: center; gap: 6px; font-size: .84rem; color: var(--muted); margin: 4px 0; }
+  table.routes td { font-family: Consolas, monospace; font-size: .82rem; }
+  table.routes tr.win td { background: var(--c-soft); font-weight: 700; }
+  table.routes td.no { color: var(--muted); }
+  .verdict { border: 2px solid var(--border); border-radius: 10px; padding: 10px 12px; margin: 10px 0; font-size: .92rem; }
+  .verdict.good { border-color: var(--ok); } .verdict.bad { border-color: var(--bad); } .verdict.meh { border-color: var(--warn); }
+  .verdict code { font-size: .84rem; }
+  @media (max-width: 860px) { .form { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#be185d">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← ASP.NET Core topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🛣️ Routing, Minimal APIs vs controllers, binding and validation</h1>
+    <p>Part 3 of the ASP.NET Core series. Route templates, constraints and precedence, route groups, Minimal APIs and controllers compared, where each parameter is bound from, validation and typed results, and endpoint filters. With a route matching simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#templates">1. Route templates &amp; constraints</a>
+    <a href="#precedence">2. Which route wins?</a>
+    <a href="#sim">3. Route matcher ▶</a>
+    <a href="#minimal">4. Minimal APIs</a>
+    <a href="#controllers">5. Controllers</a>
+    <a href="#compare">6. Minimal APIs vs controllers</a>
+    <a href="#binding">7. Model binding</a>
+    <a href="#validation">8. Validation &amp; results</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="templates">
+    <h2>1. Route templates &amp; constraints</h2>
+<pre>app.MapGet("/orders/{id:int}", …);                   <span class="kw">// constraint: only integers match</span>
+app.MapGet("/orders/{id:int:min(1)}/items/{itemId:guid?}", …);   <span class="kw">// chained, optional</span>
+app.MapGet("/files/{**path}", …);                     <span class="kw">// catch-all: rest of the path, slashes included</span>
+app.MapGet("/reports/{year:int:range(2000,2100)}-{month:int}", …);   <span class="kw">// complex segment</span></pre>
+    <ul>
+      <li>Constraints (<code>int</code>, <code>guid</code>, <code>bool</code>, <code>datetime</code>, <code>alpha</code>, <code>min</code>, <code>length</code>, <code>regex</code>) are for <b>disambiguating routes</b>, not for input validation: a non-matching value gives a 404, not a helpful 400.</li>
+      <li><b>Route groups</b> share a prefix and conventions: <code>var orders = app.MapGroup("/orders").RequireAuthorization().WithTags("Orders");</code></li>
+      <li>Link generation: <code>LinkGenerator</code> / <code>Results.CreatedAtRoute</code> with named routes (<code>.WithName("GetOrder")</code>) instead of building URLs by hand.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="precedence">
+    <h2>2. Which route wins?</h2>
+    <p>Routing finds every endpoint whose template matches, then orders them by <b>precedence</b>, compared segment by segment from the left: a literal (<code>recent</code>) beats a parameter with a constraint (<code>{id:int}</code>), which beats a plain parameter (<code>{slug}</code>), which beats a catch-all (<code>{**path}</code>). Registration order doesn’t matter. If the path matches but not the HTTP method, the result is <b>405</b>. If two endpoints have the same precedence, the request fails with an <code>AmbiguousMatchException</code> (500).</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="sim">
+    <h2>3. Route matcher ▶</h2>
+    <p class="lead">An API with the endpoints below. Send a request and see which endpoint is chosen and how parameters are bound.</p>
+    <div class="form">
+      <label>Method<select id="rt-m"><option>GET</option><option>POST</option><option>DELETE</option></select></label>
+      <label>Path and query<input type="text" id="rt-p" value="/orders/42?page=2"></label>
+    </div>
+    <div class="presets" id="rt-pre"></div>
+    <label class="chk"><input type="checkbox" id="rt-amb"> Also register <code>GET /orders/{name}</code> (another plain parameter)</label>
+    <div class="verdict" id="rt-v"></div>
+    <div class="tablewrap"><table class="routes" id="rt-t"></table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="minimal">
+    <h2>4. Minimal APIs</h2>
+<pre>var orders = app.MapGroup("/orders").WithTags("Orders").RequireAuthorization();
+
+orders.MapGet("/{id:int}", async Task&lt;Results&lt;Ok&lt;OrderDto&gt;, NotFound&gt;&gt; (int id, IOrderService svc, CancellationToken ct) =&gt;
+    await svc.FindAsync(id, ct) is { } o ? TypedResults.Ok(o) : TypedResults.NotFound())
+  .WithName("GetOrder");
+
+orders.MapPost("/", async (CreateOrder cmd, IOrderService svc, CancellationToken ct) =&gt;
+{
+    var o = await svc.CreateAsync(cmd, ct);
+    return TypedResults.CreatedAtRoute(o, "GetOrder", new { id = o.Id });
+}).AddEndpointFilter&lt;ValidationFilter&lt;CreateOrder&gt;&gt;();</pre>
+    <ul>
+      <li>Handlers are lambdas or methods; parameters are bound by convention (section 7). <code>TypedResults</code> with <code>Results&lt;…&gt;</code> make the responses visible to OpenAPI and unit tests.</li>
+      <li><b>Endpoint filters</b> (<code>IEndpointFilter</code>) are the Minimal API equivalent of action filters: validation, logging, idempotency checks.</li>
+      <li>Organize with extension methods per feature (<code>app.MapOrders()</code>) or vertical slices; route groups keep auth, tags and rate limits in one place.</li>
+      <li>Request delegate generator (source generated) makes Minimal APIs fast and Native AOT compatible.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="controllers">
+    <h2>5. Controllers</h2>
+<pre>[ApiController]
+[Route("orders")]
+public class OrdersController(IOrderService svc) : ControllerBase
+{
+    [HttpGet("{id:int}", Name = "GetOrder")]
+    [ProducesResponseType&lt;OrderDto&gt;(200), ProducesResponseType(404)]
+    public async Task&lt;ActionResult&lt;OrderDto&gt;&gt; Get(int id, CancellationToken ct)
+        =&gt; await svc.FindAsync(id, ct) is { } o ? o : NotFound();
+}</pre>
+    <ul>
+      <li><code>[ApiController]</code> turns on: attribute routing required, automatic <b>400 ValidationProblemDetails</b> when <code>ModelState</code> is invalid, binding source inference (complex types from the body), ProblemDetails for error status codes.</li>
+      <li>The MVC filter pipeline (authorization, resource, action, exception, result filters), model binding providers, conventions, and formatters (XML, content negotiation) are available.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="compare">
+    <h2>6. Minimal APIs vs controllers</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Minimal APIs</th><th>Controllers</th></tr>
+      <tr><td>Ceremony</td><td>Low: a route and a delegate</td><td>Classes, attributes, base class</td></tr>
+      <tr><td>Performance</td><td>Slightly faster, fewer allocations</td><td>More features in the pipeline</td></tr>
+      <tr><td>Native AOT</td><td>Supported</td><td>Not supported</td></tr>
+      <tr><td>Validation</td><td>Built in from .NET 10 (<code>AddValidation()</code>); before: filters or FluentValidation</td><td>Automatic with <code>[ApiController]</code></td></tr>
+      <tr><td>Filters</td><td>Endpoint filters</td><td>Full MVC filter pipeline</td></tr>
+      <tr><td>Extras</td><td>—</td><td>Custom model binders, conventions, OData, XML formatters, views</td></tr>
+      <tr><td>Fits</td><td>Microservices, new APIs, vertical slices</td><td>Large existing codebases, teams used to MVC, features above</td></tr>
+    </table></div>
+    <div class="callout info">Interview answer: both are first class and can live in one app. New services: Minimal APIs organized by feature with route groups. Existing MVC apps: no need to rewrite. Choose by needed features and team conventions, not by benchmark numbers.</div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="binding">
+    <h2>7. Model binding</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Source</th><th>Attribute</th><th>Inferred in Minimal APIs when…</th></tr>
+      <tr><td>Route</td><td><code>[FromRoute]</code></td><td>name matches a route parameter</td></tr>
+      <tr><td>Query string</td><td><code>[FromQuery]</code></td><td>simple type (int, string, has <code>TryParse</code>) not in the route</td></tr>
+      <tr><td>Header</td><td><code>[FromHeader(Name = "X-Tenant")]</code></td><td>never: must be explicit</td></tr>
+      <tr><td>Body (JSON)</td><td><code>[FromBody]</code></td><td>complex type; only one body parameter</td></tr>
+      <tr><td>Form</td><td><code>[FromForm]</code></td><td><code>IFormFile</code>, <code>IFormCollection</code> (antiforgery applies)</td></tr>
+      <tr><td>Services</td><td><code>[FromServices]</code>, <code>[FromKeyedServices]</code></td><td>type registered in DI</td></tr>
+      <tr><td>Special</td><td>—</td><td><code>HttpContext</code>, <code>CancellationToken</code>, <code>ClaimsPrincipal</code>, <code>Stream</code> / <code>PipeReader</code></td></tr>
+      <tr><td>Grouped</td><td><code>[AsParameters]</code></td><td>a record whose properties bind from the sources above</td></tr>
+    </table></div>
+    <ul>
+      <li>Missing required values or unparsable values give <b>400</b>. Over-posting: bind to request DTOs, never directly to EF entities.</li>
+      <li>Large uploads: stream with <code>IFormFile.OpenReadStream()</code> or the request body, set <code>RequestSizeLimit</code>; don’t buffer gigabytes in memory.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="validation">
+    <h2>8. Validation &amp; results</h2>
+<pre>public record CreateOrder([Required] string CustomerId, [MinLength(1)] List&lt;Line&gt; Lines);
+
+builder.Services.AddValidation();                         <span class="kw">// .NET 10: Minimal API validation (source generated)</span>
+
+<span class="kw">// 400 response body (ValidationProblemDetails, RFC 9457)</span>
+{ "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1", "title": "One or more validation errors occurred.",
+  "status": 400, "errors": { "Lines": [ "The field Lines must be a string or array type with a minimum length of '1'." ] } }</pre>
+    <ul>
+      <li>Validate shape at the edge (data annotations, FluentValidation) and business rules in the domain (stock available, customer active); return 400 for bad input, 409 / 422 for rule violations.</li>
+      <li>Return consistent <b>ProblemDetails</b> for every error (<code>AddProblemDetails</code>, request pipeline lesson).</li>
+      <li>Use correct status codes: 201 with Location for creates, 204 for deletes, 404 vs 403 to avoid leaking existence when needed, 429 for rate limits.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>Minimal APIs or controllers for a new service?</summary>Minimal APIs for most new APIs and microservices: less ceremony, slightly faster, AOT compatible, and with route groups, endpoint filters, TypedResults and (in .NET 10) built-in validation they cover most needs. Controllers when you need MVC-only features (custom model binders, conventions, OData, views) or in a large codebase already built on them. Both can coexist.</details>
+    <details><summary>How does ASP.NET Core choose between /orders/recent and /orders/{id}?</summary>It collects all matching endpoints and orders them by route precedence, segment by segment: literals beat constrained parameters, which beat plain parameters, which beat catch-alls. So /orders/recent wins for that path regardless of registration order. Equal precedence for a request causes an ambiguous match error.</details>
+    <details><summary>Why shouldn’t route constraints be used for validation?</summary>A failing constraint means the route doesn’t match, so the client gets 404 (or another endpoint matches) instead of a 400 explaining what is wrong. Use constraints to disambiguate routes and validate values in the handler or with validation filters.</details>
+    <details><summary>Where does a parameter bind from in a Minimal API?</summary>Route values if the name matches a route parameter, otherwise query string for simple types, body for complex types, DI services for registered types, and special types like HttpContext and CancellationToken. Headers and forms need explicit attributes; [AsParameters] groups several into one object.</details>
+    <details><summary>What does [ApiController] change?</summary>It requires attribute routing, returns 400 with ValidationProblemDetails automatically when model validation fails, infers binding sources (complex types from the body), and returns ProblemDetails for error status codes.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  const BASE_ROUTES = [
+    { m: 'GET', t: '/orders', h: '([AsParameters] Paging p)' },
+    { m: 'GET', t: '/orders/recent', h: '(int? take)' },
+    { m: 'GET', t: '/orders/{id:int}', h: '(int id, IOrderService svc)' },
+    { m: 'GET', t: '/orders/{slug}', h: '(string slug)' },
+    { m: 'POST', t: '/orders', h: '(CreateOrder body)' },
+    { m: 'DELETE', t: '/orders/{id:int:min(1)}', h: '(int id)' },
+    { m: 'GET', t: '/orders/{id:int}/items/{itemId:guid?}', h: '(int id, Guid? itemId)' },
+    { m: 'GET', t: '/files/{**path}', h: '(string path)' }
+  ];
+  const AMB = { m: 'GET', t: '/orders/{name}', h: '(string name)' };
+  const isInt = v => /^-?\d+$/.test(v) && Math.abs(+v) <= 2147483647;
+  const isGuid = v => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+  function parseSeg(s) {
+    const m = s.match(/^\{(\*\*)?([a-zA-Z]+)((?::[a-z]+(?:\([^)]*\))?)*)(\?)?\}$/);
+    if (!m) return { lit: s.toLowerCase() };
+    const cons = (m[3].match(/:[a-z]+(?:\([^)]*\))?/g) || []).map(c => c.slice(1));
+    return { name: m[2], catchAll: !!m[1], cons, opt: !!m[4] };
+  }
+  function checkCons(v, cons) {
+    for (const c of cons) {
+      if (c === 'int' && !isInt(v)) return 'not an int';
+      if (c === 'guid' && !isGuid(v)) return 'not a guid';
+      const mm = c.match(/^min\((\d+)\)$/); if (mm && !(isInt(v) && +v >= +mm[1])) return 'below min(' + mm[1] + ')';
+    }
+    return null;
+  }
+  function matchRoute(route, segs) {
+    const ts = route.t.split('/').filter(Boolean).map(parseSeg);
+    const vals = {}, prec = [];
+    for (let i = 0; i < ts.length; i++) {
+      const t = ts[i];
+      if (t.catchAll) { vals[t.name] = segs.slice(i).join('/'); prec.push(5); return { ok: true, vals, prec }; }
+      if (i >= segs.length) { if (t.opt) { prec.push(t.cons.length ? 3 : 4); continue; } return { ok: false, why: 'path too short' }; }
+      const s = segs[i];
+      if (t.lit != null) { if (t.lit !== s.toLowerCase()) return { ok: false, why: 'segment ' + (i + 1) + ': “' + s + '” ≠ “' + t.lit + '”' }; prec.push(1); continue; }
+      const bad = checkCons(s, t.cons); if (bad) return { ok: false, why: '{' + t.name + '}: “' + s + '” ' + bad };
+      vals[t.name] = s; prec.push(t.cons.length ? 3 : 4);
+    }
+    if (segs.length > ts.length) return { ok: false, why: 'path too long' };
+    return { ok: true, vals, prec };
+  }
+  const cmp = (a, b) => { for (let i = 0; i < Math.max(a.length, b.length); i++) { const x = a[i] || 0, y = b[i] || 0; if (x !== y) return x - y; } return 0; };
+  function route(method, url, amb) {
+    const [path, qs] = url.split('?');
+    const segs = path.split('/').filter(Boolean).map(decodeURIComponent);
+    const query = {}; (qs || '').split('&').filter(Boolean).forEach(p => { const [k, v] = p.split('='); query[k.toLowerCase()] = v || ''; });
+    const routes = amb ? BASE_ROUTES.concat([AMB]) : BASE_ROUTES;
+    const rows = routes.map(r => Object.assign({ r }, matchRoute(r, segs)));
+    const pathOk = rows.filter(x => x.ok), cands = pathOk.filter(x => x.r.m === method);
+    rows.forEach(x => { if (x.ok && x.r.m !== method) { x.why = 'path matches, method is ' + x.r.m; x.methodOnly = true; } });
+    if (!cands.length) return { status: pathOk.length ? 405 : 404, rows, allow: [...new Set(pathOk.map(x => x.r.m))] };
+    cands.sort((a, b) => cmp(a.prec, b.prec));
+    const best = cands[0], ties = cands.filter(c => cmp(c.prec, best.prec) === 0);
+    if (ties.length > 1) return { status: 500, rows, ties: ties.map(t => t.r.t) };
+    const binding = [];
+    const params = best.r.h.slice(1, -1).split(',').map(s => s.trim()).filter(Boolean);
+    params.forEach(p => {
+      const parts = p.split(' '), name = parts[parts.length - 1], type = parts[parts.length - 2];
+      if (p.startsWith('[AsParameters]')) { binding.push([name, 'query: page=' + (query.page || '(default)') + ', size=' + (query.size || '(default)')]); return; }
+      if (name in best.vals) { binding.push([name, 'route → ' + (type.startsWith('int') ? (+best.vals[name]) : '"' + best.vals[name] + '"')]); return; }
+      if (/Service$/.test(type)) { binding.push([name, 'DI container']); return; }
+      if (type === 'CreateOrder') { binding.push([name, 'JSON body']); return; }
+      if (name.toLowerCase() in query) {
+        const v = query[name.toLowerCase()];
+        if (type.startsWith('int') && !isInt(v)) { binding.push([name, 'query “' + v + '” → 400 Bad Request (cannot parse)']); return; }
+        binding.push([name, 'query → ' + v]); return;
+      }
+      binding.push([name, type.endsWith('?') ? 'not provided → null' : 'missing → 400']);
+    });
+    const bad = binding.some(b => /400/.test(b[1]));
+    return { status: bad ? 400 : 200, rows, best, binding };
+  }
+  const PRESETS = [['GET', '/orders/42?page=2'], ['GET', '/orders/recent?take=5'], ['GET', '/orders/abc'], ['GET', '/orders/42/items'], ['GET', '/orders/42/items/not-a-guid'], ['DELETE', '/orders/0'], ['POST', '/orders/42'], ['GET', '/files/2024/q1/report.pdf'], ['GET', '/orders/recent?take=x']];
+  $('rt-pre').innerHTML = PRESETS.map((p, i) => '<button data-i="' + i + '">' + p[0] + ' ' + p[1] + '</button>').join('');
+  $('rt-pre').onclick = e => { const b = e.target.closest('button'); if (!b) return; const p = PRESETS[+b.dataset.i]; $('rt-m').value = p[0]; $('rt-p').value = p[1]; render(); };
+  const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  function render() {
+    const r = route($('rt-m').value, $('rt-p').value.trim() || '/', $('rt-amb').checked);
+    const v = $('rt-v');
+    if (r.status === 404) { v.className = 'verdict bad'; v.innerHTML = '<b>404 Not Found</b>: no endpoint template matches this path (a value failing a route constraint also ends here, not in a 400).'; }
+    else if (r.status === 405) { v.className = 'verdict meh'; v.innerHTML = '<b>405 Method Not Allowed</b>: the path matches, but only for ' + r.allow.join(', ') + '. The response includes an <code>Allow</code> header.'; }
+    else if (r.status === 500) { v.className = 'verdict bad'; v.innerHTML = '<b>500 AmbiguousMatchException</b>: ' + r.ties.map(esc).join(' and ') + ' have the same precedence for this request. Remove one or add a constraint.'; }
+    else { v.className = 'verdict ' + (r.status === 200 ? 'good' : 'meh'); v.innerHTML = '<b>' + (r.status === 200 ? '200 → ' : '400 Bad Request → ') + '</b><code>' + r.best.r.m + ' ' + esc(r.best.r.t) + '</code> handler <code>' + esc(r.best.r.h) + '</code><br>' + r.binding.map(b => '<code>' + b[0] + '</code>: ' + esc(b[1])).join(' · '); }
+    $('rt-t').innerHTML = '<tr><th>Endpoint</th><th>Matches?</th><th>Precedence</th></tr>' + r.rows.map(x => '<tr class="' + (r.best && x === r.best ? 'win' : '') + '"><td>' + x.r.m + ' ' + esc(x.r.t) + '</td><td class="' + (x.ok && !x.methodOnly ? '' : 'no') + '">' + (x.ok && !x.methodOnly ? '✔ ' + Object.entries(x.vals).map(([k, val]) => k + '=' + esc(val)).join(', ') : '✘ ' + esc(x.why)) + '</td><td>' + (x.ok ? x.prec.join('.') : '') + '</td></tr>').join('');
+    return r;
+  }
+  $('rt-m').onchange = render; $('rt-p').oninput = render; $('rt-amb').onchange = render;
+  render();
+
+  window.__routeSim = { route };
+})();
+</script>
+</body>
+</html>

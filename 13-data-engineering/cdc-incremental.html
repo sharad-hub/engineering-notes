@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CDC &amp; Incremental Loads: High-Water Marks, Log-Based CDC, Debezium, Ordering and MERGE</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #65a30d; --c-soft: #ecfccb; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #1a2e05; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+  #sim .grid2 { grid-template-columns: minmax(0, 1fr); }
+  table.ev { font-size: .78rem; }
+  table.ev tr.late td { background: var(--warn-soft); }
+  table.tg td.ok { color: var(--ok); font-weight: 700; } table.tg td.bad { color: var(--bad); font-weight: 700; }
+  .runlog { font: .78rem/1.5 Consolas, monospace; background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 8px 10px; white-space: pre; overflow-x: auto; }
+  .runlog .w { color: #fdba74; } .runlog .x { color: #fca5a5; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#65a30d">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Data Engineering topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔄 CDC &amp; incremental loads</h1>
+    <p>Part 14 of the Data Engineering series. Full vs incremental loads, high-water marks and how they silently miss data, change tracking and log-based change data capture (Debezium, DMS, ADF / Fabric, Lakeflow Connect), the CDC event format, applying changes in order with MERGE, deletes, snapshots plus streams, and the outbox pattern. With an extraction-method simulator and a CDC apply simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. Full vs incremental</a>
+    <a href="#hwm">2. High-water marks</a>
+    <a href="#logcdc">3. Log-based CDC</a>
+    <a href="#sim">4. Extraction method simulator ▶</a>
+    <a href="#apply">5. Applying changes</a>
+    <a href="#applysim">6. CDC apply simulator ▶</a>
+    <a href="#tools">7. Tools on Azure &amp; AWS</a>
+    <a href="#qa">8. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. Full vs incremental</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Approach</th><th>How</th><th>Good for</th><th>Problems</th></tr>
+      <tr><td>Full load</td><td>Copy the whole table each run and replace</td><td>Small tables, reference data, simplest correctness (deletes included)</td><td>Cost and time grow with the table; heavy load on the source</td></tr>
+      <tr><td>High-water mark</td><td><code>WHERE updated_at &gt; last_max</code></td><td>Append-mostly tables with a reliable timestamp or increasing id</td><td>Misses hard deletes, late commits, same-timestamp rows, rows updated without touching the column</td></tr>
+      <tr><td>Change tracking / CDC tables</td><td>Database-provided change tables (SQL Server CT / CDC, Oracle, Postgres logical decoding)</td><td>Exact changes including deletes</td><td>Must be enabled; retention limits</td></tr>
+      <tr><td>Log-based CDC</td><td>Read the transaction log (binlog, WAL, redo) and stream every committed change</td><td>Near real time, all operations, minimal source load</td><td>More moving parts; schema changes and initial snapshots need care</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="hwm">
+    <h2>2. High-water marks</h2>
+<pre>SELECT * FROM sales.orders
+WHERE updated_at &gt;  @last_watermark                 -- from a control table
+  AND updated_at &lt;= @this_run_upper_bound;         -- fixed upper bound, not "now" mid-query
+-- after a successful load: UPDATE etl.watermarks SET value = @this_run_upper_bound WHERE table_name = 'orders'</pre>
+    <ul>
+      <li><b>Late commits</b>: a transaction that started at 10:05 and commits at 10:20 writes <code>updated_at = 10:05</code>. If a load ran at 10:10 and advanced the watermark past 10:05, that row is never picked up. Fix with a <b>lookback window</b> (re-read the last N minutes and MERGE idempotently) or use the commit sequence instead.</li>
+      <li><b>Same timestamp</b>: <code>&gt;</code> skips rows sharing the last timestamp that committed after the load; <code>&gt;=</code> re-reads them (needs idempotent MERGE).</li>
+      <li><b>Hard deletes are invisible</b>: the row is gone, so no query can find it. Use soft deletes, CDC, or a periodic full key comparison.</li>
+      <li><b>Untrustworthy columns</b>: application code that updates rows without setting <code>updated_at</code>, clock skew across servers, bulk fixes run directly in the database.</li>
+      <li>Store the watermark <b>after</b> the target commit succeeds, in the same transaction if possible, so a failed run re-reads the same window.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="logcdc">
+    <h2>3. Log-based CDC</h2>
+<pre>{ "op": "u",                                       <span class="kw"># c = create, u = update, d = delete, r = snapshot read</span>
+  "before": { "order_id": 42, "status": "paid",    "amount": 120.00 },
+  "after":  { "order_id": 42, "status": "shipped", "amount": 120.00 },
+  "source": { "db": "shop", "table": "orders", "lsn": 2849311, "txId": 9912, "ts_ms": 1765276800000 },
+  "ts_ms": 1765276800412 }</pre>
+    <ul>
+      <li>A connector (Debezium on Kafka Connect, AWS DMS, Azure Data Factory / Fabric CDC, Fabric mirroring, Lakeflow Connect, Fivetran, Qlik) reads the database log and emits one event per row change in <b>commit order</b>, with the log position (LSN / binlog offset / SCN).</li>
+      <li><b>Initial snapshot</b>: existing rows are emitted first (<code>op = r</code>), then streaming continues from the log position captured at snapshot time, so nothing is missed or duplicated in between.</li>
+      <li><b>Ordering</b>: Kafka keeps order per partition, so key the topic by primary key; downstream, order by LSN, not by arrival time or <code>ts_ms</code>.</li>
+      <li><b>Delivery</b> is at-least-once: connector restarts can resend events. Consumers must be idempotent (MERGE with a sequence check).</li>
+      <li><b>Outbox pattern</b>: services write business events to an outbox table in the same transaction as their data; CDC publishes the outbox, avoiding dual writes to a database and a message broker.</li>
+      <li>Watch: log retention on the source (a stopped connector can fall behind the retained log and need a re-snapshot), schema changes (DDL events, schema registry), large transactions, and TOAST / LOB columns that may not be in every event.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="sim">
+    <h2>4. Extraction method simulator ▶</h2>
+    <p class="lead">Ten changes hit a source table between minute 1 and 13 (one transaction commits late). Loads run at minutes 5, 10 and 15. Pick an extraction method and compare the target with the source after the last run.</p>
+    <div class="form">
+      <label><span>Method</span><select id="cx-m">
+        <option value="gt" selected>high-water mark: updated_at &gt; last max</option>
+        <option value="ge">high-water mark: updated_at &gt;= last max</option>
+        <option value="lb">high-water mark with 10-minute lookback</option>
+        <option value="full">full snapshot each run</option>
+        <option value="log">log-based CDC</option>
+      </select></label>
+      <label class="ck"><input type="checkbox" id="cx-soft"> Source uses soft deletes (is_deleted flag)</label>
+    </div>
+    <div class="grid2">
+      <div class="tablewrap" id="cx-events"></div>
+      <div><div class="runlog" id="cx-log"></div><div class="tablewrap" id="cx-target"></div></div>
+    </div>
+    <div class="kpis" id="cx-kpis"></div>
+    <div class="callout info" id="cx-note"></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="apply">
+    <h2>5. Applying changes</h2>
+<pre>-- 1. keep only the latest change per key in this batch (by log position)
+WITH ranked AS (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY lsn DESC) AS rn
+  FROM bronze.orders_cdc WHERE _batch_id = :batch)
+-- 2. MERGE with a sequence guard so older events never overwrite newer state
+MERGE INTO silver.orders t
+USING (SELECT * FROM ranked WHERE rn = 1) s
+ON t.order_id = s.order_id
+WHEN MATCHED AND s.lsn &gt; t.lsn AND s.op = 'd' THEN DELETE
+WHEN MATCHED AND s.lsn &gt; t.lsn THEN UPDATE SET *
+WHEN NOT MATCHED AND s.op &lt;&gt; 'd' THEN INSERT *;</pre>
+    <ul>
+      <li><b>Dedupe within the batch</b>: several changes to one key in one batch make MERGE fail (“multiple source rows matched”) or insert duplicates.</li>
+      <li><b>Sequence guard</b>: store the last applied LSN on each target row; apply a change only if it is newer. Redelivered or out-of-order events become no-ops.</li>
+      <li><b>Deletes</b>: hard delete in silver, or soft delete (keep the row with <code>is_deleted</code>) so a late older insert can’t resurrect it; Databricks <code>AUTO CDC</code> / <code>apply_changes</code> keeps delete tombstones for a while for exactly this reason.</li>
+      <li><b>History</b>: append all events to bronze (replayable), build silver as current state (SCD1) or SCD2 with <code>__START_AT</code> / <code>__END_AT</code> from the event sequence.</li>
+      <li>Delta Change Data Feed and Iceberg incremental reads give the same pattern between lakehouse layers.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="applysim">
+    <h2>6. CDC apply simulator ▶</h2>
+    <p class="lead">Two micro-batches of CDC events for three orders. Batch 2 contains a redelivered older event for order 2. Pick how the batches are applied.</p>
+    <div class="form">
+      <label><span>Apply strategy</span><select id="ap-s">
+        <option value="naive">MERGE the raw batch</option>
+        <option value="arrival" selected>keep last arrival per key, then MERGE</option>
+        <option value="lsn">keep highest LSN per key + LSN guard</option>
+      </select></label>
+    </div>
+    <div class="grid2">
+      <div class="tablewrap" id="ap-events"></div>
+      <div class="tablewrap" id="ap-target"></div>
+    </div>
+    <div class="callout info" id="ap-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="tools">
+    <h2>7. Tools on Azure &amp; AWS</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Need</th><th>Azure</th><th>AWS</th><th>Either / open source</th></tr>
+      <tr><td>Database CDC to the lake</td><td>ADF / Fabric Data Factory CDC, Fabric mirroring (SQL, Cosmos DB, Snowflake), Lakeflow Connect on Databricks</td><td>AWS DMS (full load + CDC), zero-ETL integrations to Redshift</td><td>Debezium + Kafka Connect, Fivetran, Qlik Replicate</td></tr>
+      <tr><td>Event transport</td><td>Event Hubs (Kafka API)</td><td>MSK, Kinesis Data Streams</td><td>Confluent Cloud</td></tr>
+      <tr><td>Apply to tables</td><td>Databricks AUTO CDC / MERGE, Fabric pipelines</td><td>Glue / EMR Spark MERGE into Iceberg, Redshift MERGE</td><td>Flink CDC into Iceberg / Hudi / Paimon</td></tr>
+      <tr><td>Application changes</td><td>Cosmos DB change feed, SQL change tracking</td><td>DynamoDB Streams</td><td>Outbox + CDC</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Interview Q&amp;A</h2>
+    <details><summary>Why can an updated_at watermark miss data?</summary>Rows committed late with an earlier timestamp (long transactions), several rows sharing the boundary timestamp, application paths that don’t update the column, clock skew, and hard deletes, which leave nothing to select. Mitigate with a lookback window plus idempotent MERGE, soft deletes or periodic full key reconciliation, or switch to log-based CDC.</details>
+    <details><summary>How do you apply CDC events correctly in a lakehouse?</summary>Land raw events in bronze (append, replayable). For each batch, keep the latest event per key by log sequence, then MERGE into silver with a guard that only applies events newer than the row’s stored sequence, handling deletes explicitly (hard delete or soft delete with tombstones). Use AUTO CDC / apply_changes on Databricks to do this, including SCD2 if needed.</details>
+    <details><summary>Debezium restarted and resent events. What happens?</summary>Delivery is at-least-once, so the same changes arrive again. With an LSN guard in the MERGE they are ignored because the target rows already carry that LSN or a newer one. Without it, older values can overwrite newer ones and deletes can be undone.</details>
+    <details><summary>How do you take the initial load for a CDC pipeline?</summary>Use the connector’s consistent snapshot: it records the log position, reads existing rows (op = r), then streams changes from that position. If you load the history separately (for example a bulk export), record the log position before the export, start CDC from it, and let the idempotent MERGE absorb overlaps.</details>
+    <details><summary>What is the outbox pattern and why use it?</summary>A service writes its state change and an event row into an outbox table in one database transaction; a CDC connector publishes outbox rows to Kafka. It avoids the dual-write problem where the database commit succeeds but publishing the message fails (or the reverse), giving reliable, ordered domain events.</details>
+    <details><summary>How do you capture deletes from a source that only supports watermarks?</summary>Ask for soft deletes (an is_deleted flag that updates updated_at), add a delete log table filled by triggers, or periodically extract all primary keys and anti-join them with the target to find rows that disappeared. The key-comparison approach is cheap if you read only the key column.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  // ---------- extraction ----------
+  const EVENTS = [
+    { k: 'A', op: 'I', v: 'A1', uat: 1, commit: 1 },
+    { k: 'B', op: 'I', v: 'B1', uat: 2, commit: 2 },
+    { k: 'C', op: 'I', v: 'C1', uat: 3, commit: 3 },
+    { k: 'A', op: 'U', v: 'A2', uat: 4, commit: 4 },
+    { k: 'C', op: 'U', v: 'C2', uat: 5, commit: 12, note: 'long transaction: starts at 5, commits at 12' },
+    { k: 'B', op: 'D', v: null, uat: 6, commit: 6 },
+    { k: 'D', op: 'I', v: 'D1', uat: 8, commit: 8 },
+    { k: 'A', op: 'U', v: 'A3', uat: 9, commit: 9 },
+    { k: 'E', op: 'I', v: 'E1', uat: 9, commit: 11, note: 'same updated_at as A3, commits after the minute-10 run' },
+    { k: 'D', op: 'U', v: 'D2', uat: 13, commit: 13 }
+  ];
+  const RUNS = [5, 10, 15];
+  function stateAt(T, soft) {
+    const st = {};
+    EVENTS.filter(e => e.commit <= T).sort((a, b) => a.commit - b.commit).forEach(e => {
+      if (e.op === 'D') { if (soft) st[e.k] = { v: st[e.k] ? st[e.k].v : null, uat: e.uat, deleted: true }; else delete st[e.k]; }
+      else st[e.k] = { v: e.v, uat: e.uat, deleted: false };
+    });
+    return st;
+  }
+  function extract(method, soft) {
+    const target = {}, log = [];
+    let wm = -Infinity, prev = 0, rowsRead = 0;
+    RUNS.forEach(T => {
+      const src = stateAt(T, soft);
+      let got = [];
+      if (method === 'full') {
+        got = Object.entries(src);
+        Object.keys(target).forEach(k => { if (!src[k]) delete target[k]; });
+        got.forEach(([k, r]) => { target[k] = Object.assign({}, r); });
+        rowsRead += got.length;
+        log.push({ T, txt: 'read all ' + got.length + ' rows, replaced the target' });
+      } else if (method === 'log') {
+        const evs = EVENTS.filter(e => e.commit > prev && e.commit <= T).sort((a, b) => a.commit - b.commit);
+        evs.forEach(e => { if (e.op === 'D') { if (soft) target[e.k] = { v: target[e.k] ? target[e.k].v : null, uat: e.uat, deleted: true }; else delete target[e.k]; } else target[e.k] = { v: e.v, uat: e.uat, deleted: false }; });
+        rowsRead += evs.length;
+        log.push({ T, txt: evs.length + ' log events: ' + evs.map(e => e.op + ' ' + e.k).join(', ') });
+      } else {
+        const lo = method === 'lb' ? wm - 10 : wm;
+        got = Object.entries(src).filter(([, r]) => method === 'ge' ? r.uat >= lo : r.uat > lo);
+        got.forEach(([k, r]) => { target[k] = Object.assign({}, r); });
+        rowsRead += got.length;
+        const newWm = Math.max(wm, ...got.map(([, r]) => r.uat));
+        log.push({ T, txt: 'updated_at ' + (method === 'ge' ? '>= ' : '> ') + (isFinite(lo) ? lo : '-∞') + ': ' + (got.map(([k, r]) => k + '=' + (r.deleted ? 'deleted' : r.v)).join(', ') || 'nothing') + ' · watermark → ' + (isFinite(newWm) ? newWm : '-∞'), wm: newWm });
+        wm = newWm;
+      }
+      prev = T;
+    });
+    const truth = stateAt(15, soft);
+    const keys = [...new Set(Object.keys(truth).concat(Object.keys(target)))].sort();
+    const rows = keys.map(k => {
+      const t = truth[k], g = target[k];
+      let status = 'ok';
+      if (t && !g) status = 'missing row';
+      else if (!t && g) status = 'deleted in source, still here';
+      else if (t.v !== g.v || !!t.deleted !== !!g.deleted) status = 'stale';
+      return { k, truth: t ? (t.deleted ? t.v + ' (deleted)' : t.v) : '(deleted)', got: g ? (g.deleted ? g.v + ' (deleted)' : g.v) : '–', status };
+    });
+    const wrong = rows.filter(r => r.status !== 'ok').length;
+    return { rows, wrong, log, rowsRead };
+  }
+  function renderCX() {
+    const m = $('cx-m').value, soft = $('cx-soft').checked;
+    const r = extract(m, soft);
+    $('cx-events').innerHTML = '<table class="ev"><tr><th>Key</th><th>Change</th><th>updated_at</th><th>Commits at</th></tr>' + EVENTS.map(e => '<tr class="' + (e.commit !== e.uat ? 'late' : '') + '" title="' + (e.note || '') + '"><td>' + e.k + '</td><td>' + (e.op === 'D' ? (soft ? 'soft delete' : 'DELETE') : (e.op === 'I' ? 'INSERT ' : 'UPDATE → ') + e.v) + '</td><td>' + e.uat + '</td><td>' + e.commit + (e.note ? ' ⚠' : '') + '</td></tr>').join('') + '</table>';
+    $('cx-log').innerHTML = r.log.map(l => '<span class="w">run @' + l.T + '</span>  ' + l.txt).join('\n');
+    $('cx-target').innerHTML = '<table class="tg"><tr><th>Key</th><th>Source now</th><th>Target</th><th></th></tr>' + r.rows.map(x => '<tr><td>' + x.k + '</td><td>' + x.truth + '</td><td>' + x.got + '</td><td class="' + (x.status === 'ok' ? 'ok' : 'bad') + '">' + (x.status === 'ok' ? '✓' : x.status) + '</td></tr>').join('') + '</table>';
+    $('cx-kpis').innerHTML = [
+      ['Wrong rows in target', r.wrong, r.wrong ? 'bad' : 'good', 'after the 3rd run'],
+      ['Rows read from source', r.rowsRead, m === 'full' ? 'meh' : 'good', m === 'full' ? 'whole table every run' : m === 'log' ? 'log events, no table queries' : 'rows matching the watermark'],
+      ['Sees deletes', m === 'full' || m === 'log' || soft ? 'yes' : 'no', m === 'full' || m === 'log' || soft ? 'good' : 'bad', soft && m !== 'log' && m !== 'full' ? 'as updates of is_deleted' : ''],
+      ['Source load', m === 'full' ? 'high' : m === 'log' ? 'minimal' : 'query per run', m === 'full' ? 'bad' : 'good', '']].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const n = [];
+    const st = s => r.rows.find(x => x.k === s);
+    if (st('C') && st('C').status !== 'ok') n.push('C’s update ran in a long transaction: updated_at = 5 but committed at 12, after the watermark had already moved past 5. It is never loaded.');
+    if (st('E') && st('E').status !== 'ok') n.push('E has updated_at = 9, the same as the watermark after run 10, but committed after that run; “&gt;” skips it forever.');
+    if (st('B') && st('B').status !== 'ok') n.push('B was hard-deleted in the source; a watermark query can’t see a row that no longer exists, so B lives on in the target.');
+    if (m === 'lb' && r.wrong === (soft ? 0 : 1)) n.push('The lookback re-reads the last 10 minutes each run and MERGE makes the overlap harmless, catching late commits.');
+    if (m === 'log') n.push('The log delivers every committed change, including the delete and the late commit, in commit order.');
+    if (m === 'full') n.push('Correct by construction, but reading the whole table every run doesn’t scale past small tables.');
+    $('cx-note').innerHTML = n.join(' ') || 'Target matches the source.';
+    return r;
+  }
+  ['cx-m', 'cx-soft'].forEach(id => { $(id).onchange = renderCX; });
+  renderCX();
+
+  // ---------- apply ----------
+  const BATCHES = [
+    [{ k: 1, op: 'c', v: 'placed', lsn: 10 }, { k: 2, op: 'c', v: 'placed', lsn: 11 }, { k: 1, op: 'u', v: 'paid', lsn: 12 }, { k: 2, op: 'u', v: 'paid', lsn: 15 }],
+    [{ k: 1, op: 'u', v: 'shipped', lsn: 20 }, { k: 2, op: 'u', v: 'placed', lsn: 11, redelivered: true }, { k: 3, op: 'c', v: 'placed', lsn: 21 }, { k: 3, op: 'd', v: null, lsn: 22 }]
+  ];
+  const TRUTH = { 1: 'shipped', 2: 'paid' };
+  function applyBatches(strategy) {
+    let target = [];      // rows {k, v, lsn}
+    const notes = [];
+    BATCHES.forEach((b, bi) => {
+      let src = b.slice();
+      if (strategy === 'arrival') { const last = {}; src.forEach(e => { last[e.k] = e; }); src = Object.values(last); }
+      if (strategy === 'lsn') { const best = {}; src.forEach(e => { if (!best[e.k] || e.lsn > best[e.k].lsn) best[e.k] = e; }); src = Object.values(best); }
+      if (strategy === 'naive') {
+        // matched rows: each source row updates every target row with that key; unmatched source rows are all inserted
+        const before = target.map(r => r.k);
+        const matchedKeys = new Set(src.filter(e => before.includes(e.k)).map(e => e.k));
+        matchedKeys.forEach(k => {
+          const evs = src.filter(e => e.k === k);
+          if (evs.length > 1) notes.push('Batch ' + (bi + 1) + ': key ' + k + ' has ' + evs.length + ' source rows matching the same target rows: Delta raises “multiple source rows matched” (shown here as last one wins).');
+          const e = evs[evs.length - 1];
+          if (e.op === 'd') target = target.filter(r => r.k !== k); else target.forEach(r => { if (r.k === k) { r.v = e.v; r.lsn = e.lsn; } });
+        });
+        src.filter(e => !before.includes(e.k) && e.op !== 'd').forEach(e => target.push({ k: e.k, v: e.v, lsn: e.lsn }));
+      } else {
+        src.forEach(e => {
+          const t = target.find(r => r.k === e.k);
+          if (t) {
+            if (strategy === 'lsn' && e.lsn <= t.lsn) { notes.push('Batch ' + (bi + 1) + ': event for key ' + e.k + ' (LSN ' + e.lsn + ') is older than the row’s LSN ' + t.lsn + ': ignored.'); return; }
+            if (e.op === 'd') target = target.filter(r => r.k !== e.k); else { t.v = e.v; t.lsn = e.lsn; }
+          } else if (e.op !== 'd') target.push({ k: e.k, v: e.v, lsn: e.lsn });
+        });
+      }
+    });
+    const keys = [...new Set(target.map(r => r.k).concat(Object.keys(TRUTH).map(Number)))].sort();
+    const rows = [];
+    keys.forEach(k => {
+      const rs = target.filter(r => r.k === k);
+      if (!rs.length) rows.push({ k, v: '–', lsn: '', status: TRUTH[k] ? 'missing' : 'ok' });
+      rs.forEach((r, i) => rows.push({ k, v: r.v, lsn: r.lsn, status: i > 0 ? 'duplicate' : !TRUTH[k] ? 'should be deleted' : r.v === TRUTH[k] ? 'ok' : 'stale' }));
+    });
+    return { rows, wrong: rows.filter(r => r.status !== 'ok').length, notes };
+  }
+  function renderAP() {
+    const s = $('ap-s').value, r = applyBatches(s);
+    $('ap-events').innerHTML = '<table class="ev"><tr><th>Batch</th><th>order</th><th>op</th><th>status</th><th>LSN</th></tr>' + BATCHES.map((b, i) => b.map(e => '<tr class="' + (e.redelivered ? 'late' : '') + '"><td>' + (i + 1) + '</td><td>' + e.k + '</td><td>' + e.op + '</td><td>' + (e.v || '') + '</td><td>' + e.lsn + (e.redelivered ? ' (redelivered)' : '') + '</td></tr>').join('')).join('') + '</table>';
+    $('ap-target').innerHTML = '<table class="tg"><tr><th>order</th><th>status in silver</th><th>LSN</th><th>Source truth</th><th></th></tr>' + r.rows.map(x => '<tr><td>' + x.k + '</td><td>' + x.v + '</td><td>' + x.lsn + '</td><td>' + (TRUTH[x.k] || '(deleted)') + '</td><td class="' + (x.status === 'ok' ? 'ok' : 'bad') + '">' + (x.status === 'ok' ? '✓' : x.status) + '</td></tr>').join('') + '</table>';
+    const n = r.notes.slice();
+    if (s === 'naive') n.push('Unmatched source rows are all inserted, so two events for a new order create two rows.');
+    if (s === 'arrival' && r.wrong) n.push('Deduplicating by arrival keeps the redelivered old event for order 2, which overwrites “paid” with “placed”.');
+    if (s === 'lsn' && !r.wrong) n.push('Ordering by LSN and guarding on the stored LSN makes replays and out-of-order delivery harmless.');
+    $('ap-note').innerHTML = n.join(' ');
+    return r;
+  }
+  $('ap-s').onchange = renderAP;
+  renderAP();
+
+  window.__cdcSim = { extract, applyBatches, stateAt };
+})();
+</script>
+</body>
+</html>

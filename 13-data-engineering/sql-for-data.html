@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SQL for Data Engineers: Joins, NULLs, CTEs, Window Functions, Dedup, Gaps and Islands, MERGE</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #4f46e5; --c-soft: #e0e7ff; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #1e1b4b; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .sqlgen { font: .84rem/1.5 Consolas, monospace; background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 8px 12px; margin: 8px 0; white-space: pre-wrap; }
+  .sqlgen .k { color: #93c5fd; }
+  table.res { font: .82rem Consolas, monospace; }
+  table.res td.out { background: var(--c-soft); font-weight: 700; }
+  table.res tr.p1 td:first-child { border-left: 4px solid #4f46e5; } table.res tr.p2 td:first-child { border-left: 4px solid #db2777; } table.res tr.p3 td:first-child { border-left: 4px solid #059669; } table.res tr.p0 td:first-child { border-left: 4px solid var(--border); }
+  table.res td.null { color: var(--muted); font-style: italic; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .meta { font-size: .84rem; color: var(--muted); margin: 6px 0; }
+  .order { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0; font: .82rem Consolas, monospace; }
+  .order span { padding: 3px 8px; border-radius: 6px; background: var(--c-soft); }
+  @media (max-width: 860px) { .two { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#4f46e5">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Data Engineering topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🪟 SQL for data engineers</h1>
+    <p>Part 2 of the Data Engineering series. The logical order a query runs in, every join type and the NULL traps that come with them, CTEs, window functions with frames, deduplication and top-N per group, gaps and islands, MERGE and upserts, and writing SQL that runs well on distributed engines. With a window function simulator and a join explorer</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#order">1. How a query really runs</a>
+    <a href="#joins">2. Joins &amp; NULLs</a>
+    <a href="#joinsim">3. Join explorer ▶</a>
+    <a href="#window">4. Window functions</a>
+    <a href="#winsim">5. Window function simulator ▶</a>
+    <a href="#patterns">6. Patterns interviews ask for</a>
+    <a href="#merge">7. MERGE &amp; upserts</a>
+    <a href="#perf">8. SQL on distributed engines</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="order">
+    <h2>1. How a query really runs</h2>
+    <p>SQL is written <code>SELECT … FROM …</code> but evaluated in a different <b>logical order</b>. Most “why doesn’t this work?” questions come from it:</p>
+    <div class="order"><span>FROM / JOIN</span><span>WHERE</span><span>GROUP BY</span><span>HAVING</span><span>WINDOW functions</span><span>SELECT</span><span>DISTINCT</span><span>ORDER BY</span><span>LIMIT / TOP</span></div>
+    <ul>
+      <li>You can’t use a SELECT alias in WHERE (it doesn’t exist yet), and you can’t filter on a window function in WHERE: wrap it in a CTE or use <code>QUALIFY</code> (Databricks, Snowflake, BigQuery).</li>
+      <li>WHERE filters rows before grouping; HAVING filters groups after aggregation.</li>
+      <li>A filter on the right table of a LEFT JOIN placed in WHERE turns it into an inner join; put it in the ON clause to keep unmatched rows.</li>
+      <li>The engine’s optimizer may physically reorder everything (push filters into scans, reorder joins), but the results must match this logical order.</li>
+    </ul>
+<pre><span class="kw">-- CTEs make multi-step logic readable; each step can be tested on its own</span>
+WITH daily AS (
+  SELECT customer_id, CAST(order_ts AS DATE) AS d, SUM(amount) AS revenue
+  FROM sales.orders
+  WHERE order_ts &gt;= DATE '2026-01-01'
+  GROUP BY customer_id, CAST(order_ts AS DATE)
+),
+ranked AS (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY d ORDER BY revenue DESC) AS rn
+  FROM daily
+)
+SELECT d, customer_id, revenue FROM ranked WHERE rn &lt;= 3;</pre>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="joins">
+    <h2>2. Joins &amp; NULLs</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Join</th><th>Returns</th><th>Watch out for</th></tr>
+      <tr><td>INNER</td><td>Matching pairs</td><td>Duplicate keys multiply rows (fan-out)</td></tr>
+      <tr><td>LEFT / RIGHT</td><td>All rows of one side, NULLs where no match</td><td>WHERE on the other side’s columns removes the NULL rows</td></tr>
+      <tr><td>FULL OUTER</td><td>All rows of both sides</td><td>Coalesce keys afterwards</td></tr>
+      <tr><td>LEFT SEMI (EXISTS)</td><td>Left rows that have a match, each once</td><td>Doesn’t duplicate left rows, unlike INNER</td></tr>
+      <tr><td>LEFT ANTI (NOT EXISTS)</td><td>Left rows with no match</td><td>Safe with NULLs, unlike NOT IN</td></tr>
+      <tr><td>CROSS</td><td>Every combination</td><td>Explodes row counts; deliberate only (date spines)</td></tr>
+    </table></div>
+    <ul>
+      <li><b>NULL never equals anything</b>, including NULL: <code>NULL = NULL</code> is unknown. Rows with NULL join keys never match (use <code>&lt;=&gt;</code> / <code>IS NOT DISTINCT FROM</code> for null-safe equality).</li>
+      <li><b>NOT IN with a NULL in the list returns no rows at all</b>, because <code>x NOT IN (1, NULL)</code> means <code>x &lt;&gt; 1 AND x &lt;&gt; NULL</code>, which is never true. Use NOT EXISTS or an anti join.</li>
+      <li><code>COUNT(*)</code> counts rows; <code>COUNT(col)</code> skips NULLs; <code>AVG</code> ignores NULLs (which may or may not be what the business means).</li>
+      <li>Check join cardinality before trusting a result: count rows before and after, and assert key uniqueness on the “one” side.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="joinsim">
+    <h2>3. Join explorer ▶</h2>
+    <p class="lead">Two small tables with the usual traps: a customer with two orders, an order without a customer, an order with a NULL customer, and a customer with no orders.</p>
+    <div class="form">
+      <label><span>Join</span><select id="js-t"><option value="inner">INNER JOIN</option><option value="left">LEFT JOIN</option><option value="leftwhere">LEFT JOIN … WHERE o.status = 'paid'</option><option value="right">RIGHT JOIN</option><option value="full">FULL OUTER JOIN</option><option value="semi">WHERE EXISTS (semi join)</option><option value="anti">WHERE NOT EXISTS (anti join)</option><option value="notin">WHERE id NOT IN (SELECT customer_id …)</option><option value="cross">CROSS JOIN</option></select></label>
+    </div>
+    <div class="two">
+      <div><div class="meta">customers c</div><div class="tablewrap"><table class="res" id="js-c"></table></div></div>
+      <div><div class="meta">orders o</div><div class="tablewrap"><table class="res" id="js-o"></table></div></div>
+    </div>
+    <div class="sqlgen" id="js-sql"></div>
+    <div class="meta" id="js-meta"></div>
+    <div class="tablewrap"><table class="res" id="js-r"></table></div>
+    <div class="callout info" id="js-note"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="window">
+    <h2>4. Window functions</h2>
+    <p>A window function computes a value for each row from a set of related rows (its <b>window</b>) without collapsing rows like GROUP BY does.</p>
+<pre>function(...) OVER (
+    PARTITION BY customer_id          <span class="kw">-- separate windows per customer</span>
+    ORDER BY order_date               <span class="kw">-- order inside the window</span>
+    ROWS BETWEEN 2 PRECEDING AND CURRENT ROW   <span class="kw">-- the frame: which rows feed the value</span>
+)</pre>
+    <ul>
+      <li><b>Ranking</b>: <code>ROW_NUMBER</code> (unique 1,2,3), <code>RANK</code> (ties share, then gaps: 1,1,3), <code>DENSE_RANK</code> (ties share, no gaps: 1,1,2), <code>NTILE(n)</code>, <code>PERCENT_RANK</code>.</li>
+      <li><b>Offset</b>: <code>LAG</code> / <code>LEAD</code> (previous / next row), <code>FIRST_VALUE</code> / <code>LAST_VALUE</code>.</li>
+      <li><b>Aggregates</b>: <code>SUM</code>, <code>AVG</code>, <code>COUNT</code>, <code>MIN</code>, <code>MAX</code> over a frame: running totals, moving averages, share of total.</li>
+      <li><b>The default frame trap</b>: with ORDER BY and no frame, the frame is <code>RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW</code>, which includes <b>all peers</b> (rows with the same ORDER BY value). Running totals over tied dates jump by the whole tie group. Specify <code>ROWS</code> when you mean rows. <code>LAST_VALUE</code> with the default frame returns the current row, not the last.</li>
+      <li>ROW_NUMBER over non-unique ORDER BY values is <b>non-deterministic</b>: reruns can pick different rows. Add a tie-breaker column.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="winsim">
+    <h2>5. Window function simulator ▶</h2>
+    <p class="lead">Ten orders from three customers, including ties on date and amount. Pick a function, partitioning, ordering and frame; the computed column is highlighted and rows are coloured by partition.</p>
+    <div class="form">
+      <label><span>Function</span><select id="ws-f"><option value="row_number">ROW_NUMBER()</option><option value="rank">RANK()</option><option value="dense_rank">DENSE_RANK()</option><option value="lag">LAG(amount)</option><option value="lead">LEAD(amount)</option><option value="sum" selected>SUM(amount)</option><option value="avg">AVG(amount)</option><option value="last_value">LAST_VALUE(amount)</option><option value="count">COUNT(*)</option></select></label>
+      <label><span>PARTITION BY</span><select id="ws-p"><option value="customer">customer</option><option value="none">(none)</option></select></label>
+      <label><span>ORDER BY</span><select id="ws-o"><option value="date">order_date</option><option value="amount">amount DESC</option><option value="none">(none)</option></select></label>
+      <label><span>Frame</span><select id="ws-fr"><option value="default">(default)</option><option value="rows_unb">ROWS UNBOUNDED PRECEDING</option><option value="rows_2">ROWS 2 PRECEDING</option><option value="all">ROWS UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING</option></select></label>
+    </div>
+    <div class="sqlgen" id="ws-sql"></div>
+    <div class="tablewrap"><table class="res" id="ws-r"></table></div>
+    <div class="callout info" id="ws-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="patterns">
+    <h2>6. Patterns interviews ask for</h2>
+<pre><span class="kw">-- 1. Deduplicate: keep the latest record per key</span>
+SELECT * FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY updated_at DESC, ingest_id DESC) AS rn
+  FROM bronze.customers
+) WHERE rn = 1;                         <span class="kw">-- or: … QUALIFY ROW_NUMBER() OVER (…) = 1</span>
+
+<span class="kw">-- 2. Top N per group: 3 best-selling products per category (ties included)</span>
+SELECT * FROM sales_by_product
+QUALIFY DENSE_RANK() OVER (PARTITION BY category ORDER BY revenue DESC) &lt;= 3;
+
+<span class="kw">-- 3. Change between rows: day-over-day growth</span>
+SELECT d, revenue, revenue - LAG(revenue) OVER (ORDER BY d) AS delta FROM daily_revenue;
+
+<span class="kw">-- 4. Gaps and islands: consecutive login days per user</span>
+WITH x AS (
+  SELECT user_id, login_date,
+         DATE_SUB(login_date, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY login_date)) AS grp
+  FROM (SELECT DISTINCT user_id, login_date FROM logins)
+)
+SELECT user_id, MIN(login_date) AS streak_start, MAX(login_date) AS streak_end, COUNT(*) AS days
+FROM x GROUP BY user_id, grp;
+
+<span class="kw">-- 5. Running total and share of total</span>
+SELECT d, revenue,
+       SUM(revenue) OVER (ORDER BY d ROWS UNBOUNDED PRECEDING) AS running,
+       revenue / SUM(revenue) OVER () AS share
+FROM daily_revenue;
+
+<span class="kw">-- 6. Conditional aggregation (pivot)</span>
+SELECT customer_id,
+       SUM(CASE WHEN channel = 'web' THEN amount END)    AS web,
+       SUM(CASE WHEN channel = 'store' THEN amount END)  AS store
+FROM orders GROUP BY customer_id;</pre>
+    <p>Gaps and islands works because consecutive dates minus a consecutive row number give the same constant: each streak gets its own group value.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="merge">
+    <h2>7. MERGE &amp; upserts</h2>
+<pre>MERGE INTO silver.customers AS t
+USING (SELECT * FROM staged_customers QUALIFY ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY updated_at DESC) = 1) AS s
+ON t.customer_id = s.customer_id
+WHEN MATCHED AND s.op = 'D' THEN DELETE
+WHEN MATCHED AND s.updated_at &gt; t.updated_at THEN UPDATE SET *
+WHEN NOT MATCHED AND s.op &lt;&gt; 'D' THEN INSERT *;</pre>
+    <ul>
+      <li>The source must have <b>at most one row per key</b>, or MERGE fails (“multiple source rows matched”) or behaves non-deterministically: deduplicate first.</li>
+      <li>Guard updates with a version or timestamp comparison so replayed or out-of-order batches can’t overwrite newer data. This makes the load <b>idempotent</b>.</li>
+      <li>On lakehouse tables, MERGE rewrites the files that contain matched rows; add partition or clustering predicates to the ON clause so it doesn’t scan the whole target (covered in the Delta Lake lesson).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="perf">
+    <h2>8. SQL on distributed engines</h2>
+    <ul>
+      <li><b>Filter early</b> and on partition columns without wrapping them in functions (<code>WHERE order_date &gt;= '2026-01-01'</code>, not <code>WHERE YEAR(order_date) = 2026</code> on engines that can’t rewrite it).</li>
+      <li><b>Select only needed columns</b>: columnar formats only read what you ask for.</li>
+      <li><b>Joins and GROUP BY shuffle data</b> across the cluster by key; joining a large fact to small dimensions should broadcast the small side.</li>
+      <li><b>Skewed keys</b> (one customer with 30% of rows, NULL keys) make one task do most of the work (see the skew lesson).</li>
+      <li><b>ORDER BY on a huge result</b> forces a global sort; sort only for output or use window functions within partitions.</li>
+      <li><code>COUNT(DISTINCT)</code> on big data is expensive; <code>approx_count_distinct</code> (HyperLogLog) is usually good enough for dashboards.</li>
+      <li>Matching data types on join keys avoids implicit casts that disable optimizations.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>ROW_NUMBER vs RANK vs DENSE_RANK?</summary>For values 100, 90, 90, 80: ROW_NUMBER gives 1,2,3,4 (ties broken arbitrarily unless you add a tie-breaker), RANK gives 1,2,2,4 (gap after ties), DENSE_RANK gives 1,2,2,3 (no gap). Use ROW_NUMBER for deduplication, DENSE_RANK for “top 3 values including ties”, RANK for competition-style ranking.</details>
+    <details><summary>Why does my NOT IN query return nothing?</summary>The subquery returns at least one NULL. <code>x NOT IN (…, NULL)</code> evaluates to unknown for every x, so no rows pass. Use NOT EXISTS, a LEFT ANTI join, or filter NULLs out of the subquery.</details>
+    <details><summary>How do you remove duplicates keeping the latest version?</summary>ROW_NUMBER over PARTITION BY the business key ORDER BY the update timestamp DESC (plus a tie-breaker such as ingestion id), then keep rn = 1, with a CTE or QUALIFY. In Spark: the same window, or <code>dropDuplicates</code> only if you don’t care which row survives.</details>
+    <details><summary>WHERE vs HAVING vs QUALIFY?</summary>WHERE filters input rows before grouping; HAVING filters groups after aggregation; QUALIFY filters rows after window functions are computed. Without QUALIFY, wrap the window query in a CTE and filter outside.</details>
+    <details><summary>A LEFT JOIN returns fewer rows than the left table. Why?</summary>A condition on the right table sits in the WHERE clause (it removes the NULL-extended rows), so it behaves like an inner join. Move the condition into the ON clause. If it returns <b>more</b> rows than the left table, the right side has duplicate keys.</details>
+    <details><summary>Write a query for the second highest salary per department.</summary><code>SELECT dept, salary FROM (SELECT dept, salary, DENSE_RANK() OVER (PARTITION BY dept ORDER BY salary DESC) AS r FROM emp) WHERE r = 2;</code> DENSE_RANK so that two people sharing the top salary don’t push the real second value to rank 3; DISTINCT the result if several people share the second salary.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const esc = v => v === null ? '<span>NULL</span>' : String(v);
+
+  // ---------- joins ----------
+  const C = [{ id: 1, name: 'Ann' }, { id: 2, name: 'Bob' }, { id: 3, name: 'Cy' }];
+  const O = [{ order_id: 10, customer_id: 1, status: 'paid' }, { order_id: 11, customer_id: 1, status: 'open' }, { order_id: 12, customer_id: 2, status: 'paid' }, { order_id: 13, customer_id: null, status: 'paid' }, { order_id: 14, customer_id: 4, status: 'open' }];
+  const eq = (a, b) => a !== null && b !== null && a === b;               // SQL equality: NULL never matches
+  function join(type) {
+    const cols = ['c.id', 'c.name', 'o.order_id', 'o.customer_id', 'o.status'];
+    const row = (c, o) => [c ? c.id : null, c ? c.name : null, o ? o.order_id : null, o ? o.customer_id : null, o ? o.status : null];
+    let rows = [], outCols = cols;
+    if (type === 'inner') C.forEach(c => O.forEach(o => { if (eq(c.id, o.customer_id)) rows.push(row(c, o)); }));
+    else if (type === 'left' || type === 'leftwhere') {
+      C.forEach(c => { const m = O.filter(o => eq(c.id, o.customer_id)); if (m.length) m.forEach(o => rows.push(row(c, o))); else rows.push(row(c, null)); });
+      if (type === 'leftwhere') rows = rows.filter(r => r[4] === 'paid');
+    }
+    else if (type === 'right') O.forEach(o => { const m = C.filter(c => eq(c.id, o.customer_id)); if (m.length) m.forEach(c => rows.push(row(c, o))); else rows.push(row(null, o)); });
+    else if (type === 'full') {
+      C.forEach(c => { const m = O.filter(o => eq(c.id, o.customer_id)); if (m.length) m.forEach(o => rows.push(row(c, o))); else rows.push(row(c, null)); });
+      O.forEach(o => { if (!C.some(c => eq(c.id, o.customer_id))) rows.push(row(null, o)); });
+    }
+    else if (type === 'semi') { outCols = ['c.id', 'c.name']; rows = C.filter(c => O.some(o => eq(c.id, o.customer_id))).map(c => [c.id, c.name]); }
+    else if (type === 'anti') { outCols = ['c.id', 'c.name']; rows = C.filter(c => !O.some(o => eq(c.id, o.customer_id))).map(c => [c.id, c.name]); }
+    else if (type === 'notin') {
+      outCols = ['c.id', 'c.name'];
+      const list = O.map(o => o.customer_id), hasNull = list.includes(null);
+      rows = C.filter(c => !hasNull && !list.includes(c.id)).map(c => [c.id, c.name]);   // any NULL makes NOT IN unknown for every row
+    }
+    else if (type === 'cross') C.forEach(c => O.forEach(o => rows.push(row(c, o))));
+    return { cols: outCols, rows };
+  }
+  const SQL = {
+    inner: 'SELECT * FROM customers c\nINNER JOIN orders o ON c.id = o.customer_id',
+    left: 'SELECT * FROM customers c\nLEFT JOIN orders o ON c.id = o.customer_id',
+    leftwhere: "SELECT * FROM customers c\nLEFT JOIN orders o ON c.id = o.customer_id\nWHERE o.status = 'paid'",
+    right: 'SELECT * FROM customers c\nRIGHT JOIN orders o ON c.id = o.customer_id',
+    full: 'SELECT * FROM customers c\nFULL OUTER JOIN orders o ON c.id = o.customer_id',
+    semi: 'SELECT c.* FROM customers c\nWHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)',
+    anti: 'SELECT c.* FROM customers c\nWHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)',
+    notin: 'SELECT c.* FROM customers c\nWHERE c.id NOT IN (SELECT customer_id FROM orders)',
+    cross: 'SELECT * FROM customers c\nCROSS JOIN orders o'
+  };
+  const JNOTE = {
+    inner: 'Ann appears twice because she has two orders (fan-out). Cy (no orders), order 13 (NULL customer) and order 14 (unknown customer 4) disappear.',
+    left: 'All customers are kept; Cy gets NULLs. Ann still appears twice: a LEFT JOIN can return more rows than the left table when keys repeat on the right.',
+    leftwhere: 'The WHERE on o.status removes rows where o.status is NULL, including Cy: the LEFT JOIN silently became an INNER JOIN. Put the condition in the ON clause to keep Cy.',
+    right: 'All orders are kept. Order 13 (NULL key) and order 14 (no such customer) get NULL customer columns.',
+    full: 'Everything from both sides: matched pairs, Cy without orders, and the two orphan orders.',
+    semi: 'Customers with at least one order, each exactly once (Ann isn’t duplicated). Prefer this to INNER JOIN + DISTINCT.',
+    anti: 'Customers without orders: Cy. NULL customer_id values in orders don’t affect the result.',
+    notin: 'No rows at all! orders.customer_id contains a NULL, so “id NOT IN (1, 1, 2, NULL, 4)” is unknown for every customer. Use NOT EXISTS.',
+    cross: '3 × 5 = 15 rows: every customer with every order. Useful on purpose (date spines, test grids), dangerous by accident (a missing join condition).'
+  };
+
+  // ---------- windows ----------
+  const W = [
+    { id: 1, customer: 'A', order_date: '2026-01-03', amount: 120 }, { id: 2, customer: 'A', order_date: '2026-01-05', amount: 80 }, { id: 3, customer: 'A', order_date: '2026-01-05', amount: 80 }, { id: 4, customer: 'A', order_date: '2026-01-10', amount: 200 },
+    { id: 5, customer: 'B', order_date: '2026-01-02', amount: 50 }, { id: 6, customer: 'B', order_date: '2026-01-04', amount: 300 }, { id: 7, customer: 'B', order_date: '2026-01-08', amount: 300 },
+    { id: 8, customer: 'C', order_date: '2026-01-01', amount: 75 }, { id: 9, customer: 'C', order_date: '2026-01-09', amount: 25 }, { id: 10, customer: 'C', order_date: '2026-01-12', amount: 90 }
+  ];
+  function windowFn(o) {
+    const key = r => o.order === 'date' ? r.order_date : o.order === 'amount' ? -r.amount : 0;
+    const parts = new Map();
+    for (const r of W) { const p = o.partition === 'customer' ? r.customer : '*'; if (!parts.has(p)) parts.set(p, []); parts.get(p).push(r); }
+    const out = [];
+    const ranking = ['row_number', 'rank', 'dense_rank'].includes(o.fn), offset = o.fn === 'lag' || o.fn === 'lead';
+    let error = null;
+    if ((ranking || offset) && o.order === 'none') error = o.fn.toUpperCase() + '() requires ORDER BY in the window.';
+    let pi = 0;
+    for (const [p, rows] of parts) {
+      pi++;
+      const sorted = rows.slice().sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : a.id - b.id);
+      sorted.forEach((r, i) => {
+        let v = null;
+        if (!error) {
+          if (o.fn === 'row_number') v = i + 1;
+          else if (o.fn === 'rank') v = sorted.findIndex(x => key(x) === key(r)) + 1;
+          else if (o.fn === 'dense_rank') v = new Set(sorted.slice(0, i + 1).map(key)).size;
+          else if (o.fn === 'lag') v = i > 0 ? sorted[i - 1].amount : null;
+          else if (o.fn === 'lead') v = i < sorted.length - 1 ? sorted[i + 1].amount : null;
+          else {
+            let lo = 0, hi = i;                                         // frame bounds (inclusive indexes)
+            const frame = o.frame === 'default' ? (o.order === 'none' ? 'all' : 'range') : o.frame;
+            if (frame === 'range') { hi = sorted.length - 1 - sorted.slice().reverse().findIndex(x => key(x) === key(r)); }
+            else if (frame === 'rows_2') lo = Math.max(0, i - 2);
+            else if (frame === 'all') hi = sorted.length - 1;
+            const win = sorted.slice(lo, hi + 1).map(x => x.amount);
+            if (o.fn === 'sum') v = win.reduce((s, x) => s + x, 0);
+            else if (o.fn === 'avg') v = Math.round(win.reduce((s, x) => s + x, 0) / win.length * 10) / 10;
+            else if (o.fn === 'count') v = win.length;
+            else if (o.fn === 'last_value') v = win[win.length - 1];
+          }
+        }
+        out.push(Object.assign({}, r, { part: pi, value: v }));
+      });
+    }
+    return { rows: out, error };
+  }
+  function windowSql(o) {
+    const f = { row_number: 'ROW_NUMBER()', rank: 'RANK()', dense_rank: 'DENSE_RANK()', lag: 'LAG(amount)', lead: 'LEAD(amount)', sum: 'SUM(amount)', avg: 'AVG(amount)', last_value: 'LAST_VALUE(amount)', count: 'COUNT(*)' }[o.fn];
+    const parts = [];
+    if (o.partition === 'customer') parts.push('PARTITION BY customer');
+    if (o.order !== 'none') parts.push('ORDER BY ' + (o.order === 'date' ? 'order_date' : 'amount DESC'));
+    const agg = !['row_number', 'rank', 'dense_rank', 'lag', 'lead'].includes(o.fn);
+    if (agg && o.frame !== 'default') parts.push({ rows_unb: 'ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW', rows_2: 'ROWS BETWEEN 2 PRECEDING AND CURRENT ROW', all: 'ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING' }[o.frame]);
+    return 'SELECT id, customer, order_date, amount,\n       ' + f + ' OVER (' + parts.join(' ') + ') AS result\nFROM orders';
+  }
+
+  // ---------- rendering ----------
+  const table = (cols, rows) => '<tr>' + cols.map(c => '<th>' + c + '</th>').join('') + '</tr>' + rows.map(r => '<tr>' + r.map(v => '<td class="' + (v === null ? 'null' : '') + '">' + esc(v) + '</td>').join('') + '</tr>').join('');
+  $('js-c').innerHTML = table(['id', 'name'], C.map(c => [c.id, c.name]));
+  $('js-o').innerHTML = table(['order_id', 'customer_id', 'status'], O.map(o => [o.order_id, o.customer_id, o.status]));
+  function renderJoin() {
+    const t = $('js-t').value, r = join(t);
+    $('js-sql').textContent = SQL[t];
+    $('js-meta').textContent = r.rows.length + ' row' + (r.rows.length === 1 ? '' : 's') + ' (customers: ' + C.length + ', orders: ' + O.length + ')';
+    $('js-r').innerHTML = r.rows.length ? table(r.cols, r.rows) : '<tr><td class="null">(no rows)</td></tr>';
+    $('js-note').innerHTML = JNOTE[t];
+    return r;
+  }
+  function renderWin() {
+    const o = { fn: $('ws-f').value, partition: $('ws-p').value, order: $('ws-o').value, frame: $('ws-fr').value };
+    const r = windowFn(o);
+    $('ws-sql').textContent = windowSql(o);
+    $('ws-r').innerHTML = '<tr><th>id</th><th>customer</th><th>order_date</th><th>amount</th><th>result</th></tr>' + r.rows.map(x => '<tr class="p' + (o.partition === 'customer' ? x.part : 0) + '"><td>' + x.id + '</td><td>' + x.customer + '</td><td>' + x.order_date + '</td><td>' + x.amount + '</td><td class="out' + (x.value === null ? ' null' : '') + '">' + (r.error ? '' : esc(x.value)) + '</td></tr>').join('');
+    const notes = [];
+    if (r.error) notes.push('<b>Error:</b> ' + r.error);
+    const agg = ['sum', 'avg', 'count', 'last_value'].includes(o.fn);
+    if (agg && o.frame === 'default' && o.order !== 'none') notes.push('Default frame with ORDER BY is RANGE … CURRENT ROW: orders 2 and 3 share a date, so both get the same running value, including each other. Switch to ROWS UNBOUNDED PRECEDING to see a row-by-row total.');
+    if (o.fn === 'last_value' && (o.frame === 'default' || o.frame === 'rows_unb')) notes.push('LAST_VALUE returns the current row’s value (or its last peer) because the frame ends at the current row. Use ROWS … UNBOUNDED FOLLOWING for the true last value.');
+    if (agg && o.order === 'none' && o.frame === 'default') notes.push('Without ORDER BY the frame is the whole partition: every row gets the partition total. Useful for shares of total.');
+    if (o.fn === 'row_number' && o.order === 'amount') notes.push('Customer B has two orders of 300: ROW_NUMBER breaks the tie arbitrarily (here by id). Always add a tie-breaker for deterministic results.');
+    if (o.fn === 'rank' && o.order !== 'none') notes.push('Ties share a rank and the next rank is skipped (1, 2, 2, 4).');
+    if (o.fn === 'dense_rank' && o.order !== 'none') notes.push('Ties share a rank with no gap (1, 2, 2, 3).');
+    if ((o.fn === 'lag' || o.fn === 'lead') && !r.error) notes.push('The first (LAG) or last (LEAD) row of each partition has no neighbour: NULL, unless you pass a default: LAG(amount, 1, 0).');
+    if (o.fn === 'avg' && o.frame === 'rows_2') notes.push('A 3-row moving average; the first rows of each partition average over fewer rows.');
+    $('ws-note').innerHTML = notes.join(' ') || 'Change the frame or ordering to see how the result moves.';
+    return r;
+  }
+  $('js-t').onchange = renderJoin;
+  ['ws-f', 'ws-p', 'ws-o', 'ws-fr'].forEach(id => { $(id).onchange = renderWin; });
+  renderJoin(); renderWin();
+
+  window.__sqlSim = { join, windowFn };
+})();
+</script>
+</body>
+</html>

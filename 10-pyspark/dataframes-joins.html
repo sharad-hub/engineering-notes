@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PySpark DataFrames &amp; Joins: API, Reading and Writing, Spark SQL, Join Types and Join Strategies</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0891b2; --c-soft: #cffafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #083344; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .verdict { border: 2px solid var(--c); border-radius: 12px; padding: 10px 14px; margin: 10px 0; background: var(--c-soft); }
+  .verdict h3 { margin: 0 0 4px; font-size: 1.1rem; }
+  .verdict ol { margin: 6px 0 0; padding-left: 20px; font-size: .86rem; }
+  .verdict ol li.hit { font-weight: 700; }
+  .verdict ol li.skip { color: var(--muted); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .code { font: .84rem/1.5 Consolas, monospace; background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 8px 12px; margin: 8px 0; white-space: pre; overflow-x: auto; }
+  .jt { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin: 10px 0; }
+  .jt table { font-size: .8rem; }
+  .jt h4 { margin: 0 0 4px; font-size: .86rem; }
+  td.null { color: var(--muted); font-style: italic; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#0891b2">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← PySpark topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔗 DataFrames &amp; joins</h1>
+    <p>Part 5 of the Data Engineering series. The DataFrame API you use every day, reading and writing Parquet, Delta and JSON with explicit schemas, Spark SQL and temp views, built-ins vs UDFs vs pandas UDFs, join types and their traps, and how Spark picks a join strategy: broadcast hash, shuffled hash, sort-merge or nested loop. With a join strategy simulator and a duplicate-key explosion check</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#api">1. The DataFrame API</a>
+    <a href="#io">2. Reading &amp; writing</a>
+    <a href="#sql">3. Spark SQL &amp; temp views</a>
+    <a href="#udf">4. Built-ins, UDFs &amp; pandas UDFs</a>
+    <a href="#types">5. Join types &amp; traps</a>
+    <a href="#strategies">6. Join strategies</a>
+    <a href="#sim">7. Join strategy simulator ▶</a>
+    <a href="#qa">8. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="api">
+    <h2>1. The DataFrame API</h2>
+<pre>from pyspark.sql import functions as F, Window
+
+orders = (spark.read.table("silver.orders")
+  .select("order_id", "customer_id", "status", "amount", "order_ts")    <span class="kw"># column pruning</span>
+  .filter((F.col("status") == "paid") &amp; (F.col("amount") &gt; 0))       <span class="kw"># &amp; | ~ with parentheses</span>
+  .withColumn("order_date", F.to_date("order_ts"))
+  .withColumn("band", F.when(F.col("amount") &gt;= 500, "high")
+                       .when(F.col("amount") &gt;= 100, "mid")
+                       .otherwise("low")))
+
+daily = (orders.groupBy("order_date", "band")
+  .agg(F.count("*").alias("orders"),
+       F.sum("amount").alias("revenue"),
+       F.countDistinct("customer_id").alias("buyers"),
+       F.approx_count_distinct("customer_id").alias("buyers_approx")))</pre>
+    <ul>
+      <li>Columns are <b>expressions</b>, not values: <code>F.col("a") + 1</code> builds a plan node. Use <code>&amp;</code>, <code>|</code>, <code>~</code> with parentheses, never Python <code>and</code> / <code>or</code>.</li>
+      <li>Chained <code>withColumn</code> calls in a loop (hundreds of columns) bloat the plan and slow analysis: use one <code>select</code> with a list of expressions, or <code>withColumns({...})</code> (Spark 3.3+).</li>
+      <li><code>countDistinct</code> is exact and needs a shuffle of distinct values; <code>approx_count_distinct</code> (HyperLogLog) is far cheaper at scale.</li>
+      <li>DataFrames are immutable: every call returns a new DataFrame sharing the lineage.</li>
+      <li>Useful extras: <code>dropDuplicates(["key"])</code>, <code>fillna</code>, <code>coalesce</code> (the function), <code>explode</code> / <code>explode_outer</code>, <code>from_json</code> with a schema, <code>struct</code>, <code>transform</code> / <code>filter</code> higher-order functions on arrays.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="io">
+    <h2>2. Reading &amp; writing</h2>
+<pre>from pyspark.sql.types import StructType, StructField, StringType, DecimalType, TimestampType
+
+schema = StructType([
+    StructField("order_id", StringType(), False),
+    StructField("customer_id", StringType(), True),
+    StructField("amount", DecimalType(12, 2), True),
+    StructField("order_ts", TimestampType(), True),
+])
+raw = (spark.read.schema(schema)                                  <span class="kw"># no inference pass over the files</span>
+       .option("mode", "PERMISSIVE")                              <span class="kw"># bad rows -&gt; _corrupt_record</span>
+       .option("columnNameOfCorruptRecord", "_corrupt_record")
+       .json("abfss://landing@acct.dfs.core.windows.net/orders/2026/12/"))
+
+(raw.write.format("delta").mode("append")
+    .partitionBy("order_date")                                    <span class="kw"># only for low-cardinality columns</span>
+    .saveAsTable("bronze.orders"))</pre>
+    <ul>
+      <li><b>Always pass a schema</b> for CSV and JSON in production: inference reads the data (an extra job), can guess wrong types, and silently changes when files change.</li>
+      <li>Read modes: <code>PERMISSIVE</code> (default, nulls plus corrupt column), <code>DROPMALFORMED</code>, <code>FAILFAST</code>. Databricks also has <code>badRecordsPath</code> and the <code>rescuedDataColumn</code>.</li>
+      <li>Save modes: <code>append</code>, <code>overwrite</code>, <code>ignore</code>, <code>error</code> (default). With Parquet, overwrite deletes then writes (not atomic); Delta overwrite is a transaction, and <code>replaceWhere</code> overwrites only matching rows.</li>
+      <li><code>spark.sql.sources.partitionOverwriteMode=dynamic</code> overwrites only partitions present in the new data instead of the whole table.</li>
+      <li>Parquet and Delta push filters and column selection into the scan; JSON and CSV must parse every byte.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="sql">
+    <h2>3. Spark SQL &amp; temp views</h2>
+<pre>orders.createOrReplaceTempView("paid_orders")                     <span class="kw"># session-scoped name for a DataFrame</span>
+top = spark.sql("""
+  SELECT customer_id, SUM(amount) AS revenue
+  FROM paid_orders
+  WHERE order_date &gt;= date_sub(current_date(), 30)
+  GROUP BY customer_id
+  ORDER BY revenue DESC
+  LIMIT 100""")
+spark.sql("SELECT * FROM paid_orders WHERE band = :b", args={"b": "high"})   <span class="kw"># parameterized (3.4+)</span></pre>
+    <ul>
+      <li>SQL and the DataFrame API compile to the <b>same</b> logical plan: no performance difference. Mix them freely.</li>
+      <li>A temp view stores no data; it is a named plan, recomputed each time it is queried (unless the DataFrame was cached). <code>createOrReplaceGlobalTempView</code> lives in <code>global_temp</code> across sessions of one application.</li>
+      <li>Use parameter markers instead of string formatting to avoid SQL injection when values come from users.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="udf">
+    <h2>4. Built-ins, UDFs &amp; pandas UDFs</h2>
+<pre>import pandas as pd
+from pyspark.sql.functions import udf, pandas_udf
+
+@udf("string")                                   <span class="kw"># row at a time: Python worker, pickling, no optimization</span>
+def mask_slow(email): return email[:2] + "***" if email else None
+
+@pandas_udf("string")                            <span class="kw"># vectorized via Arrow: batches of rows</span>
+def mask_fast(s: pd.Series) -&gt; pd.Series: return s.str[:2] + "***"
+
+masked = df.withColumn("m", F.concat(F.substring("email", 1, 2), F.lit("***")))   <span class="kw"># built-in: fastest, stays in the JVM</span></pre>
+    <div class="tablewrap"><table>
+      <tr><th>Option</th><th>Runs</th><th>Relative speed</th><th>Use when</th></tr>
+      <tr><td>Built-in functions / SQL</td><td>JVM, codegen, Photon</td><td>Fastest</td><td>Almost always: there are 400+ functions</td></tr>
+      <tr><td>pandas UDF (Arrow)</td><td>Python workers, columnar batches</td><td>Often 3–100× faster than plain UDFs</td><td>Logic needs a Python library (ML scoring, NumPy)</td></tr>
+      <tr><td><code>applyInPandas</code> / <code>mapInPandas</code></td><td>Python, per group or per batch</td><td>Varies</td><td>Per-group model training, complex group logic</td></tr>
+      <tr><td>Python UDF (row)</td><td>Python workers, row by row</td><td>Slowest</td><td>Last resort</td></tr>
+      <tr><td>Scala/Java UDF</td><td>JVM</td><td>Fast, but opaque to Catalyst</td><td>Shared JVM libraries</td></tr>
+    </table></div>
+    <p>A UDF is a black box: filters on its output can’t be pushed into the scan and Catalyst can’t reason about it.</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="types">
+    <h2>5. Join types &amp; traps</h2>
+    <div class="jt" id="jt"></div>
+<pre>orders.join(customers, "customer_id", "inner")                    <span class="kw"># using-column join: one customer_id column in the output</span>
+orders.join(customers, orders.cust == customers.id, "left")       <span class="kw"># expression join: both columns kept</span>
+orders.join(customers, "customer_id", "left_semi")                <span class="kw"># orders that have a customer (no customer columns)</span>
+orders.join(customers, "customer_id", "left_anti")                <span class="kw"># orders with no matching customer</span>
+a.join(b, a.k.eqNullSafe(b.k))                                    <span class="kw"># &lt;=&gt; : NULL matches NULL</span></pre>
+    <ul>
+      <li><b>Ambiguous columns</b>: after an expression join both sides keep their columns; selecting <code>id</code> fails with “ambiguous reference”. Alias DataFrames (<code>orders.alias("o")</code>) or join on column names.</li>
+      <li><b>NULL keys never match</b> with <code>==</code>. Use <code>eqNullSafe</code> only when NULL really means the same thing on both sides.</li>
+      <li><b>Duplicate keys multiply rows</b>: a dimension with two rows per key (for example SCD2 without a current-row filter) silently doubles facts. Check key uniqueness before joining.</li>
+      <li><b>Filters on the right table of a left join</b> belong in the join condition or a pre-filter, not in a later <code>where</code>, or the left join becomes an inner join.</li>
+      <li>Accidental <b>cross joins</b> (missing or always-true condition) are blocked unless you call <code>crossJoin</code> explicitly.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="strategies">
+    <h2>6. Join strategies</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Strategy</th><th>How it works</th><th>Shuffle</th><th>When chosen</th></tr>
+      <tr><td><b>Broadcast hash join</b> (BHJ)</td><td>Small side collected to the driver, sent to every executor, hash table built; big side streams through without moving</td><td>None for the big side</td><td>Equi-join, buildable side ≤ <code>spark.sql.autoBroadcastJoinThreshold</code> (10 MB) or a <code>broadcast</code> hint</td></tr>
+      <tr><td><b>Shuffled hash join</b> (SHJ)</td><td>Both sides shuffled by key; hash table of the smaller side per partition</td><td>Both sides</td><td><code>shuffle_hash</code> hint, or AQE when every partition of the build side is small</td></tr>
+      <tr><td><b>Sort-merge join</b> (SMJ)</td><td>Both sides shuffled by key and sorted; merged in order; can spill</td><td>Both sides</td><td>Default for large equi-joins</td></tr>
+      <tr><td><b>Broadcast nested loop</b> (BNLJ)</td><td>Small side broadcast; every pair compared</td><td>None</td><td>Non-equi conditions (ranges, <code>&lt;</code>, <code>LIKE</code>) with a small side</td></tr>
+      <tr><td><b>Cartesian product</b></td><td>Every row with every row</td><td>Huge</td><td>Inner non-equi join, nothing broadcastable</td></tr>
+    </table></div>
+    <ul>
+      <li><b>Which side can be broadcast</b> depends on the join type: inner either side; left outer, semi and anti only the right; right outer only the left; full outer never with a hash join.</li>
+      <li>Broadcasting goes through the driver and is copied to every executor: tables of hundreds of MB work only with enough driver and executor memory; the hard limit is 8 GB.</li>
+      <li><b>AQE</b> sees real sizes after the shuffle stages run, so a large table that becomes small after a filter can be switched to a broadcast join at runtime.</li>
+    </ul>
+<pre>from pyspark.sql.functions import broadcast
+orders.join(broadcast(stores), "store_id")                        <span class="kw"># hint in the DataFrame API</span>
+spark.sql("SELECT /*+ BROADCAST(s) */ * FROM orders o JOIN stores s ON o.store_id = s.id")
+orders.hint("merge").join(customers, "customer_id")               <span class="kw"># also: shuffle_hash, shuffle_replicate_nl</span></pre>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="sim">
+    <h2>7. Join strategy simulator ▶</h2>
+    <p class="lead">Describe a join and see which strategy Spark 3.x picks, why, and what it costs. The decision follows the planner’s order of checks; costs use rough assumptions.</p>
+    <div class="form">
+      <label><span>Left table size <b id="jn-lv"></b></span><input type="range" id="jn-l" min="0" max="5" step="0.05" value="3"></label>
+      <label><span>Right table size <b id="jn-rv"></b></span><input type="range" id="jn-r" min="0" max="5" step="0.05" value="1.7"></label>
+      <label><span>Filter on right keeps <b id="jn-fv"></b></span><input type="range" id="jn-f" min="1" max="100" step="1" value="100"></label>
+      <label><span>Join type</span><select id="jn-t"><option value="inner" selected>inner</option><option value="left">left outer</option><option value="right">right outer</option><option value="full">full outer</option><option value="semi">left semi</option><option value="anti">left anti</option></select></label>
+      <label><span>Condition</span><select id="jn-c"><option value="eq" selected>equi (o.customer_id = c.customer_id)</option><option value="range">non-equi (o.ts BETWEEN c.start AND c.end)</option></select></label>
+      <label><span>Hint</span><select id="jn-h"><option value="none" selected>none</option><option value="broadcast_r">broadcast(right)</option><option value="broadcast_l">broadcast(left)</option><option value="merge">merge</option><option value="shuffle_hash">shuffle_hash</option></select></label>
+      <label><span>autoBroadcastJoinThreshold</span><select id="jn-th"><option value="-1">-1 (disabled)</option><option value="10" selected>10 MB (default)</option><option value="100">100 MB</option><option value="1024">1 GB</option></select></label>
+      <label><span>Right rows per key <b id="jn-dv"></b></span><input type="range" id="jn-d" min="1" max="20" step="1" value="1"></label>
+      <label class="ck"><input type="checkbox" id="jn-aqe" checked> Adaptive Query Execution</label>
+      <label><span>Executors <b id="jn-xv"></b></span><input type="range" id="jn-x" min="2" max="100" step="1" value="20"></label>
+    </div>
+    <div class="verdict" id="jn-verdict"></div>
+    <div class="kpis" id="jn-kpis"></div>
+    <div class="code" id="jn-code"></div>
+    <div class="callout info" id="jn-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Interview Q&amp;A</h2>
+    <details><summary>How does Spark choose a join strategy?</summary>For equi-joins: hints first (broadcast, merge, shuffle_hash, shuffle_replicate_nl). Without hints, a broadcast hash join if a side allowed for that join type is below autoBroadcastJoinThreshold based on statistics; otherwise sort-merge join (shuffled hash join only if preferSortMergeJoin is false or AQE converts it). For non-equi joins, a broadcast nested loop join if a side can be broadcast, else a cartesian product for inner joins. AQE can change the choice at runtime using real sizes.</details>
+    <details><summary>When would you not broadcast a small table?</summary>When it isn’t actually small after decompression (Parquet expands in memory several times), when the driver has little memory, when there are many executors (it is copied to each), for the preserved side of an outer join (not allowed), or when the table is updated frequently and cached broadcasts would be stale in a long-running stream.</details>
+    <details><summary>Your join output has more rows than the fact table. Why?</summary>Duplicate keys on the other side: each fact row matches several rows. Common causes: SCD2 dimension without an is_current or date-range filter, dimensions loaded twice, or joining on a non-unique attribute. Check with groupBy(key).count().filter("count &gt; 1") and fix the key or the filter, not with dropDuplicates after the join.</details>
+    <details><summary>Left semi vs inner join vs IN / EXISTS?</summary>A left semi join returns left rows that have at least one match, with only left columns, and never duplicates left rows. It is what EXISTS and IN subqueries become. An inner join returns one row per match and adds right columns, so duplicates multiply rows. Left anti is NOT EXISTS, and unlike NOT IN it isn’t broken by NULLs.</details>
+    <details><summary>Why avoid Python UDFs, and what instead?</summary>Each row is serialized from the JVM to a Python worker and back, the optimizer can’t see inside, and filters can’t be pushed past it. Prefer built-in functions or SQL expressions; if Python is needed, use pandas UDFs (Arrow batches) or mapInPandas. On Databricks, Photon doesn’t accelerate Python UDFs either.</details>
+    <details><summary>How do you read 10,000 JSON files reliably?</summary>Supply an explicit schema to skip inference, use PERMISSIVE mode with a corrupt-record or rescued-data column to quarantine bad rows instead of failing, read incrementally (Auto Loader or a file-tracking table) rather than relisting everything, and land them into Delta/Parquet in bronze so downstream reads are columnar.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const MB = 1024 * 1024, GB = 1024 * MB;
+  const size = b => b >= GB ? (b / GB).toFixed(b >= 10 * GB ? 0 : 1) + ' GB' : b >= MB ? (b / MB).toFixed(b >= 10 * MB ? 0 : 1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB';
+
+  // ---- join type tables (static demo) ----
+  const L = [[1, 'Ana'], [2, 'Ben'], [3, 'Cy'], [null, 'Dee']], R = [[1, 'NL'], [2, 'DE'], [2, 'FR'], [4, 'UK'], [null, 'US']];
+  function demo(type) {
+    const out = [], usedR = new Set();
+    L.forEach(l => {
+      const m = R.map((r, i) => [r, i]).filter(([r]) => l[0] !== null && r[0] === l[0]);
+      if (type === 'semi') { if (m.length) out.push([l[0], l[1]]); return; }
+      if (type === 'anti') { if (!m.length) out.push([l[0], l[1]]); return; }
+      m.forEach(([r, i]) => { usedR.add(i); out.push([l[0], l[1], r[1]]); });
+      if (!m.length && (type === 'left' || type === 'full')) out.push([l[0], l[1], null]);
+    });
+    if (type === 'full') R.forEach((r, i) => { if (!usedR.has(i)) out.push([r[0], null, r[1]]); });
+    return out;
+  }
+  const cell = v => v === null ? '<td class="null">NULL</td>' : '<td>' + v + '</td>';
+  $('jt').innerHTML = '<div><h4>customers (left)</h4><table><tr><th>id</th><th>name</th></tr>' + L.map(r => '<tr>' + r.map(cell).join('') + '</tr>').join('') + '</table></div>' +
+    '<div><h4>addresses (right)</h4><table><tr><th>id</th><th>country</th></tr>' + R.map(r => '<tr>' + r.map(cell).join('') + '</tr>').join('') + '</table></div>' +
+    [['inner', 'inner: Ben appears twice (two addresses)'], ['left', 'left: NULL ids never match'], ['full', 'full outer'], ['semi', 'left semi'], ['anti', 'left anti']].map(([t, h]) => {
+      const rows = demo(t), two = t === 'semi' || t === 'anti';
+      return '<div><h4>' + h + ' (' + rows.length + ' rows)</h4><table><tr><th>id</th><th>name</th>' + (two ? '' : '<th>country</th>') + '</tr>' + rows.map(r => '<tr>' + r.map(cell).join('') + '</tr>').join('') + '</table></div>';
+    }).join('');
+
+  // ---- strategy chooser ----
+  function canBuild(type, side) {
+    if (type === 'inner') return true;
+    if (type === 'left' || type === 'semi' || type === 'anti') return side === 'right';
+    if (type === 'right') return side === 'left';
+    return false;
+  }
+  function choose(o) {
+    const th = o.threshold < 0 ? -1 : o.threshold * MB;
+    const rightEff = o.right * o.filterPct / 100;               // estimate after the filter (static plan uses table stats unless they are fresh)
+    const steps = [];
+    let strategy = null, build = null, runtime = false;
+    const hintSide = o.hint === 'broadcast_r' ? 'right' : o.hint === 'broadcast_l' ? 'left' : null;
+    const step = (txt, hit) => { steps.push({ txt, hit }); return hit; };
+    if (o.cond === 'eq') {
+      if (hintSide) {
+        if (step('broadcast hint on the ' + hintSide + ' side, and ' + o.type + ' join allows building the ' + hintSide + ' side', canBuild(o.type, hintSide))) { strategy = 'BroadcastHashJoin'; build = hintSide; }
+        else steps[steps.length - 1].txt = 'broadcast hint on the ' + hintSide + ' side is ignored: a ' + o.type + ' join can’t build that side';
+      }
+      if (!strategy && o.hint === 'merge') { step('merge hint', true); strategy = 'SortMergeJoin'; }
+      if (!strategy && o.hint === 'shuffle_hash') { step('shuffle_hash hint', true); strategy = 'ShuffledHashJoin'; build = canBuild(o.type, 'right') || o.type === 'full' ? 'right' : 'left'; }
+      if (!strategy) {
+        const cands = ['right', 'left'].filter(s => canBuild(o.type, s)).map(s => ({ s, bytes: s === 'right' ? o.right : o.left })).sort((a, b) => a.bytes - b.bytes);
+        const c = cands[0];
+        if (step(th < 0 ? 'automatic broadcast disabled (threshold -1)' : !c ? 'no side can be broadcast for a full outer join' : 'smallest buildable side (' + c.s + ', ' + size(c.bytes) + ' by table statistics) ≤ threshold ' + size(th), th >= 0 && !!c && c.bytes <= th)) { strategy = 'BroadcastHashJoin'; build = c.s; }
+      }
+      if (!strategy && o.aqe && th >= 0) {
+        const c = canBuild(o.type, 'right') && rightEff <= th ? 'right' : null;
+        if (step('AQE: after the shuffle stages, the right side measures ' + size(rightEff) + (c ? ' ≤ threshold: switch to broadcast' : ', still too big to broadcast'), !!c)) { strategy = 'BroadcastHashJoin'; build = 'right'; runtime = true; }
+      }
+      if (!strategy) { step('default for a large equi-join', true); strategy = 'SortMergeJoin'; }
+    } else {
+      const sideB = hintSide && canBuild(o.type === 'inner' ? 'inner' : o.type, hintSide) ? hintSide : null;
+      const auto = ['right', 'left'].filter(s => o.type === 'inner' || canBuild(o.type, s)).find(s => th >= 0 && (s === 'right' ? o.right : o.left) <= th);
+      if (step('non-equi condition: no hash or sort-merge join possible', true) && (sideB || auto)) {
+        step((sideB ? 'broadcast hint' : 'side under threshold') + ': broadcast nested loop join', true); strategy = 'BroadcastNestedLoopJoin'; build = sideB || auto;
+      } else if (o.type === 'inner') { step('nothing broadcastable: cartesian product then filter', true); strategy = 'CartesianProduct'; }
+      else { step('outer non-equi join with nothing small: broadcast nested loop join forced on a large side', true); strategy = 'BroadcastNestedLoopJoin'; build = o.type === 'right' ? 'left' : 'right'; }
+    }
+    // costs
+    const big = o.left, small = o.right;
+    let shuffle = 0, bcast = 0, pairs = 0;
+    if (strategy === 'SortMergeJoin' || strategy === 'ShuffledHashJoin' || runtime) shuffle = o.left + rightEff;   // AQE converts after both shuffle stages ran
+    if (strategy === 'BroadcastHashJoin' || strategy === 'BroadcastNestedLoopJoin') bcast = build === 'right' ? rightEff : o.left;
+    const leftRows = o.left / 100, rightRows = rightEff / 100;          // ~100 bytes per row
+    if (strategy === 'CartesianProduct' || strategy === 'BroadcastNestedLoopJoin') pairs = leftRows * rightRows;
+    const memPerExec = bcast * 4;                                       // in-memory hash table is larger than Parquet bytes
+    const keysMatch = o.type === 'anti' ? 0.05 : 0.95;
+    let outRows = leftRows * (o.type === 'semi' ? keysMatch : o.type === 'anti' ? 0.05 : o.type === 'inner' ? keysMatch * o.dupes : (keysMatch * o.dupes + 0.05));
+    if (o.type === 'right') outRows = Math.max(rightRows, leftRows * keysMatch * o.dupes);
+    if (o.cond === 'range') outRows = leftRows * (o.type === 'semi' || o.type === 'anti' ? 0.5 : 1.2);
+    return { strategy, build, runtime, steps, shuffle, bcast, memPerExec, pairs, outRows, leftRows, rightEff, totalBcastCopies: bcast * o.executors, big, small };
+  }
+
+  function read() {
+    return { left: Math.pow(10, +$('jn-l').value) * MB, right: Math.pow(10, +$('jn-r').value) * MB, filterPct: +$('jn-f').value, type: $('jn-t').value, cond: $('jn-c').value, hint: $('jn-h').value,
+      threshold: +$('jn-th').value, dupes: +$('jn-d').value, aqe: $('jn-aqe').checked, executors: +$('jn-x').value };
+  }
+  const num = n => n >= 1e12 ? (n / 1e12).toFixed(1) + ' T' : n >= 1e9 ? (n / 1e9).toFixed(1) + ' B' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' M' : n >= 1e3 ? (n / 1e3).toFixed(1) + ' K' : Math.round(n) + '';
+  function render() {
+    const o = read();
+    $('jn-lv').textContent = size(o.left); $('jn-rv').textContent = size(o.right); $('jn-fv').textContent = o.filterPct + '%'; $('jn-dv').textContent = o.dupes; $('jn-xv').textContent = o.executors;
+    const r = choose(o);
+    $('jn-verdict').innerHTML = '<h3>' + r.strategy + (r.build ? ' <small>(build side: ' + r.build + ')</small>' : '') + (r.runtime ? ' <small>chosen at runtime by AQE</small>' : '') + '</h3><ol>' + r.steps.map(s => '<li class="' + (s.hit ? 'hit' : 'skip') + '">' + s.txt + (s.hit ? '' : ' ✗') + '</li>').join('') + '</ol>';
+    const oom = r.memPerExec > 2 * GB || r.bcast > 8 * GB;
+    $('jn-kpis').innerHTML = [
+      ['Shuffled', size(r.shuffle), r.shuffle > 200 * GB ? 'bad' : r.shuffle > 20 * GB ? 'meh' : 'good', r.runtime ? 'written before AQE switched; read locally' : r.shuffle ? 'both sides by customer_id' : 'big side stays in place'],
+      ['Broadcast', r.bcast ? size(r.bcast) : 'none', oom ? 'bad' : r.bcast > 200 * MB ? 'meh' : 'good', r.bcast ? '~' + size(r.memPerExec) + ' hash table per executor, ' + size(r.totalBcastCopies) + ' sent in total' : ''],
+      ['Comparisons', r.pairs ? num(r.pairs) : 'hash lookups', r.pairs > 1e12 ? 'bad' : r.pairs > 1e9 ? 'meh' : 'good', r.pairs ? 'every row pair is evaluated' : 'one probe per row'],
+      ['Output rows', num(r.outRows), o.dupes > 1 && (o.type === 'inner' || o.type === 'left' || o.type === 'full' || o.type === 'right') && o.cond === 'eq' ? 'bad' : 'good', 'left has ' + num(r.leftRows) + ' rows']].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const t = { inner: 'inner', left: 'left', right: 'right', full: 'full', semi: 'left_semi', anti: 'left_anti' }[o.type];
+    const rightExpr = o.filterPct < 100 ? 'customers.filter("active")' : 'customers';
+    const rightCode = o.hint === 'broadcast_r' ? 'broadcast(' + rightExpr + ')' : rightExpr;
+    const leftCode = o.hint === 'broadcast_l' ? 'broadcast(orders)' : o.hint === 'merge' || o.hint === 'shuffle_hash' ? 'orders.hint("' + o.hint + '")' : 'orders';
+    const cond = o.cond === 'eq' ? '"customer_id"' : '(orders.ts >= c.start) & (orders.ts < c.end)';
+    $('jn-code').textContent = 'spark.conf.set("spark.sql.autoBroadcastJoinThreshold", ' + (o.threshold < 0 ? '-1' : o.threshold + ' * 1024 * 1024') + ')\n' +
+      'spark.conf.set("spark.sql.adaptive.enabled", ' + (o.aqe ? 'True' : 'False') + ')\n' +
+      'result = ' + leftCode + '.join(' + rightCode + ', ' + cond + ', "' + t + '")';
+    const n = [];
+    if (r.strategy === 'CartesianProduct') n.push('A cartesian product compares ' + num(r.pairs) + ' pairs: this job will likely never finish. Add an equality condition (for example a bucket or date key) or make one side small enough to broadcast.');
+    if (r.strategy === 'BroadcastNestedLoopJoin' && r.pairs > 1e10) n.push('A nested loop over ' + num(r.pairs) + ' pairs is very slow. For range joins, add an equi-join on a coarse bucket (for example the hour) and keep the range as an extra condition.');
+    if (oom) n.push('Broadcasting ' + size(r.bcast) + ' risks driver or executor out-of-memory errors (Parquet bytes expand several times in memory; the hard limit is 8 GB). Prefer a sort-merge join, or filter and select only needed columns first.');
+    if (r.strategy === 'SortMergeJoin' && r.rightEff <= 500 * MB && o.cond === 'eq' && canBuild(o.type, 'right')) n.push('The right side is only ' + size(r.rightEff) + ': a broadcast hint (or a higher threshold) would avoid shuffling ' + size(o.left) + ' of orders.');
+    if (o.type === 'full' && o.hint.startsWith('broadcast')) n.push('A full outer join must keep unmatched rows from both sides, so neither side can be broadcast: the hint is ignored.');
+    if (o.hint === 'broadcast_l' && o.type === 'left') n.push('In a left join the left side is preserved, so it can’t be the broadcast build side.');
+    if (o.dupes > 1 && o.cond === 'eq' && !['semi', 'anti'].includes(o.type)) n.push('Each order matches ' + o.dupes + ' customer rows, so the output has about ' + o.dupes + '× more rows than orders. Revenue totals will be wrong. Deduplicate the dimension or filter it to current rows first.');
+    if (o.dupes > 1 && o.type === 'semi') n.push('A left semi join never duplicates left rows, however many matches there are.');
+    if (r.runtime) n.push('Statistics said the right side was ' + size(o.right) + ', but after the filter AQE measured ' + size(r.rightEff) + ' and rewrote the join to broadcast. Both shuffle map stages had already written their files, but the sort and the network fetch are skipped (a local shuffle reader is used). A broadcast hint, when you know the filtered size, avoids the orders shuffle entirely.');
+    if (!n.length) n.push('A sensible plan for these inputs.');
+    $('jn-note').innerHTML = n.join(' ');
+    return r;
+  }
+  ['jn-l', 'jn-r', 'jn-f', 'jn-d', 'jn-x'].forEach(id => { $(id).oninput = render; });
+  ['jn-t', 'jn-c', 'jn-h', 'jn-th', 'jn-aqe'].forEach(id => { $(id).onchange = render; });
+  render();
+
+  window.__joinSim = { choose, demo, canBuild };
+})();
+</script>
+</body>
+</html>

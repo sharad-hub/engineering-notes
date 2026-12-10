@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Design Collaborative Document Editing</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #2563eb; --c-soft: #dbeafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #172554; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  td code, .doc { font-family: Consolas, monospace; white-space: pre; }
+  .doc { display: inline-block; padding: 2px 8px; border-radius: 6px; background: var(--c-soft); }
+  .path { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; font-size: .84rem; }
+  .path span { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); text-align: center; }
+  .path span small { display: block; color: var(--muted); font-size: .72rem; }
+  .path i { color: var(--muted); font-style: normal; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#2563eb">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>📝 Design collaborative document editing</h1>
+    <p>Part 24 of the System Design series. Google Docs / Office / Notion-style real-time co-editing: why naive merging corrupts documents, operational transformation versus CRDTs, the session server and operation log, snapshots and history, presence and cursors, offline editing, permissions and how it scales to millions of documents. With an OT / CRDT merge playground and a capacity model</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#req">1. Requirements &amp; estimates</a>
+    <a href="#problem">2. Why concurrent edits are hard</a>
+    <a href="#ot">3. Operational transformation</a>
+    <a href="#crdt">4. CRDTs</a>
+    <a href="#merge">5. Merge playground ▶</a>
+    <a href="#arch">6. Architecture</a>
+    <a href="#storage">7. Op log, snapshots &amp; history</a>
+    <a href="#capacity">8. Capacity model ▶</a>
+    <a href="#presence">9. Presence, offline, permissions</a>
+    <a href="#clouds">10. Azure &amp; AWS reference</a>
+    <a href="#incidents">11. Real-world incidents</a>
+    <a href="#qa">12. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="req">
+    <h2>1. Requirements &amp; estimates</h2>
+    <div class="two">
+      <div>
+        <h3>Functional</h3>
+        <ul>
+          <li>Several people edit the same document at the same time and see each other’s changes within ~100–300 ms.</li>
+          <li>Everyone ends up with the <b>same</b> document (convergence), and each user’s intent is preserved.</li>
+          <li>Live cursors and selections, comments, suggestions; version history and restore.</li>
+          <li>Offline editing that merges when reconnected; sharing and permissions.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Numbers</h3>
+        <ul>
+          <li>Hundreds of millions of documents; most idle. Tens of millions opened per day.</li>
+          <li>Most open documents have 1 editor; a few have 2–10; rare ones have 100+ (all-hands notes, live events).</li>
+          <li>An active typist produces ~5 operations per second; clients batch them every 50–200 ms.</li>
+          <li>The working set is the set of <b>open</b> documents: small compared to the stored corpus.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="problem">
+    <h2>2. Why concurrent edits are hard</h2>
+    <p>Both users start from <code>Meet at 5</code>. Alice appends <code> pm</code> at index 9; Bob, at the same moment, inserts <code>:30</code> at index 9. Each applies their own edit locally first, then receives the other’s.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Approach</th><th>What happens</th><th>Result</th></tr>
+      <tr><td>Lock the document / paragraph</td><td>Only one editor at a time</td><td>Correct but not collaborative; locks get stuck when clients vanish</td></tr>
+      <tr><td>Last writer wins on the whole document</td><td>The later save overwrites the other</td><td>One person’s work is lost</td></tr>
+      <tr><td>Apply remote operations with their original indices</td><td>Indices refer to a document the receiver no longer has</td><td>Replicas <b>diverge</b>, or text lands in the wrong place</td></tr>
+      <tr><td><b>OT</b> or <b>CRDT</b></td><td>Adjust or identify positions so concurrent operations commute</td><td>Every replica converges, intent preserved</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="ot">
+    <h2>3. Operational transformation</h2>
+    <p>OT keeps operations index-based (<code>insert(9, "p")</code>, <code>delete(4)</code>) and <b>transforms</b> a remote operation against the concurrent local operations it hasn’t seen: if someone inserted before your position, shift right; if they deleted before it, shift left; if both deleted the same character, drop one.</p>
+<pre><span class="kw">// transform(a, b): returns b′ so that apply(apply(doc, a), b′) == apply(apply(doc, b), a′)</span>
+insert vs insert : if a.pos &lt; b.pos || (a.pos == b.pos &amp;&amp; a.site &lt; b.site)  b.pos += 1
+insert vs delete : if a.pos &lt;= b.pos  b.pos += 1
+delete vs delete : if a.pos &lt; b.pos  b.pos -= 1;  if equal → b becomes a no-op</pre>
+    <ul>
+      <li><b>Central server</b> (Google Docs, Office): the server orders all operations into one history and is the only one transforming against concurrent ops. Each client has at most one batch in flight and waits for the acknowledgement (the Jupiter / Google Wave model). This avoids the notoriously hard peer-to-peer OT correctness cases.</li>
+      <li>Pros: compact operations, no per-character metadata, mature for rich text. Cons: requires a server to order operations; transformation functions for rich text (formatting, tables) are complex to get right.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="crdt">
+    <h2>4. CRDTs</h2>
+    <p>A sequence CRDT gives every character a unique, immutable id (e.g. <code>(lamport counter, site)</code>). Inserts say "after character X" rather than "at index 9"; deletes mark characters as tombstones. Concurrent inserts after the same character are ordered by id, so every replica, receiving operations in any order, produces the same sequence.</p>
+    <div class="two">
+      <div>
+        <h3>Strengths</h3>
+        <ul>
+          <li>No central ordering needed: peer-to-peer, offline-first, multi-region.</li>
+          <li>Merge is deterministic and mathematically convergent.</li>
+          <li>Libraries: <b>Yjs</b>, <b>Automerge</b>, Microsoft <b>Fluid Framework</b> (sequence DDS), Loro.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Costs</h3>
+        <ul>
+          <li>Metadata per character and tombstones for deletes: memory and document size grow; modern libraries compress runs of characters heavily.</li>
+          <li>Garbage-collecting tombstones needs knowledge that all replicas have seen them.</li>
+          <li>Intent anomalies (interleaving of concurrent typing) depend on the algorithm.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="callout info">Interview answer: either works. A central-server OT is the classic Google Docs answer; CRDTs are the modern choice when offline and peer-to-peer matter. Even with CRDTs, most products still run a server that relays, persists and authorises operations.</div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="merge">
+    <h2>5. Merge playground ▶</h2>
+    <p class="lead">Alice and Bob edit the same base text concurrently, each applying their own edits first and the other’s afterwards. Compare what each replica ends up with under three merge strategies.</p>
+    <div class="form">
+      <label><span>Scenario</span><select id="mg-s"><option value="same">Both type at the same position</option><option value="insdel" selected>Insert inside a range the other deletes</option><option value="deldel">Both delete the same word</option><option value="offline">Longer offline edits on both sides</option></select></label>
+      <label><span>Show replicas for</span><select id="mg-a"><option value="naive">Naive: apply remote indices as-is</option><option value="ot" selected>OT: transform remote operations</option><option value="crdt">CRDT: ids + tombstones (RGA)</option></select></label>
+    </div>
+    <div class="tablewrap"><table id="mg-ops"></table></div>
+    <div class="kpis" id="mg-kpis"></div>
+    <div class="tablewrap"><table id="mg-table"></table></div>
+    <div class="callout info" id="mg-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="arch">
+    <h2>6. Architecture</h2>
+    <div class="path">
+      <span>Editor client<small>local apply, batch ops</small></span><i>⇄ WebSocket ⇄</i>
+      <span>Gateway<small>auth, route by doc id</small></span><i>→</i>
+      <span>Collab session server<small>owns the doc: order, transform / merge</small></span><i>→</i>
+      <span>Op log<small>append-only, per doc</small></span><i>+</i>
+      <span>Snapshots<small>blob / DB</small></span>
+    </div>
+    <ul>
+      <li><b>One owner per open document</b>: route all editors of a document to the same session server (consistent hashing on doc id, or a lease in a coordination store). The owner keeps the live document in memory, assigns a revision number to each accepted batch and broadcasts it. Single-writer per document removes distributed coordination from the hot path.</li>
+      <li><b>Client protocol</b>: send <code>{docId, baseRevision, ops}</code>; the server transforms against anything newer than baseRevision, appends to the log, acks with the new revision and fans the transformed ops out to the other editors.</li>
+      <li><b>Durability first</b>: an operation is acknowledged only after it is appended durably to the op log (a database table keyed by (docId, revision), or a log like Kafka partitioned by doc).</li>
+      <li><b>Owner failure</b>: lease expires, another server takes over, rebuilds from snapshot + log tail; clients reconnect and resend unacknowledged ops (idempotent by client op id).</li>
+      <li>Idle documents are unloaded; opening one loads the latest snapshot plus ops after it.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="storage">
+    <h2>7. Op log, snapshots &amp; history</h2>
+    <div class="three">
+      <div><h3>Op log</h3><p>Every accepted change with revision, author, timestamp. Source of truth for sync, audit and history. Grows fast for busy documents.</p></div>
+      <div><h3>Snapshots</h3><p>Every N operations (or minutes), materialise the document and store it; loading replays only the tail. Old log segments can be compacted or archived to cold storage.</p></div>
+      <div><h3>Version history</h3><p>Named versions and per-session groupings ("Alice edited 3 minutes ago") are snapshots plus metadata. Restore = new operations that reproduce the old state, never rewriting history.</p></div>
+    </div>
+    <p>Search indexing, previews, exports and notifications consume change events asynchronously from the log; they must never slow down the editing path.</p>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="capacity">
+    <h2>8. Capacity model ▶</h2>
+    <div class="form">
+      <label><span>Documents open concurrently <b id="cp-dv"></b></span><input type="range" id="cp-d" min="3" max="7" step="0.1" value="6"></label>
+      <label><span>Average editors per open document <b id="cp-ev"></b></span><input type="range" id="cp-e" min="1" max="10" step="0.1" value="1.6"></label>
+      <label><span>Share of editors typing at a moment <b id="cp-tv"></b></span><input type="range" id="cp-t" min="5" max="100" step="5" value="20"></label>
+      <label><span>Client batching interval <b id="cp-bv"></b></span><input type="range" id="cp-b" min="0" max="500" step="25" value="100"></label>
+      <label><span>Snapshot every N operations <b id="cp-sv"></b></span><input type="range" id="cp-s" min="100" max="20000" step="100" value="1000"></label>
+    </div>
+    <div class="kpis" id="cp-kpis"></div>
+    <div class="callout info" id="cp-note"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="presence">
+    <h2>9. Presence, offline, permissions</h2>
+    <div class="three">
+      <div>
+        <h3>Presence &amp; cursors</h3>
+        <p>Ephemeral: who is here, where their cursor is, what they selected. Sent over the same socket but <b>never stored</b> in the op log; throttled (e.g. 10/s) and dropped when stale. Cursor positions are anchored to character ids or transformed like operations so they move with edits.</p>
+      </div>
+      <div>
+        <h3>Offline</h3>
+        <p>Queue local operations with the last known revision; on reconnect, send them and receive what was missed. OT servers transform the backlog; CRDTs merge naturally. Very long offline sessions produce large merges: show the user what changed.</p>
+      </div>
+      <div>
+        <h3>Permissions</h3>
+        <p>Checked when the socket joins a document and again on every batch (role may change mid-session); viewers receive ops but cannot send. Comment-only users send comment ops only. Revocation closes the session.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="clouds">
+    <h2>10. Azure &amp; AWS reference</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Component</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Managed collaboration service</td><td>Azure Fluid Relay (Fluid Framework, used by Loop / Teams)</td><td>(none first-party; self-host Yjs / Automerge servers)</td></tr>
+      <tr><td>WebSockets at scale</td><td>Azure Web PubSub, SignalR Service</td><td>API Gateway WebSocket APIs, AppSync Events</td></tr>
+      <tr><td>Session servers</td><td>AKS / Container Apps with consistent-hash routing</td><td>EKS / ECS behind ALB with sticky routing</td></tr>
+      <tr><td>Op log</td><td>Cosmos DB (doc id partition key) or Azure SQL</td><td>DynamoDB (doc id partition, revision sort key)</td></tr>
+      <tr><td>Snapshots, attachments</td><td>Blob Storage</td><td>S3</td></tr>
+      <tr><td>Leases / ownership</td><td>Blob leases, Cosmos DB conditional writes, Redis</td><td>DynamoDB conditional writes, ElastiCache</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="incidents">
+    <h2>11. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>Users saw different text in the same document</td><td>Two servers both believed they owned the document after a network partition</td><td>Fencing tokens on the op log: writes with an old lease epoch are rejected</td></tr>
+      <tr><td>Very large document took a minute to open</td><td>No snapshots: replaying a million operations on load</td><td>Periodic snapshots, log compaction</td></tr>
+      <tr><td>Typing lag for everyone in a 300-person meeting doc</td><td>Fan-out of every keystroke and cursor move to 300 sockets</td><td>Batching, cursor throttling, view-only listeners on a separate broadcast tier</td></tr>
+      <tr><td>Edits lost after reconnect</td><td>Client discarded unacknowledged operations on socket close</td><td>Persist the pending queue locally; resend with idempotent op ids</td></tr>
+      <tr><td>Document file grew to hundreds of MB</td><td>CRDT tombstones never collected</td><td>Compaction once all replicas have seen deletes; snapshot without history</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="qa">
+    <h2>12. Interview Q&amp;A</h2>
+    <details><summary>OT or CRDT: which would you choose?</summary>With a central server and an online-first product (Google Docs style), OT with server-side ordering is proven and has compact operations. If offline editing, peer-to-peer or multi-region writes matter, a CRDT (Yjs, Automerge, Fluid) avoids needing one ordering authority, at the cost of metadata and tombstone management. Either way, a server relays, persists and authorises.</details>
+    <details><summary>How do you make sure all users see the same document?</summary>Route every editor of a document to one owner that orders operations into a single revision history; clients send operations with the revision they were based on, the owner transforms them against newer operations (OT), appends durably, acknowledges and broadcasts. With CRDTs, convergence follows from the data type: every replica that has applied the same set of operations has the same state.</details>
+    <details><summary>How do you store documents efficiently?</summary>Append-only op log per document plus periodic snapshots; load = latest snapshot + tail. Compact or archive old log segments; keep named versions as snapshots. Attachments go to blob storage and are referenced by id.</details>
+    <details><summary>How do you scale to millions of open documents?</summary>Documents are independent, so shard by doc id: each session server owns thousands of documents in memory; a gateway routes sockets by consistent hashing or a lookup of the current lease. Unload idle documents. For very popular documents, separate editors from viewers and fan out to viewers through a broadcast tier.</details>
+    <details><summary>How do live cursors work?</summary>Presence messages (cursor position, selection, user colour) are sent over the same connection, throttled, not persisted. Positions are expressed relative to character ids (CRDT) or transformed with incoming operations (OT) so they stay attached to the right text. Stale presence expires after a heartbeat timeout.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 5. Merge playground ---------- */
+  // ops are index-based and relative to the author's own evolving document
+  const ins = (p, s) => s.split('').map((ch, i) => ({ t: 'i', p: p + i, ch }));
+  const dels = (p, n) => Array.from({ length: n }, () => ({ t: 'd', p }));
+  const SCEN = {
+    same: { base: 'Meet at 5', A: ins(9, ' pm'), B: ins(9, ':30'), da: 'append " pm"', db: 'append ":30"', want: ['Meet at 5:30 pm', 'Meet at 5 pm:30'] },
+    insdel: { base: 'The quick fox', A: dels(4, 6), B: ins(10, 'brown '), da: 'delete "quick "', db: 'insert "brown " before "fox"', want: ['The brown fox'] },
+    deldel: { base: 'Remove this word', A: dels(7, 5), B: dels(7, 5), da: 'delete "this "', db: 'delete "this "', want: ['Remove word'] },
+    offline: { base: 'Agenda: budget', A: ins(8, '1. ').concat(ins(17, ' review')), B: dels(8, 6).concat(ins(8, 'hiring')), da: 'insert "1. ", append " review"', db: 'replace "budget" with "hiring"', want: ['Agenda: 1. hiring review'] }
+  };
+  function apply(doc, op) {
+    if (!op || op.t === 'n') return doc;
+    if (op.t === 'i') return doc.slice(0, op.p) + op.ch + doc.slice(op.p);
+    if (op.p < 0 || op.p >= doc.length) return doc;
+    return doc.slice(0, op.p) + doc.slice(op.p + 1);
+  }
+  const applyAll = (doc, ops) => ops.reduce(apply, doc);
+  // transform pair: returns [a', b'] with apply(apply(s,a),b') == apply(apply(s,b),a'); site A wins ties
+  function xform(a, b, aFirst) {
+    a = { ...a }; b = { ...b };
+    if (a.t === 'n' || b.t === 'n') return [a, b];
+    if (a.t === 'i' && b.t === 'i') { if (a.p < b.p || (a.p === b.p && aFirst)) b.p++; else a.p++; }
+    else if (a.t === 'i' && b.t === 'd') { if (a.p <= b.p) b.p++; else a.p--; }
+    else if (a.t === 'd' && b.t === 'i') { if (b.p <= a.p) a.p++; else b.p--; }
+    else { if (a.p < b.p) b.p--; else if (a.p > b.p) a.p--; else { a = { t: 'n' }; b = { t: 'n' }; } }
+    return [a, b];
+  }
+  function xformSeq(A, B) {      // A' to apply after B, B' to apply after A
+    A = A.map(o => ({ ...o })); const Bp = [];
+    for (let b of B) { for (let i = 0; i < A.length; i++) { const r = xform(A[i], b, true); A[i] = r[0]; b = r[1]; } Bp.push(b); }
+    return [A, Bp];
+  }
+  // RGA sequence CRDT
+  function rgaFrom(base) { return base.split('').map((ch, i) => ({ id: [i + 1, 'O'], ch, del: false })); }
+  const gt = (x, y) => x[0] !== y[0] ? x[0] > y[0] : x[1] > y[1];
+  const same = (x, y) => x && y && x[0] === y[0] && x[1] === y[1];
+  function visibleIdx(list, p) { let k = -1; for (let i = 0; i < list.length; i++) if (!list[i].del) { k++; if (k === p) return i; } return -1; }
+  function toCrdtOps(base, ops, site) {    // run the author's index ops on their own replica, emit id-based ops
+    const list = rgaFrom(base); let clock = base.length; const out = [];
+    ops.forEach(op => {
+      if (op.t === 'i') {
+        const prev = op.p === 0 ? -1 : visibleIdx(list, op.p - 1);
+        const after = prev < 0 ? null : list[prev].id;
+        const o = { t: 'i', id: [++clock, site], after, ch: op.ch };
+        integrate(list, o); out.push(o);
+      } else { const i = visibleIdx(list, op.p); if (i >= 0) { list[i].del = true; out.push({ t: 'd', id: list[i].id }); } }
+    });
+    return out;
+  }
+  function integrate(list, o) {
+    if (o.t === 'd') { const e = list.find(x => same(x.id, o.id)); if (e) e.del = true; return; }
+    let i = o.after ? list.findIndex(x => same(x.id, o.after)) + 1 : 0;
+    while (i < list.length && gt(list[i].id, o.id)) i++;
+    list.splice(i, 0, { id: o.id, ch: o.ch, del: false });
+  }
+  const text = list => list.filter(x => !x.del).map(x => x.ch).join('');
+  function merge(key, alg) {
+    const s = SCEN[key];
+    if (alg === 'naive') return { a: applyAll(applyAll(s.base, s.A), s.B), b: applyAll(applyAll(s.base, s.B), s.A), meta: 0 };
+    if (alg === 'ot') { const [Ap, Bp] = xformSeq(s.A, s.B); return { a: applyAll(applyAll(s.base, s.A), Bp), b: applyAll(applyAll(s.base, s.B), Ap), meta: 0 }; }
+    const ca = toCrdtOps(s.base, s.A, 'A'), cb = toCrdtOps(s.base, s.B, 'B');
+    const la = rgaFrom(s.base), lb = rgaFrom(s.base);
+    ca.forEach(o => integrate(la, o)); cb.forEach(o => integrate(la, o));
+    cb.forEach(o => integrate(lb, o)); ca.forEach(o => integrate(lb, o));
+    return { a: text(la), b: text(lb), meta: la.length, tomb: la.filter(x => x.del).length };
+  }
+  const show = s => '<span class="doc">' + s.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</span>';
+  const intended = (key, x) => x.a === x.b && SCEN[key].want.includes(x.a);
+  const intentCell = (key, x) => x.a !== x.b ? '<td class="bad">n/a</td>' : intended(key, x) ? '<td class="good">preserved</td>' : '<td class="meh">same text, wrong meaning</td>';
+  const NAMES = { naive: 'Naive indices', ot: 'OT', crdt: 'CRDT (RGA)' };
+  function renderMg() {
+    const key = $('mg-s').value, alg = $('mg-a').value, s = SCEN[key];
+    $('mg-ops').innerHTML = '<tr><th>Base</th><th>Alice (site A)</th><th>Bob (site B)</th></tr><tr><td>' + show(s.base) + '</td><td>' + s.da + ' → ' + show(applyAll(s.base, s.A)) + '</td><td>' + s.db + ' → ' + show(applyAll(s.base, s.B)) + '</td></tr>';
+    const r = merge(key, alg), conv = r.a === r.b;
+    $('mg-kpis').innerHTML = [
+      ['Alice’s replica', show(r.a), '', 'own ops, then Bob’s'],
+      ['Bob’s replica', show(r.b), '', 'own ops, then Alice’s'],
+      ['Converged?', conv ? 'yes' : 'NO', conv ? 'good' : 'bad', conv ? 'identical documents' : 'replicas disagree'],
+      ['Metadata kept', alg === 'crdt' ? r.meta + ' items' : 'none', alg === 'crdt' ? 'meh' : '', alg === 'crdt' ? r.tomb + ' tombstones' : 'positions only']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('mg-table').innerHTML = '<tr><th>Strategy (this scenario)</th><th>Alice ends with</th><th>Bob ends with</th><th>Converged</th><th>What users meant</th></tr>' + Object.keys(NAMES).map(k => { const x = merge(key, k); return '<tr' + (k === alg ? ' style="font-weight:700"' : '') + '><td>' + NAMES[k] + '</td><td>' + show(x.a) + '</td><td>' + show(x.b) + '</td><td class="' + (x.a === x.b ? 'good' : 'bad') + '">' + (x.a === x.b ? 'yes' : 'no') + '</td>' + intentCell(key, x) + '</tr>'; }).join('');
+    $('mg-note').innerHTML = alg === 'naive' ? (conv ? 'Here the naive approach happens to converge, but only by luck: try the other scenarios. Indices from a remote replica refer to a document state the receiver never had.' : 'Applying remote indices unchanged gives each user a different document: text lands in the wrong place or the wrong characters are deleted. Nothing even detects it.') :
+      alg === 'ot' ? 'OT shifts each remote operation past the concurrent local ones (and drops duplicate deletes), so both replicas converge. Ties at the same position are broken by site id, consistently on both sides. A server that orders operations keeps this tractable for rich text.' :
+      'The CRDT never uses indices across replicas: inserts reference the id of the character to their left, deletes reference ids and leave tombstones (' + r.tomb + ' here). Both replicas converge regardless of delivery order, at the cost of keeping ' + r.meta + ' items for a ' + r.a.length + '-character text.';
+    if (conv && !intended(key, r)) $('mg-note').innerHTML += ' <b>Note:</b> the replicas agree, but the result (' + show(r.a) + ') is not what the users meant (' + show(SCEN[key].want[0]) + '). ' + (alg === 'naive' ? 'Converging by accident is not correctness.' : 'Concurrent inserts at the same spot are ordered by a tie-break, not by meaning. Convergence is guaranteed; intent preservation is best effort, which is why editors also show who changed what and offer undo.');
+    return { key, alg, r, conv, intent: intended(key, r) };
+  }
+  ['mg-s', 'mg-a'].forEach(id => { $(id).onchange = renderMg; });
+  renderMg();
+
+  /* ---------- 8. Capacity ---------- */
+  const big = v => v >= 1e9 ? (v / 1e9).toFixed(1) + 'B' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(1) + 'k' : v.toFixed(0);
+  function capacity(o) {
+    const editors = o.docs * o.editors, typing = editors * o.typing;
+    const keyRate = 5;                                             // keystrokes per second while typing
+    const batchesPerTyper = o.batchMs ? Math.min(keyRate, 1000 / o.batchMs) : keyRate;
+    const inMsgs = typing * batchesPerTyper;                       // client → server
+    const outMsgs = inMsgs * Math.max(0, o.editors - 1) + inMsgs;  // broadcast to others + ack
+    const opsPerSec = typing * keyRate;
+    const logGBday = opsPerSec * 86400 * 60 / 1e9;                 // ~60 bytes per stored op
+    const docsPerServer = 20000, servers = Math.ceil(o.docs / docsPerServer);
+    const loadReplay = o.snap / 2;                                 // average ops replayed on open
+    const loadMs = 20 + loadReplay * 0.01;
+    const latency = o.batchMs / 2 + 40;                            // batching wait + network + processing
+    return { editors, typing, inMsgs, outMsgs, opsPerSec, logGBday, servers, loadReplay, loadMs, latency, sockets: editors };
+  }
+  function renderCp() {
+    const o = { docs: Math.round(Math.pow(10, +$('cp-d').value)), editors: +$('cp-e').value, typing: +$('cp-t').value / 100, batchMs: +$('cp-b').value, snap: +$('cp-s').value };
+    $('cp-dv').textContent = big(o.docs); $('cp-ev').textContent = o.editors.toFixed(1); $('cp-tv').textContent = Math.round(o.typing * 100) + '%'; $('cp-bv').textContent = o.batchMs ? o.batchMs + ' ms' : 'off'; $('cp-sv').textContent = o.snap.toLocaleString();
+    const r = capacity(o);
+    $('cp-kpis').innerHTML = [
+      ['WebSocket connections', big(r.sockets), '', '~' + Math.ceil(r.sockets / 50000) + ' gateway nodes at 50k each'],
+      ['Messages / s (in + out)', big(r.inMsgs) + ' + ' + big(r.outMsgs), r.batchMs === 0 ? 'meh' : '', big(r.opsPerSec) + ' raw ops/s'],
+      ['Remote edit latency', Math.round(r.latency) + ' ms', r.latency > 250 ? 'bad' : r.latency > 150 ? 'meh' : 'good', 'batch wait + network + server'],
+      ['Document open time', Math.round(r.loadMs) + ' ms', r.loadMs > 500 ? 'bad' : r.loadMs > 150 ? 'meh' : 'good', 'snapshot + ~' + big(r.loadReplay) + ' ops replayed']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('cp-note').innerHTML = 'Op log grows ~' + r.logGBday.toFixed(0) + ' GB/day; ~' + r.servers + ' session servers at 20k open documents each. ' + (o.batchMs === 0 ? 'Without batching every keystroke is a message: batching at 50–150 ms cuts messages several-fold and is invisible to users.' : o.batchMs > 250 ? 'Batching over ~250 ms starts to feel laggy to collaborators.' : 'Batching at this interval keeps collaborators feeling “live”.') + (o.snap > 5000 ? ' Rare snapshots make opening long-lived documents slow.' : '') + ' Fan-out cost grows with editors per document: large meetings need a separate broadcast tier for viewers.';
+    return r;
+  }
+  ['cp-d', 'cp-e', 'cp-t', 'cp-b', 'cp-s'].forEach(id => { $(id).oninput = renderCp; });
+  renderCp();
+
+  window.__collabSim = { SCEN, apply, applyAll, xform, xformSeq, toCrdtOps, integrate, rgaFrom, text, merge, capacity };
+})();
+</script>
+</body>
+</html>

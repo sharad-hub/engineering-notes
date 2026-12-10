@@ -1,0 +1,727 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ASP.NET Core Request Pipeline</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #9333ea; --c-soft: #f3e8ff; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #3b0764; } }
+  /* pipeline simulator */
+  .pipe { display: grid; grid-template-columns: minmax(250px, 1fr) 1.4fr; gap: 14px; margin-top: 10px; }
+  .mws { display: flex; flex-direction: column; gap: 6px; }
+  .mw { display: flex; align-items: center; gap: 8px; border: 2px solid var(--border); border-radius: 10px; padding: 6px 8px; background: var(--bg); transition: all .25s; font: 600 .85rem Consolas, monospace; }
+  .mw .nm { flex: 1; }
+  .mw .tag { font: 700 .72rem system-ui; padding: 1px 7px; border-radius: 99px; visibility: hidden; }
+  .mw button { font: inherit; font-size: .8rem; border: 1px solid var(--border); background: var(--card); color: var(--text); border-radius: 6px; cursor: pointer; padding: 0 6px; }
+  .mw button:disabled { opacity: .3; cursor: default; }
+  .mw.fixed { border-style: dashed; }
+  .mw.in { border-color: var(--info); background: var(--info-soft); transform: translateX(6px); }
+  .mw.out { border-color: var(--c); background: var(--c-soft); transform: translateX(-6px); }
+  .mw.stop { border-color: var(--warn); background: var(--warn-soft); transform: translateX(6px); }
+  .mw.throw { border-color: var(--bad); background: var(--bad-soft); transform: translateX(6px); }
+  .mw.catch { border-color: var(--ok); background: var(--ok-soft); transform: translateX(-6px); }
+  .mw.in .tag, .mw.out .tag, .mw.stop .tag, .mw.throw .tag, .mw.catch .tag { visibility: visible; background: var(--card); }
+  .trace { background: var(--code-bg); color: var(--code-text); border-radius: 10px; padding: 10px 12px; font: 12.5px/1.55 Consolas, monospace; height: 300px; overflow-y: auto; }
+  .trace div { animation: pop .3s ease; }
+  .trace .in { color: #7dd3fc; } .trace .out { color: #d8b4fe; } .trace .stop { color: #fbbf24; } .trace .throw { color: #f87171; } .trace .catch { color: #4ade80; } .trace .res { color: #fff; font-weight: 700; }
+  .verdict { margin-top: 10px; padding: 10px 14px; border-radius: 10px; font-weight: 600; border: 1px solid var(--border); }
+  .verdict.good { background: var(--ok-soft); color: var(--ok); border-color: var(--ok); }
+  .verdict.bad { background: var(--bad-soft); color: var(--bad); border-color: var(--bad); }
+  pre.live { font-size: 12.5px; }
+  .mtx td:first-child { font-family: Consolas, monospace; font-size: .82rem; }
+  .mtx .y { font-weight: 700; } .mtx .n { font-weight: 700; }
+  .doll circle.dot { fill: #9333ea; }
+  @media (max-width: 860px) { .pipe { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#9333ea">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← ASP.NET Core topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🌐 The ASP.NET Core request pipeline</h1>
+    <p>Part 2 of the ASP.NET Core series. From TCP socket to controller and back: Kestrel, hosting, middleware ordering, routing, filters, exception handling, HttpContext and DI scopes, running behind proxies on AKS, and the production bugs each layer causes</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#journey">1. Journey of a request</a>
+    <a href="#startup">2. Program.cs &amp; hosting</a>
+    <a href="#middleware">3. Middleware: the onion</a>
+    <a href="#order">4. The recommended order</a>
+    <a href="#sim">5. Break the order ▶</a>
+    <a href="#custom">6. Writing middleware</a>
+    <a href="#routing">7. Endpoint routing</a>
+    <a href="#filters">8. MVC filters vs middleware</a>
+    <a href="#errors">9. Exception handling</a>
+    <a href="#context">10. HttpContext &amp; DI scope</a>
+    <a href="#kestrel">11. Kestrel, proxies &amp; AKS</a>
+    <a href="#incidents">12. Real-world incidents</a>
+    <a href="#qa">13. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="journey">
+    <h2>1. The journey of a request</h2>
+    <p class="lead">Every request passes through the same layers. Most "weird" production bugs come from not knowing which layer you're in.</p>
+    <figure class="fig">
+      <svg viewBox="0 0 760 210" width="100%" role="img" aria-label="Request flows from client through ingress, Kestrel, hosting layer, middleware pipeline, routing and endpoint, then the response flows back">
+        <defs><marker id="j1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>
+        <g font-size="11" text-anchor="middle">
+          <rect x="0" y="40" width="80" height="60" rx="10" fill="#e2e8f0" stroke="#94a3b8"/><text x="40" y="66" style="fill:#1e293b" font-weight="700">Client</text><text x="40" y="82" font-size="9.5" style="fill:#475569">browser / API</text>
+          <rect x="105" y="40" width="95" height="60" rx="10" fill="#e0f2fe" stroke="#0284c7"/><text x="152" y="62" style="fill:#1e293b" font-weight="700">Ingress / LB</text><text x="152" y="78" font-size="9.5" style="fill:#475569">TLS terminates</text><text x="152" y="91" font-size="9.5" style="fill:#475569">X-Forwarded-*</text>
+          <rect x="225" y="40" width="95" height="60" rx="10" fill="#fef3c7" stroke="#d97706"/><text x="272" y="62" style="fill:#1e293b" font-weight="700">Kestrel</text><text x="272" y="78" font-size="9.5" style="fill:#475569">socket, HTTP/1.1/2/3</text><text x="272" y="91" font-size="9.5" style="fill:#475569">parse → features</text>
+          <rect x="345" y="40" width="95" height="60" rx="10" fill="#fce7f3" stroke="#db2777"/><text x="392" y="62" style="fill:#1e293b" font-weight="700">Hosting</text><text x="392" y="78" font-size="9.5" style="fill:#475569">HttpContext,</text><text x="392" y="91" font-size="9.5" style="fill:#475569">Activity, log scope</text>
+          <rect x="465" y="30" width="150" height="80" rx="10" fill="#f3e8ff" stroke="#9333ea" stroke-width="2"/><text x="540" y="52" style="fill:#1e293b" font-weight="700">Middleware pipeline</text><text x="540" y="68" font-size="9.5" style="fill:#475569">exception → static → routing</text><text x="540" y="81" font-size="9.5" style="fill:#475569">→ CORS → authN → authZ</text><text x="540" y="94" font-size="9.5" style="fill:#475569">→ rate limit → custom</text>
+          <rect x="640" y="40" width="115" height="60" rx="10" fill="#dcfce7" stroke="#16a34a"/><text x="697" y="62" style="fill:#1e293b" font-weight="700">Endpoint</text><text x="697" y="78" font-size="9.5" style="fill:#475569">controller + filters</text><text x="697" y="91" font-size="9.5" style="fill:#475569">or minimal API</text>
+        </g>
+        <g stroke="#64748b" stroke-width="1.6" marker-end="url(#j1)"><path d="M80 62 H103"/><path d="M200 62 H223"/><path d="M320 62 H343"/><path d="M440 62 H463"/><path d="M615 62 H638"/></g>
+        <g stroke="#9333ea" stroke-width="1.6" marker-end="url(#j1)" stroke-dasharray="4 3"><path d="M638 88 H617"/><path d="M463 88 H442"/><path d="M343 88 H322"/><path d="M223 88 H202"/><path d="M103 88 H82"/></g>
+        <circle r="6" fill="#9333ea"><animateMotion dur="5s" repeatCount="indefinite" path="M40 120 H697 V140 H40 Z"/></circle>
+        <g font-size="11" style="fill:#64748b">
+          <text x="0" y="170">→ request travels down the pipeline; each middleware may act, call next(), or short-circuit</text>
+          <text x="0" y="190">← response travels back up through the same middleware, in reverse order</text>
+        </g>
+      </svg>
+    </figure>
+    <div class="tablewrap"><table>
+      <tr><th>Layer</th><th>What happens</th><th>Classic bug</th></tr>
+      <tr><td>Ingress / load balancer</td><td>TLS terminated; original scheme and client IP moved into <code>X-Forwarded-*</code> headers</td><td>App thinks requests are <code>http</code>: redirect loops, wrong OAuth <code>redirect_uri</code></td></tr>
+      <tr><td>Kestrel</td><td>Accepts connections, parses HTTP, enforces limits (headers, body size, timeouts), builds a feature collection</td><td>413 on large uploads; slow clients holding connections</td></tr>
+      <tr><td>Hosting layer</td><td>Creates <code>HttpContext</code>, starts the request <code>Activity</code> (trace) and logging scope, then invokes the pipeline</td><td>Missing trace correlation across services</td></tr>
+      <tr><td>Middleware</td><td>Ordered chain of <code>RequestDelegate</code>s built once at startup</td><td>Wrong order (section 5)</td></tr>
+      <tr><td>Routing + endpoint</td><td>Selects an endpoint and its metadata; runs controller filters or minimal-API endpoint filters</td><td>Policy not applied; filter vs middleware confusion</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="startup">
+    <h2>2. Program.cs &amp; the hosting model</h2>
+<pre class="hl">var builder = WebApplication.CreateBuilder(args);
+// 1) Configuration: appsettings.json → appsettings.{Env}.json → user secrets (Dev) → env vars → command line
+//    (later sources override earlier ones; Key Vault / App Config are added here too)
+// 2) Logging providers + 3) the DI container (IServiceCollection) are set up here
+
+builder.Services.AddControllers();
+builder.Services.AddProblemDetails();
+builder.Services.AddAuthentication().AddJwtBearer();
+builder.Services.AddAuthorization(o =&gt; o.FallbackPolicy = new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build());
+builder.Services.AddHostedService&lt;OutboxRelay&gt;();
+
+var app = builder.Build();           // container is built: no more service registration after this line
+
+// 4) The middleware pipeline: ORDER MATTERS (section 4)
+app.UseExceptionHandler();
+app.UseHttpsRedirection();
+app.UseStaticFiles();
+app.UseRouting();
+app.UseCors();
+app.UseAuthentication();
+app.UseAuthorization();
+app.UseRateLimiter();
+
+// 5) Endpoints: registered into the routing table, not "middleware" in the list above
+app.MapControllers();
+app.MapHealthChecks("/healthz").AllowAnonymous();
+
+app.Run();                          // starts hosted services, then Kestrel; blocks until shutdown</pre>
+    <div class="two">
+      <div class="callout info" style="margin:0"><b>What WebApplication does for you (.NET 6+)</b>
+        <ul>
+          <li>Adds <code>UseDeveloperExceptionPage</code> first when the environment is Development.</li>
+          <li>Adds <code>UseRouting</code> at the <b>start</b> if you don't call it, and <code>UseEndpoints</code> at the <b>end</b>.</li>
+          <li>Calling <code>UseRouting()</code> yourself controls exactly where endpoint selection happens. You need that whenever middleware like static files or a custom handler must run before routing.</li>
+        </ul></div>
+      <div class="callout warn" style="margin:0"><b>Startup order of hosted services</b>
+        <p style="margin:.4em 0 0">By default, each <code>IHostedService.StartAsync</code> runs <b>before</b> Kestrel starts listening. A slow <code>StartAsync</code> (warming a cache, waiting for a DB) delays the pod's readiness. In a <code>BackgroundService</code>, keep <code>ExecuteAsync</code> async from its first line: code before the first <code>await</code> runs synchronously and blocks startup.</p></div>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="middleware">
+    <h2>3. Middleware: the onion (Russian doll)</h2>
+    <p class="lead">A middleware is a function <code>(HttpContext ctx, RequestDelegate next) =&gt; Task</code>. At startup the framework <b>composes them into a single delegate</b>, each one wrapping the next. Code before <code>await next()</code> runs on the way in; code after it runs on the way out.</p>
+    <div class="two">
+      <figure class="fig doll" style="margin:0">
+        <svg viewBox="0 0 340 260" width="100%" role="img" aria-label="Nested middleware boxes with a dot travelling in and out">
+          <g font-size="11">
+            <rect x="10" y="10" width="320" height="240" rx="14" fill="#f3e8ff" stroke="#9333ea"/><text x="22" y="30" style="fill:#6b21a8" font-weight="700">ExceptionHandler: try { … } catch</text>
+            <rect x="35" y="42" width="270" height="190" rx="12" fill="#e0f2fe" stroke="#0284c7"/><text x="47" y="62" style="fill:#075985" font-weight="700">Routing: pick endpoint</text>
+            <rect x="60" y="74" width="220" height="140" rx="10" fill="#fef3c7" stroke="#d97706"/><text x="72" y="94" style="fill:#92400e" font-weight="700">Authentication: set User</text>
+            <rect x="85" y="106" width="170" height="90" rx="8" fill="#fee2e2" stroke="#dc2626"/><text x="97" y="126" style="fill:#991b1b" font-weight="700">Authorization: 401/403?</text>
+            <rect x="110" y="138" width="120" height="44" rx="8" fill="#16a34a"/><text x="170" y="165" text-anchor="middle" style="fill:#fff" font-weight="700">Endpoint</text>
+          </g>
+          <circle class="dot" r="6"><animateMotion dur="4s" repeatCount="indefinite" path="M170 4 V150 V4" keyTimes="0;0.5;1" keyPoints="0;0.5;1" calcMode="linear"/></circle>
+        </svg>
+      </figure>
+<pre class="hl">app.Use(async (ctx, next) =&gt;
+{
+    // ① on the way IN: inspect or modify the request
+    var sw = Stopwatch.StartNew();
+
+    await next(ctx);            // ② hand off to the rest of the pipeline
+
+    // ③ on the way OUT: the response is (usually) already started
+    sw.Stop();
+    logger.LogInformation("{Method} {Path} → {Status} in {Ms} ms",
+        ctx.Request.Method, ctx.Request.Path, ctx.Response.StatusCode, sw.ElapsedMilliseconds);
+});
+
+app.Map("/legacy", legacy =&gt; legacy.Run(ctx =&gt;          // branch: a separate sub-pipeline
+    ctx.Response.WriteAsync("old API")));
+
+app.Run(ctx =&gt; ctx.Response.WriteAsync("terminal"));      // Run = never calls next</pre>
+    </div>
+    <div class="tablewrap"><table>
+      <tr><th>API</th><th>Meaning</th></tr>
+      <tr><td><code>Use</code></td><td>Middleware that <i>may</i> call <code>next</code>; it can short-circuit by not calling it</td></tr>
+      <tr><td><code>Run</code></td><td>Terminal middleware: never calls next</td></tr>
+      <tr><td><code>Map</code> / <code>MapWhen</code> / <code>UseWhen</code></td><td>Branch by path or predicate. <code>Map</code>/<code>MapWhen</code> create a separate branch that doesn't rejoin; <code>UseWhen</code> rejoins the main pipeline</td></tr>
+      <tr><td><code>MapGet</code>, <code>MapControllers</code>…</td><td>Not middleware: they add <b>endpoints</b> to the routing table (section 7)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="order">
+    <h2>4. The recommended order, and why</h2>
+    <div class="tablewrap"><table>
+      <tr><th>#</th><th>Middleware</th><th>Why it sits here</th></tr>
+      <tr><td>0</td><td><code>UseForwardedHeaders</code></td><td>Behind a proxy: must run first, so everything after it sees the real scheme and client IP</td></tr>
+      <tr><td>1</td><td><code>UseExceptionHandler</code> / DeveloperExceptionPage</td><td>Outermost so it catches exceptions from <b>everything</b> after it</td></tr>
+      <tr><td>2</td><td><code>UseHsts</code>, <code>UseHttpsRedirection</code></td><td>Reject or redirect insecure requests before doing any work</td></tr>
+      <tr><td>3</td><td><code>UseStaticFiles</code></td><td>Serves css/js/images and short-circuits, so they skip routing and auth (cheap, and works on the login page)</td></tr>
+      <tr><td>4</td><td><code>UseRouting</code></td><td>Selects the endpoint, making its <b>metadata</b> ([Authorize], CORS, rate-limit policies) visible to the middleware below</td></tr>
+      <tr><td>5</td><td><code>UseCors</code></td><td>After routing (to read endpoint CORS policies) and <b>before auth</b>, so preflights and 401/403 responses still carry CORS headers</td></tr>
+      <tr><td>6</td><td><code>UseAuthentication</code></td><td>Builds <code>HttpContext.User</code> from the cookie or JWT</td></tr>
+      <tr><td>7</td><td><code>UseAuthorization</code></td><td>Needs both the User (6) and the endpoint's policies (4)</td></tr>
+      <tr><td>8</td><td><code>UseRateLimiter</code></td><td>After routing for endpoint policies; after auth if you partition per user or tenant</td></tr>
+      <tr><td>9</td><td>Output caching, response compression, session, your custom middleware</td><td>Need the user and endpoint; run close to the endpoint</td></tr>
+      <tr><td>10</td><td>Endpoints (<code>MapControllers</code>, <code>MapGet</code>)</td><td>Executes the selected endpoint</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="sim">
+    <h2>5. Break the order ▶</h2>
+    <p class="lead">Reorder the middleware with ↑ ↓ or load a known-bad preset. Then send a request and watch it travel down and back up. The table below the simulator shows <b>every</b> request's outcome for the current order, compared with the correct one.</p>
+    <div class="row">
+      <label>Preset: <select id="p-preset">
+        <option value="good">✅ Correct order</option>
+        <option value="authz">❌ UseAuthorization before UseAuthentication</option>
+        <option value="routing">❌ UseRouting after UseAuthorization</option>
+        <option value="cors">❌ UseCors after auth</option>
+        <option value="static">❌ UseStaticFiles after auth</option>
+        <option value="exc">❌ UseExceptionHandler not first</option>
+        <option value="rate">❌ UseRateLimiter before routing</option>
+      </select></label>
+      <label>Request: <select id="p-req"></select></label>
+      <button class="btn" id="p-run">▶ Send</button>
+      <button class="btn sec" id="p-step">Step</button>
+    </div>
+    <div class="pipe">
+      <div>
+        <div class="mws" id="p-mws"></div>
+        <pre class="live" id="p-code"></pre>
+      </div>
+      <div>
+        <div class="trace" id="p-trace"></div>
+        <div class="verdict" id="p-verdict">Choose a request and press Send.</div>
+      </div>
+    </div>
+    <h3>All requests with this order</h3>
+    <div class="tablewrap"><table class="mtx" id="p-mtx"></table></div>
+    <p class="note" style="color:var(--muted);font-size:.85rem">Setup assumed: <code>[Authorize]</code> on OrdersController, a FallbackPolicy requiring an authenticated user, a default CORS policy allowing the SPA's origin, and a per-user rate limit of 100 per minute on the orders endpoint.</p>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="custom">
+    <h2>6. Writing middleware properly</h2>
+    <div class="tabs" id="cm-tabs">
+      <button class="on" data-t="cm-conv">Convention-based</button>
+      <button data-t="cm-fact">IMiddleware (factory)</button>
+      <button data-t="cm-bad">Common mistakes</button>
+    </div>
+<pre class="hl" id="cm-conv">// Convention-based: created ONCE (effectively a singleton) when the pipeline is built
+public sealed class CorrelationIdMiddleware(RequestDelegate next, ILogger&lt;CorrelationIdMiddleware&gt; log)
+{
+    private const string Header = "X-Correlation-Id";
+
+    // Scoped services (DbContext, ITenantContext) go in InvokeAsync parameters, NOT the constructor
+    public async Task InvokeAsync(HttpContext ctx, ITenantContext tenant)
+    {
+        var id = ctx.Request.Headers.TryGetValue(Header, out var v) &amp;&amp; !StringValues.IsNullOrEmpty(v)
+            ? v.ToString()
+            : Activity.Current?.TraceId.ToString() ?? Guid.NewGuid().ToString("n");
+
+        // Headers can only be set before the body starts streaming → register a callback
+        ctx.Response.OnStarting(() =&gt; { ctx.Response.Headers[Header] = id; return Task.CompletedTask; });
+
+        using (log.BeginScope(new Dictionary&lt;string, object&gt; { ["CorrelationId"] = id, ["Tenant"] = tenant.Id }))
+        {
+            await next(ctx);
+        }
+    }
+}
+
+app.UseMiddleware&lt;CorrelationIdMiddleware&gt;();</pre>
+<pre class="hl" id="cm-fact" hidden>// IMiddleware: resolved from DI PER REQUEST, so constructor injection of scoped services is safe
+public sealed class AuditMiddleware(AppDbContext db, TimeProvider clock) : IMiddleware
+{
+    public async Task InvokeAsync(HttpContext ctx, RequestDelegate next)
+    {
+        await next(ctx);
+        if (ctx.Request.Method != HttpMethods.Get &amp;&amp; ctx.Response.StatusCode &lt; 400)
+        {
+            db.Audit.Add(new AuditEntry(ctx.User.Identity?.Name, ctx.Request.Path, clock.GetUtcNow()));
+            await db.SaveChangesAsync(ctx.RequestAborted);
+        }
+    }
+}
+
+builder.Services.AddScoped&lt;AuditMiddleware&gt;();   // must be registered (convention-based doesn't need this)
+app.UseMiddleware&lt;AuditMiddleware&gt;();</pre>
+<pre class="hl" id="cm-bad" hidden>// ❌ 1. Scoped service in a convention-middleware constructor → captive dependency.
+//      One DbContext shared by ALL requests and threads → "A second operation was started on this context"
+public class BadMiddleware(RequestDelegate next, AppDbContext db) { … }
+
+// ❌ 2. Modifying headers after the response started
+await next(ctx);
+ctx.Response.Headers["X-Elapsed"] = "12ms";      // InvalidOperationException: Headers are read-only,
+                                                 // response has already started → use OnStarting
+
+// ❌ 3. Writing a response AND calling next → corrupt or duplicated body
+await ctx.Response.WriteAsync("blocked");
+await next(ctx);                                 // short-circuit means: return without calling next
+
+// ❌ 4. Blocking on async → thread pool starvation under load
+var tenant = tenantService.ResolveAsync(ctx).Result;
+
+// ❌ 5. Reading the body without buffering → the endpoint gets an empty body
+var body = await new StreamReader(ctx.Request.Body).ReadToEndAsync();
+// ✅ ctx.Request.EnableBuffering(); read; ctx.Request.Body.Position = 0;  (watch memory for big uploads)
+
+// ❌ 6. Fire-and-forget using HttpContext after the request ends (HttpContext is POOLED and reused!)
+_ = Task.Run(() =&gt; Log(ctx.Request.Path));       // copy the values you need first</pre>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="routing">
+    <h2>7. Endpoint routing</h2>
+    <p class="lead">Routing is split in two: <code>UseRouting</code> <b>matches</b> a request to an endpoint and stores it on the HttpContext. The endpoint middleware at the end <b>executes</b> it. Everything in between can read the matched endpoint's metadata. That's what makes "middleware that knows about [Authorize]" possible.</p>
+<pre class="hl">// Minimal APIs: route groups share prefix + metadata
+var orders = app.MapGroup("/api/orders")
+    .RequireAuthorization("orders.read")
+    .RequireRateLimiting("per-user")
+    .WithTags("Orders");
+
+orders.MapGet("/{id:int}", async (int id, IOrderService svc, CancellationToken ct) =&gt;
+        await svc.GetAsync(id, ct) is { } o ? Results.Ok(o) : Results.NotFound())
+      .WithName("GetOrder")
+      .AddEndpointFilter&lt;ValidationFilter&gt;();     // endpoint filters ≈ action filters for minimal APIs
+
+// Controllers: attribute routing
+[ApiController, Route("api/[controller]"), Authorize(Policy = "orders.read")]
+public class OrdersController(IOrderService svc) : ControllerBase
+{
+    [HttpGet("{id:int}")] public async Task&lt;ActionResult&lt;OrderDto&gt;&gt; Get(int id, CancellationToken ct) =&gt; …
+}
+
+// Reading the selected endpoint in your own middleware (after UseRouting)
+app.Use(async (ctx, next) =&gt;
+{
+    var ep = ctx.GetEndpoint();
+    if (ep?.Metadata.GetMetadata&lt;RequiresTenantAttribute&gt;() is not null &amp;&amp; !ctx.Request.Headers.ContainsKey("X-Tenant"))
+    { ctx.Response.StatusCode = 400; return; }
+    await next(ctx);
+});</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Topic</th><th>Key points</th></tr>
+      <tr><td>Route constraints</td><td><code>{id:int}</code>, <code>{slug:regex(...)}</code>. Use them for <b>disambiguation</b>, not validation; a failed constraint gives a 404, not a 400.</td></tr>
+      <tr><td>Ambiguity</td><td>Two endpoints matching equally → <code>AmbiguousMatchException</code> (500). Routing prefers literal segments over parameters.</td></tr>
+      <tr><td>Link generation</td><td><code>LinkGenerator</code> / <code>CreatedAtRoute("GetOrder", ...)</code> builds URLs from route names, so they never go stale.</td></tr>
+      <tr><td>Controllers vs minimal APIs</td><td>Minimal APIs: less ceremony, faster startup, AOT-friendly, endpoint filters. Controllers: the full filter pipeline, conventions, model-binding extensibility. Both sit on the same routing system.</td></tr>
+      <tr><td>Short-circuit (.NET 8)</td><td><code>.ShortCircuit()</code> on an endpoint runs it straight after routing, skipping the rest of the middleware. Useful for <code>robots.txt</code> and health checks.</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="filters">
+    <h2>8. MVC filters vs middleware</h2>
+    <p class="lead">Inside the endpoint, controllers run a <b>second pipeline</b>: filters. They know about MVC concepts (the action, its arguments, ModelState, the IActionResult) that middleware never sees.</p>
+    <figure class="fig">
+      <svg viewBox="0 0 760 170" width="100%" role="img" aria-label="MVC filter pipeline: authorization, resource, model binding, action filters, action, result filters, result execution; exception filters cover action-related stages">
+        <defs><marker id="f1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>
+        <g font-size="10.5" text-anchor="middle">
+          <rect x="0" y="30" width="90" height="46" rx="8" fill="#fee2e2" stroke="#dc2626"/><text x="45" y="50" style="fill:#1e293b" font-weight="700">Authorization</text><text x="45" y="65" font-size="9" style="fill:#475569">filters</text>
+          <rect x="105" y="30" width="90" height="46" rx="8" fill="#fef3c7" stroke="#d97706"/><text x="150" y="50" style="fill:#1e293b" font-weight="700">Resource</text><text x="150" y="65" font-size="9" style="fill:#475569">cache, short-circuit</text>
+          <rect x="210" y="30" width="90" height="46" rx="8" fill="#e0f2fe" stroke="#0284c7"/><text x="255" y="50" style="fill:#1e293b" font-weight="700">Model binding</text><text x="255" y="65" font-size="9" style="fill:#475569">+ validation</text>
+          <rect x="315" y="30" width="90" height="46" rx="8" fill="#f3e8ff" stroke="#9333ea"/><text x="360" y="50" style="fill:#1e293b" font-weight="700">Action filter</text><text x="360" y="65" font-size="9" style="fill:#475569">before / after</text>
+          <rect x="420" y="30" width="80" height="46" rx="8" fill="#16a34a"/><text x="460" y="57" style="fill:#fff" font-weight="700">Action</text>
+          <rect x="515" y="30" width="100" height="46" rx="8" fill="#fce7f3" stroke="#db2777"/><text x="565" y="50" style="fill:#1e293b" font-weight="700">Result filter</text><text x="565" y="65" font-size="9" style="fill:#475569">before / after</text>
+          <rect x="630" y="30" width="120" height="46" rx="8" fill="#e2e8f0" stroke="#94a3b8"/><text x="690" y="50" style="fill:#1e293b" font-weight="700">Result execution</text><text x="690" y="65" font-size="9" style="fill:#475569">JSON serialized</text>
+        </g>
+        <g stroke="#64748b" stroke-width="1.5" marker-end="url(#f1)"><path d="M90 53 H103"/><path d="M195 53 H208"/><path d="M300 53 H313"/><path d="M405 53 H418"/><path d="M500 53 H513"/><path d="M615 53 H628"/></g>
+        <path d="M210 92 H500" stroke="#dc2626" stroke-width="3"/><text x="355" y="110" text-anchor="middle" font-size="10.5" style="fill:#dc2626">Exception filters catch exceptions thrown here (binding → action filters → action)</text>
+        <path d="M515 92 H750" stroke="#94a3b8" stroke-width="3" stroke-dasharray="5 4"/><text x="632" y="110" text-anchor="middle" font-size="10.5" style="fill:#64748b">…but NOT here → use middleware</text>
+        <text x="0" y="150" font-size="11" style="fill:#64748b">[ApiController] adds an automatic 400 ValidationProblemDetails when ModelState is invalid, before your action runs.</text>
+      </svg>
+    </figure>
+    <div class="tablewrap"><table>
+      <tr><th>Need</th><th>Use</th><th>Why</th></tr>
+      <tr><td>Correlation id, request logging, security headers, tenant resolution</td><td><b>Middleware</b></td><td>Applies to every request, including static files, health checks and minimal APIs</td></tr>
+      <tr><td>Global exception → ProblemDetails</td><td><b>Middleware</b> (<code>UseExceptionHandler</code> + <code>IExceptionHandler</code>)</td><td>Catches failures in other middleware and in serialization; exception filters miss these</td></tr>
+      <tr><td>Validate arguments, inspect ModelState, transform the action's result</td><td><b>Action / endpoint filter</b></td><td>Needs the bound arguments and action context</td></tr>
+      <tr><td>Per-controller cross-cutting (audit of specific actions)</td><td><b>Filter as attribute</b>, e.g. <code>[ServiceFilter(typeof(AuditFilter))]</code></td><td>Opt-in per endpoint, with DI</td></tr>
+      <tr><td>Cache or short-circuit before model binding</td><td><b>Resource filter</b></td><td>Runs before binding, so it skips the deserialization cost</td></tr>
+    </table></div>
+<pre class="hl">public sealed class TimingActionFilter(ILogger&lt;TimingActionFilter&gt; log) : IAsyncActionFilter
+{
+    public async Task OnActionExecutionAsync(ActionExecutingContext ctx, ActionExecutionDelegate next)
+    {
+        if (ctx.ActionArguments.TryGetValue("id", out var id) &amp;&amp; id is int i &amp;&amp; i &lt;= 0)
+        { ctx.Result = new BadRequestObjectResult("id must be positive"); return; }   // short-circuit
+
+        var sw = Stopwatch.StartNew();
+        var executed = await next();                                                   // runs the action
+        log.LogInformation("{Action} took {Ms} ms (exception: {Ex})",
+            ctx.ActionDescriptor.DisplayName, sw.ElapsedMilliseconds, executed.Exception?.GetType().Name);
+    }
+}
+builder.Services.AddControllers(o =&gt; o.Filters.Add&lt;TimingActionFilter&gt;());   // global; order via IOrderedFilter</pre>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="errors">
+    <h2>9. Global exception handling &amp; ProblemDetails</h2>
+<pre class="hl">builder.Services.AddProblemDetails(o =&gt; o.CustomizeProblemDetails = c =&gt;
+    c.ProblemDetails.Extensions["traceId"] = Activity.Current?.Id ?? c.HttpContext.TraceIdentifier);
+builder.Services.AddExceptionHandler&lt;DomainExceptionHandler&gt;();   // .NET 8+: chain of IExceptionHandler
+
+var app = builder.Build();
+app.UseExceptionHandler();      // FIRST; uses the registered IExceptionHandlers + ProblemDetails
+app.UseStatusCodePages();       // turns empty 404/405 responses into ProblemDetails too
+
+public sealed class DomainExceptionHandler(ILogger&lt;DomainExceptionHandler&gt; log, IProblemDetailsService pds) : IExceptionHandler
+{
+    public async ValueTask&lt;bool&gt; TryHandleAsync(HttpContext ctx, Exception ex, CancellationToken ct)
+    {
+        var (status, title) = ex switch
+        {
+            ValidationException  =&gt; (StatusCodes.Status400BadRequest, "Validation failed"),
+            NotFoundException    =&gt; (StatusCodes.Status404NotFound, "Not found"),
+            ConcurrencyException =&gt; (StatusCodes.Status409Conflict, "Conflict"),
+            OperationCanceledException when ctx.RequestAborted.IsCancellationRequested =&gt; (499, "Client closed request"),
+            _                    =&gt; (StatusCodes.Status500InternalServerError, "An unexpected error occurred")
+        };
+        if (status &gt;= 500) log.LogError(ex, "Unhandled exception"); else log.LogWarning("{Title}: {Message}", title, ex.Message);
+
+        ctx.Response.StatusCode = status;
+        return await pds.TryWriteAsync(new ProblemDetailsContext
+        {
+            HttpContext = ctx,
+            Exception = ex,
+            ProblemDetails = { Status = status, Title = title }   // never put ex.Message of a 500 into the response
+        });
+    }
+}</pre>
+    <div class="callout warn"><b>Gotchas:</b>
+      <ul>
+        <li>If the response has <b>already started</b> (streaming a large JSON array), the handler can't change the status. The connection is aborted instead, and the client sees a truncated body.</li>
+        <li>The handler <b>clears the response</b> before writing the error, including headers set by earlier middleware. Set headers you must keep (correlation id) through <code>OnStarting</code>.</li>
+        <li>Don't use exceptions for control flow on hot paths: throwing costs microseconds and allocations. Prefer result types for expected failures such as validation and not-found.</li>
+      </ul></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="context">
+    <h2>10. HttpContext &amp; the request DI scope</h2>
+    <div class="two">
+      <ul>
+        <li>For every request, ASP.NET Core creates an <b>HttpContext</b> and a <b>DI scope</b> (<code>HttpContext.RequestServices</code>). Scoped services (DbContext, unit of work, tenant context) live exactly as long as the request and are disposed at the end.</li>
+        <li><b>HttpContext is not thread-safe</b>, and it's <b>pooled</b>: after the request ends, the same object may serve another request. Never use it from background work. Copy the values you need first.</li>
+        <li><code>IHttpContextAccessor</code> uses AsyncLocal. It's convenient in deep layers but hides a dependency on the web layer. Prefer passing what you need explicitly (user id, tenant).</li>
+        <li><code>HttpContext.RequestAborted</code> fires when the client disconnects. Pass it down to EF and HttpClient so you stop wasting work.</li>
+        <li>Background work started from a request needs <b>its own scope</b>: <code>IServiceScopeFactory.CreateAsyncScope()</code>. Better still, hand it to a queue and a BackgroundService.</li>
+      </ul>
+<pre class="hl">// ❌ request-scoped DbContext used after the request ended
+app.MapPost("/import", (AppDbContext db, ImportDto dto) =&gt;
+{
+    _ = Task.Run(() =&gt; db.ImportAsync(dto));        // ObjectDisposedException, sometimes
+    return Results.Accepted();
+});
+
+// ✅ queue it; the worker creates its own scope
+app.MapPost("/import", async (ImportDto dto, Channel&lt;ImportDto&gt; queue) =&gt;
+{
+    await queue.Writer.WriteAsync(dto);
+    return Results.Accepted();
+});</pre>
+    </div>
+    <div class="tablewrap"><table>
+      <tr><th>Lifetime</th><th>Instance per</th><th>Trap</th></tr>
+      <tr><td>Singleton</td><td>App</td><td>Must be thread-safe; never inject scoped services into it (captive dependency). <code>ValidateScopes</code> catches this in Development.</td></tr>
+      <tr><td>Scoped</td><td>Request (or manual scope)</td><td>Resolving one from the root provider makes it effectively a singleton</td></tr>
+      <tr><td>Transient</td><td>Every resolve</td><td>Disposable transients are tracked until the scope ends, which looks like a memory leak if they're resolved from the root</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="kestrel">
+    <h2>11. Kestrel, reverse proxies &amp; running on AKS</h2>
+<pre class="hl">// Behind an ingress / App Gateway / Front Door that terminates TLS
+builder.Services.Configure&lt;ForwardedHeadersOptions&gt;(o =&gt;
+{
+    o.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    o.KnownNetworks.Clear(); o.KnownProxies.Clear();   // or add the ingress subnet. Only trust what you know!
+});
+// (or set ASPNETCORE_FORWARDEDHEADERS_ENABLED=true)
+
+builder.WebHost.ConfigureKestrel(k =&gt;
+{
+    k.Limits.MaxRequestBodySize = 10 * 1024 * 1024;      // default ≈ 28.6 MB; [RequestSizeLimit] per endpoint
+    k.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(15);
+    k.Limits.KeepAliveTimeout = TimeSpan.FromSeconds(130); // default; must EXCEED the proxy's upstream idle timeout so
+                                                           // the proxy closes idle connections first (else sporadic 502s)
+});
+builder.Services.AddRequestTimeouts(o =&gt; o.DefaultPolicy = new RequestTimeoutPolicy { Timeout = TimeSpan.FromSeconds(30) });
+
+var app = builder.Build();
+app.UseForwardedHeaders();     // BEFORE everything that reads Scheme / RemoteIpAddress
+app.UseExceptionHandler();
+app.UseRequestTimeouts();      // signals HttpContext.RequestAborted; your code must honour the token</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Concern</th><th>Guidance</th></tr>
+      <tr><td>Threading</td><td>Kestrel is fully async; each request runs on thread-pool threads. Sync-over-async (<code>.Result</code>, <code>.Wait()</code>) under load leads to <b>thread pool starvation</b>, where all endpoints slow down together. See <a href="../01-dotnet-csharp/async-await.html">async/await</a>.</td></tr>
+      <tr><td>Synchronous IO</td><td>Disabled by default (<code>AllowSynchronousIO = false</code>). An <code>InvalidOperationException</code> about synchronous operations usually comes from an old serializer or a <code>StreamReader.ReadToEnd()</code> on the body.</td></tr>
+      <tr><td>Graceful shutdown</td><td>SIGTERM → stop accepting → in-flight requests drain (<code>HostOptions.ShutdownTimeout</code>, default 30 s), versus the pod's <code>terminationGracePeriodSeconds</code>. Add a preStop sleep for endpoint removal. See <a href="../04-azure-cloud/zero-downtime-deployments.html">zero-downtime deployments</a>.</td></tr>
+      <tr><td>Health checks</td><td>Map <code>/healthz/live</code> (process only) and <code>/healthz/ready</code> (dependencies) <b>with AllowAnonymous</b> and <b>outside</b> heavy middleware. See <a href="../04-azure-cloud/aks-troubleshooting.html">AKS troubleshooting</a>.</td></tr>
+      <tr><td>Observability</td><td>OpenTelemetry ASP.NET Core instrumentation turns the hosting layer's Activity into a server span. Use <code>http.server.request.duration</code> for latency by route and status.</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="incidents">
+    <h2>12. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>Every API call returns 401 after a "tidy-up" of Program.cs</td><td><code>UseAuthorization()</code> moved above <code>UseAuthentication()</code>: the user is always anonymous at authorization time</td><td>Restore the order; add an integration test that calls one protected endpoint with a token</td></tr>
+      <tr><td>500: "Endpoint … contains authorization metadata, but a middleware was not found that supports authorization"</td><td>Explicit <code>UseRouting()</code> placed after <code>UseAuthorization()</code>, or UseAuthorization missing</td><td>UseRouting → UseAuthentication → UseAuthorization</td></tr>
+      <tr><td>The SPA shows "CORS error" while API logs show 401s</td><td><code>UseCors</code> after auth: 401 responses carry no <code>Access-Control-Allow-Origin</code>, so the browser hides the status and token refresh never triggers</td><td>UseCors before UseAuthentication</td></tr>
+      <tr><td>Login works locally, but on AKS the OAuth <code>redirect_uri</code> is http://… and gets rejected; or an infinite redirect loop</td><td>TLS terminated at the ingress; the app sees <code>http</code></td><td><code>UseForwardedHeaders</code> first, with trusted proxies configured</td></tr>
+      <tr><td>Pods restarted in a loop after enabling a FallbackPolicy</td><td>Liveness probe on <code>/healthz</code> now returns 401</td><td><code>.AllowAnonymous()</code> on health endpoints</td></tr>
+      <tr><td>Random "Headers are read-only, response has already started"</td><td>Timing middleware sets a header after <code>await next()</code>; it only fails on large or streamed responses</td><td><code>Response.OnStarting</code></td></tr>
+      <tr><td>p99 latency jumps from 80 ms to 20 s at peak, CPU low</td><td>Tenant-resolution middleware calls <code>.Result</code> on an async cache lookup → thread pool starvation</td><td>Make it async; watch the <code>threadpool-queue-length</code> counter</td></tr>
+      <tr><td>Memory spikes and LOH growth on upload endpoints</td><td>Request-logging middleware calls <code>EnableBuffering()</code> and reads every body, including 50 MB files</td><td>Log bodies only for small JSON requests; skip multipart</td></tr>
+      <tr><td>Rare ObjectDisposedException and data from <i>another user's</i> request in logs</td><td>Fire-and-forget task captured <code>HttpContext</code>, which was pooled and reused</td><td>Copy values; use a queue and a worker with its own scope</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="qa">
+    <h2>13. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>Walk me through what happens when a request hits an ASP.NET Core app.</summary>Kestrel accepts the connection, parses HTTP and builds a feature collection. The hosting layer creates the HttpContext, starts an Activity for tracing and a logging scope, and invokes the middleware pipeline, a chain of RequestDelegates composed once at startup. Middleware runs in registration order: exception handling, HTTPS, static files, routing (selects the endpoint and its metadata), CORS, authentication (sets User), authorization (evaluates the endpoint's policies), then rate limiting and custom middleware. The endpoint executes: for controllers, the filter pipeline and model binding, then the action and result execution. The response flows back through the middleware in reverse, and the request DI scope is disposed.</details>
+    <details><summary>Why does middleware order matter? Give concrete examples.</summary>Each middleware only sees what earlier ones produced, and it only wraps what comes after it. UseAuthorization before UseAuthentication means the user is always anonymous, so every call gets a 401. UseAuthorization before UseRouting means endpoint policies aren't visible, which throws an InvalidOperationException. UseCors after auth means 401 responses lack CORS headers and the browser reports a CORS error. UseExceptionHandler not first means exceptions in earlier middleware aren't converted to ProblemDetails. UseStaticFiles after auth means a fallback policy blocks CSS on the login page.</details>
+    <details><summary>Middleware vs filters: when do you use which?</summary>Middleware runs for every request, knows only HttpContext (plus endpoint metadata after routing), and suits cross-cutting HTTP concerns: correlation ids, logging, security headers, exception handling. Filters run only for MVC actions (endpoint filters for minimal APIs) and see MVC context: action arguments, ModelState, the IActionResult. Use them for argument validation, per-action auditing, and result shaping. Exception filters don't catch errors from middleware or from result execution, so global error handling belongs in middleware.</details>
+    <details><summary>Use vs Run vs Map?</summary>Use adds middleware that can call next or short-circuit. Run adds terminal middleware. Map/MapWhen branch the pipeline by path or predicate into a separate sub-pipeline; UseWhen branches but rejoins. MapGet, MapControllers and similar aren't middleware: they register endpoints in the routing table.</details>
+    <details><summary>Convention-based middleware vs IMiddleware?</summary>Convention-based middleware is constructed once when the pipeline is built, so it's effectively a singleton. Inject only singletons into its constructor, and put scoped services in InvokeAsync parameters. IMiddleware is resolved from DI per request (it must be registered), so constructor injection of scoped services is safe and the type is strongly typed.</details>
+    <details><summary>How do you implement global exception handling in .NET 8?</summary>AddProblemDetails plus AddExceptionHandler with one or more IExceptionHandler implementations, and app.UseExceptionHandler() as the first middleware. Map exception types to status codes, log 5xx as errors, return RFC 7807 ProblemDetails with a traceId, and never leak exception messages for 500s. Add UseStatusCodePages for empty 404/405 responses. Remember that once the response has started, the status can't be changed.</details>
+    <details><summary>What is endpoint routing and why was it introduced?</summary>It separates matching (UseRouting) from execution (the endpoint middleware), so middleware in between can read the selected endpoint's metadata: authorization policies, CORS policies, rate-limit policies, custom attributes. One routing system serves controllers, Razor Pages, minimal APIs, gRPC, SignalR and health checks, and link generation works consistently.</details>
+    <details><summary>Your API on AKS generates http:// links and OAuth fails. Why?</summary>TLS terminates at the ingress, so Kestrel receives plain HTTP and Request.Scheme is http. Add UseForwardedHeaders as the very first middleware, configured for X-Forwarded-Proto and X-Forwarded-For, and trust only the known proxy network. Otherwise anyone can spoof their IP or scheme.</details>
+    <details><summary>Why is using HttpContext in a background task dangerous?</summary>HttpContext isn't thread-safe and is pooled: after the request completes it can be reset and reused for another request. A background task touching it can throw ObjectDisposedException or, worse, read another user's data. Scoped services from that request are disposed too. Copy the needed values, then queue the work to a BackgroundService that creates its own DI scope.</details>
+    <details><summary>How would you add per-user rate limiting, and where does it go in the pipeline?</summary>AddRateLimiter with a partitioned limiter keyed by user id (falling back to IP for anonymous users), attached to endpoints with RequireRateLimiting or [EnableRateLimiting]. Place UseRateLimiter after UseRouting so endpoint policies are visible, and after UseAuthentication so the user is known; otherwise every caller shares the "anonymous" partition. Return 429 with Retry-After. For multiple instances, the built-in limiter is per pod, so a global limit needs APIM, the gateway or a Redis-backed limiter.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · ASP.NET Core · Request pipeline</footer>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= pipeline order simulator ================= */
+  const MW = {
+    exc:     'UseExceptionHandler()',
+    static:  'UseStaticFiles()',
+    routing: 'UseRouting()',
+    cors:    'UseCors()',
+    authn:   'UseAuthentication()',
+    authz:   'UseAuthorization()',
+    rate:    'UseRateLimiter()'
+  };
+  const PRESETS = {
+    good:    ['exc', 'static', 'routing', 'cors', 'authn', 'authz', 'rate'],
+    authz:   ['exc', 'static', 'routing', 'cors', 'authz', 'authn', 'rate'],
+    routing: ['exc', 'static', 'cors', 'authn', 'authz', 'routing', 'rate'],
+    cors:    ['exc', 'static', 'routing', 'authn', 'authz', 'cors', 'rate'],
+    static:  ['exc', 'routing', 'cors', 'authn', 'authz', 'static', 'rate'],
+    exc:     ['static', 'routing', 'cors', 'authn', 'exc', 'authz', 'rate'],
+    rate:    ['exc', 'static', 'rate', 'routing', 'cors', 'authn', 'authz']
+  };
+  const REQS = {
+    ok:    { label: 'GET /api/orders · valid JWT', token: 'valid' },
+    anon:  { label: 'GET /api/orders · no token', token: null },
+    css:   { label: 'GET /css/site.css · anonymous (login page)', token: null, isStatic: true },
+    boom:  { label: 'GET /api/orders/42 · valid JWT · controller throws', token: 'valid', boom: true },
+    idp:   { label: 'GET /api/orders · valid JWT · identity provider metadata unreachable', token: 'valid', idpDown: true },
+    spa:   { label: 'GET /api/orders · from SPA (other origin) · expired JWT', token: 'expired', origin: true },
+    pre:   { label: 'OPTIONS /api/orders · CORS preflight from SPA', token: null, origin: true, preflight: true },
+    flood: { label: 'GET /api/orders · valid JWT · 101st request this minute', token: 'valid', flood: true }
+  };
+
+  function simulate(order, req) {
+    const chain = [...order, 'endpoint'];
+    const st = { routed: false, endpoint: null, user: null, cors: false, authzInvoked: false };
+    const steps = [];
+    let stopAt = -1, thrown = null, result = null;
+
+    const run = (m) => {
+      switch (m) {
+        case 'exc': return { note: 'wraps everything after it in try/catch' };
+        case 'static':
+          return req.isStatic ? { stop: 200, note: 'file found in wwwroot → served, pipeline short-circuited', outcome: '200 file' }
+                              : { note: 'not a static file → next()' };
+        case 'routing':
+          st.routed = true; st.endpoint = req.isStatic ? null : 'OrdersController.Get [Authorize]';
+          return { note: st.endpoint ? 'matched endpoint ' + st.endpoint : 'no endpoint matches /css/site.css' };
+        case 'cors':
+          if (!req.origin) return { note: 'no Origin header → nothing to do' };
+          st.cors = true;
+          if (req.preflight) return { stop: 204, note: 'preflight answered with Access-Control-Allow-* headers', outcome: '204 preflight OK' };
+          return { note: 'adds Access-Control-Allow-Origin to the response' + (st.routed ? '' : ' (endpoint [EnableCors] policies invisible: no endpoint yet)') };
+        case 'authn':
+          if (req.token && req.idpDown) return { throw: 'IDX20803: Unable to obtain configuration from …/.well-known/openid-configuration' };
+          if (req.token === 'valid') { st.user = 'alice'; return { note: 'JWT validated → HttpContext.User = alice' }; }
+          if (req.token === 'expired') return { note: 'JWT expired → User stays anonymous (challenge comes later)' };
+          return { note: 'no credentials → User is anonymous' };
+        case 'authz':
+          if (st.routed && st.endpoint) {
+            st.authzInvoked = true;
+            return st.user ? { note: '[Authorize] policy satisfied for ' + st.user }
+                           : { stop: 401, note: '[Authorize] on endpoint, User anonymous → 401 challenge', outcome: '401' };
+          }
+          if (!st.user) return { stop: 401, note: (st.routed ? 'no endpoint' : 'no endpoint selected yet') + ' → FallbackPolicy (authenticated user) → anonymous → 401', outcome: '401' };
+          return { note: 'no endpoint selected yet → only FallbackPolicy checked (passes); endpoint policies NOT evaluated' };
+        case 'rate':
+          if (!st.routed) return { note: 'no endpoint yet → endpoint policy "per-user" not applied, request passes' };
+          if (req.flood) return { stop: 429, note: 'partition ' + (st.user || 'anonymous') + ': 101/100 → 429 Too Many Requests', outcome: '429' };
+          return { note: 'partition ' + (st.user ? 'user ' + st.user : '"anonymous", shared by ALL anonymous callers') + ': within limit' };
+        case 'endpoint':
+          if (!st.endpoint) return { stop: 404, note: 'no endpoint matched → 404', outcome: '404' };
+          if (!st.authzInvoked) return { throw: 'InvalidOperationException: Endpoint OrdersController.Get contains authorization metadata, but a middleware was not found that supports authorization' };
+          if (req.boom) return { throw: 'NullReferenceException in OrdersController.Get' };
+          if (req.preflight) return { stop: 405, note: 'OPTIONS reached the controller → 405', outcome: '405' };
+          return { stop: 200, note: 'controller returned 3 orders (JSON)', outcome: '200 JSON' };
+      }
+    };
+
+    for (let i = 0; i < chain.length; i++) {
+      const r = run(chain[i]);
+      if (r.throw) { steps.push({ i, k: 'throw', t: '💥 ' + r.throw }); thrown = r.throw; stopAt = i; break; }
+      if (r.stop) { steps.push({ i, k: 'stop', t: '■ ' + r.note }); result = { status: r.stop, outcome: r.outcome }; stopAt = i; break; }
+      steps.push({ i, k: 'in', t: '↓ ' + r.note });
+    }
+    for (let j = stopAt - 1; j >= 0; j--) {
+      if (thrown && chain[j] === 'exc') {
+        steps.push({ i: j, k: 'catch', t: '✔ caught → logged → 500 ProblemDetails { title, status, traceId }' });
+        thrown = null; result = { status: 500, outcome: '500 ProblemDetails' };
+      } else steps.push({ i: j, k: 'out', t: '↑ ' + (thrown ? 'exception propagates' : 'response passes back out') });
+    }
+    if (thrown) result = { status: 500, outcome: '500 unhandled (empty body, Kestrel logs it)' };
+    let browser = '';
+    if (req.origin) {
+      if (st.cors) browser = 'Browser: CORS headers present → JS sees ' + result.status;
+      else { browser = 'Browser: no Access-Control-Allow-Origin → "CORS error", JS sees status 0'; result.outcome = 'CORS error (real ' + result.status + ')'; }
+    }
+    return { chain, steps, result, browser };
+  }
+
+  let order = PRESETS.good.slice(), frames = [], fi = 0, timer = null;
+  const EXPECTED = {};
+  Object.keys(REQS).forEach(k => EXPECTED[k] = simulate(PRESETS.good, REQS[k]).result.outcome);
+
+  Object.entries(REQS).forEach(([k, r]) => { const o = document.createElement('option'); o.value = k; o.textContent = r.label; $('p-req').appendChild(o); });
+
+  function renderList(active) {
+    const box = $('p-mws');
+    const chain = [...order, 'endpoint'];
+    box.innerHTML = chain.map((m, i) => {
+      const fixed = m === 'endpoint';
+      const cls = 'mw' + (fixed ? ' fixed' : '') + (active && active.i === i ? ' ' + active.k : '');
+      const tag = active && active.i === i ? { in: '↓ in', out: '↑ out', stop: '■ responds', throw: '💥 throws', catch: '✔ catches' }[active.k] : '';
+      return '<div class="' + cls + '"><span class="nm">' + (i + 1) + '. ' + (fixed ? 'MapControllers() endpoint' : MW[m]) + '</span>' +
+        '<span class="tag">' + tag + '</span>' +
+        (fixed ? '' : '<button data-up="' + i + '"' + (i === 0 ? ' disabled' : '') + '>↑</button><button data-dn="' + i + '"' + (i === order.length - 1 ? ' disabled' : '') + '>↓</button>') + '</div>';
+    }).join('');
+    box.querySelectorAll('button').forEach(b => b.onclick = () => {
+      const i = +(b.dataset.up ?? b.dataset.dn), j = b.dataset.up !== undefined ? i - 1 : i + 1;
+      [order[i], order[j]] = [order[j], order[i]];
+      $('p-preset').value = Object.keys(PRESETS).find(k => PRESETS[k].join() === order.join()) || '';
+      refresh();
+    });
+  }
+  function renderCode() {
+    $('p-code').textContent = 'var app = builder.Build();\n' + order.map(m => 'app.' + MW[m] + ';').join('\n') + '\napp.MapControllers();\napp.Run();';
+  }
+  function renderMatrix() {
+    let html = '<tr><th>Request</th><th>Correct order</th><th>Your order</th><th></th></tr>';
+    Object.entries(REQS).forEach(([k, r]) => {
+      const got = simulate(order, r).result.outcome, ok = got === EXPECTED[k];
+      html += '<tr><td>' + r.label + '</td><td>' + EXPECTED[k] + '</td><td class="' + (ok ? 'y' : 'n') + '">' + got + '</td><td>' + (ok ? '✅' : '❌') + '</td></tr>';
+    });
+    $('p-mtx').innerHTML = html;
+  }
+  function prepare() {
+    clearInterval(timer); timer = null; fi = 0;
+    const sim = simulate(order, REQS[$('p-req').value]);
+    frames = sim.steps; frames.sim = sim;
+    $('p-trace').innerHTML = ''; $('p-verdict').className = 'verdict'; $('p-verdict').textContent = 'Press Send or Step.';
+    renderList(null);
+  }
+  function refresh() { renderCode(); renderMatrix(); prepare(); }
+  function step() {
+    if (fi >= frames.length) { clearInterval(timer); timer = null; return false; }
+    const f = frames[fi++];
+    renderList(f);
+    const d = document.createElement('div'); d.className = f.k;
+    d.textContent = '[' + (f.i < order.length ? MW[order[f.i]] : 'endpoint') + '] ' + f.t;
+    $('p-trace').appendChild(d); $('p-trace').scrollTop = $('p-trace').scrollHeight;
+    if (fi === frames.length) {
+      const { result, browser } = frames.sim;
+      const r = document.createElement('div'); r.className = 'res';
+      r.textContent = '⇒ ' + result.outcome + (browser ? '   |   ' + browser : '');
+      $('p-trace').appendChild(r);
+      const k = $('p-req').value, ok = result.outcome === EXPECTED[k];
+      $('p-verdict').className = 'verdict ' + (ok ? 'good' : 'bad');
+      $('p-verdict').textContent = ok ? '✅ Same outcome as the correct order: ' + result.outcome
+                                      : '❌ Got "' + result.outcome + '", expected "' + EXPECTED[k] + '"';
+    }
+    return true;
+  }
+  $('p-preset').onchange = () => { if (PRESETS[$('p-preset').value]) order = PRESETS[$('p-preset').value].slice(); refresh(); };
+  $('p-req').onchange = prepare;
+  $('p-run').onclick = () => { prepare(); step(); timer = setInterval(() => { if (!step()) clearInterval(timer); }, 900); };
+  $('p-step').onclick = () => { clearInterval(timer); timer = null; if (fi >= frames.length) prepare(); step(); };
+  refresh();
+
+  /* ================= code tabs ================= */
+  document.querySelectorAll('#cm-tabs button').forEach(b => b.onclick = () => {
+    document.querySelectorAll('#cm-tabs button').forEach(x => {
+      x.classList.toggle('on', x === b);
+      $(x.dataset.t).hidden = x !== b;
+    });
+  });
+
+  window.__pipelineSim = { simulate, PRESETS, REQS, EXPECTED };
+})();
+</script>
+</body>
+</html>

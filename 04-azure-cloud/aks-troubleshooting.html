@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AKS Production Troubleshooting</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #326ce5; --c-soft: #e0e9fc; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #172554; } }
+  .hop { cursor: pointer; }
+  .hop:hover rect { stroke-width: 3; }
+  #hop-info { min-height: 5.5em; }
+  .answer ul { margin: 4px 0 8px; }
+</style>
+</head>
+<body style="--accent:#326ce5">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🩺 AKS production troubleshooting</h1>
+    <p>From symptom to root cause: pod statuses, exit codes, networking and DNS, 502s, CPU throttling, nodes, identity, and the commands and KQL you actually use</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#path">1. Where can it break? 🗺</a>
+    <a href="#triage">2. First 5 minutes</a>
+    <a href="#tree">3. Symptom → diagnosis 🧭</a>
+    <a href="#status">4. Pod status reference</a>
+    <a href="#exit">5. Exit codes</a>
+    <a href="#probes">6. Probes done right</a>
+    <a href="#network">7. Networking &amp; DNS</a>
+    <a href="#perf">8. Slow but not broken</a>
+    <a href="#nodes">9. Node &amp; upgrade issues</a>
+    <a href="#identity">10. Identity &amp; secrets</a>
+    <a href="#incident">11. Incident walkthrough ▶</a>
+    <a href="#kql">12. Observability &amp; KQL</a>
+    <a href="#prevent">13. Prevention checklist</a>
+    <a href="#qa">14. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="path">
+    <h2>1. Where can it break? The request path 🗺</h2>
+    <p class="lead">Most AKS incidents become simple once you place them on this path. <b>Click any hop</b> to see what typically fails there and how to check it.</p>
+    <figure class="fig">
+      <svg viewBox="0 0 720 230" width="100%" role="img" aria-label="Request path: client, DNS, Front Door or Application Gateway, ingress controller, Service, pod, dependencies; each hop is clickable">
+        <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>
+        <g font-size="11.5" text-anchor="middle">
+          <g class="hop" data-hop="client"><rect x="0" y="40" width="80" height="50" rx="8" fill="#e2e8f0" stroke="#94a3b8"/><text x="40" y="62" font-weight="700" style="fill:#1e293b">Client</text><text x="40" y="78" font-size="10" style="fill:#475569">browser / app</text></g>
+          <g class="hop" data-hop="edge"><rect x="100" y="40" width="105" height="50" rx="8" fill="#fef3c7" stroke="#d97706"/><text x="152" y="62" font-weight="700" style="fill:#1e293b">Front Door</text><text x="152" y="78" font-size="10" style="fill:#475569">/ App Gateway / LB</text></g>
+          <g class="hop" data-hop="ingress"><rect x="225" y="40" width="100" height="50" rx="8" fill="#ede9fe" stroke="#7c3aed"/><text x="275" y="62" font-weight="700" style="fill:#1e293b">Ingress</text><text x="275" y="78" font-size="10" style="fill:#475569">NGINX / AGIC</text></g>
+          <g class="hop" data-hop="service"><rect x="345" y="40" width="95" height="50" rx="8" fill="#e0e9fc" stroke="#326ce5"/><text x="392" y="62" font-weight="700" style="fill:#1e293b">Service</text><text x="392" y="78" font-size="10" style="fill:#475569">+ EndpointSlices</text></g>
+          <g class="hop" data-hop="pod"><rect x="460" y="25" width="115" height="80" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="517" y="50" font-weight="700" style="fill:#1e293b">Pod</text><text x="517" y="67" font-size="10" style="fill:#475569">container · probes</text><text x="517" y="82" font-size="10" style="fill:#475569">limits · config</text></g>
+          <g class="hop" data-hop="deps"><rect x="595" y="40" width="120" height="50" rx="8" fill="#fee2e2" stroke="#dc2626"/><text x="655" y="62" font-weight="700" style="fill:#1e293b">Dependencies</text><text x="655" y="78" font-size="10" style="fill:#475569">SQL · KV · APIs</text></g>
+          <g class="hop" data-hop="node"><rect x="345" y="140" width="230" height="44" rx="8" fill="#f1f5f9" stroke="#94a3b8"/><text x="460" y="160" font-weight="700" style="fill:#1e293b">Node (VM): kubelet · CNI · disk · CPU</text><text x="460" y="176" font-size="10" style="fill:#475569">MemoryPressure · DiskPressure · NotReady</text></g>
+          <g class="hop" data-hop="dns"><rect x="100" y="140" width="225" height="44" rx="8" fill="#f1f5f9" stroke="#94a3b8"/><text x="212" y="160" font-weight="700" style="fill:#1e293b">DNS: public · CoreDNS · Private DNS zones</text><text x="212" y="176" font-size="10" style="fill:#475569">resolves names at every hop</text></g>
+          <g class="hop" data-hop="egress"><rect x="595" y="140" width="120" height="44" rx="8" fill="#f1f5f9" stroke="#94a3b8"/><text x="655" y="160" font-weight="700" style="fill:#1e293b">Egress</text><text x="655" y="176" font-size="10" style="fill:#475569">SNAT · firewall · NAT GW</text></g>
+        </g>
+        <g stroke="#64748b" stroke-width="1.8" fill="none" marker-end="url(#a1)">
+          <path class="dash" d="M80 65 H98"/><path class="dash" d="M205 65 H223"/><path class="dash" d="M325 65 H343"/><path class="dash" d="M440 65 H458"/><path class="dash" d="M575 65 H593"/>
+          <path d="M517 105 V138"/><path d="M655 90 V138"/>
+        </g>
+        <text x="0" y="215" font-size="11" style="fill:#64748b">Work outside-in: does the request reach the ingress? The Service? A pod? Then: does the pod reach its dependencies?</text>
+      </svg>
+    </figure>
+    <div class="simnote" id="hop-info">👆 Click a box above.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="triage">
+    <h2>2. The first 5 minutes: triage commands</h2>
+    <div class="two">
+<pre class="sh"># What's broken? (wide shows node + IP)
+$ kubectl get pods -n shop -o wide
+$ kubectl get events -n shop --sort-by=.lastTimestamp | tail -30
+
+# Why? Status, events, last state, probes, limits
+$ kubectl describe pod shop-api-6d8f9-x2kq -n shop
+
+# What did the app say? (--previous = the crashed instance)
+$ kubectl logs shop-api-6d8f9-x2kq -n shop --previous --tail=200
+$ kubectl logs -n shop -l app=shop-api --since=10m --prefix
+
+# Is it resources?
+$ kubectl top pods -n shop --containers
+$ kubectl top nodes</pre>
+<pre class="sh"># Did a deploy just happen?
+$ kubectl rollout history deploy/shop-api -n shop
+$ kubectl rollout status deploy/shop-api -n shop
+$ kubectl rollout undo deploy/shop-api -n shop      # mitigate first
+
+# Is traffic reaching pods?
+$ kubectl get svc,endpointslices -n shop
+$ kubectl get ingress -n shop
+
+# Get inside (or next to) the pod
+$ kubectl exec -it shop-api-6d8f9-x2kq -n shop -- sh
+$ kubectl debug -it shop-api-6d8f9-x2kq -n shop \
+    --image=nicolaka/netshoot --target=shop-api</pre>
+    </div>
+    <div class="callout warn"><b>Mitigate before you investigate.</b> If a deploy correlates with the incident, <b>roll back first</b> (<code>kubectl rollout undo</code>, or redeploy the previous tag through your pipeline), then debug calmly. Before restarting broken pods, capture evidence: logs from <code>--previous</code>, describe output, and dumps if relevant.</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="tree">
+    <h2>3. Symptom → diagnosis 🧭</h2>
+    <p class="lead">Pick what you're seeing. Each answer lists the likely causes, the commands to confirm them, and the fix.</p>
+    <div class="picker" id="pk"><div class="trail" id="pk-trail"></div><div class="q" id="pk-q"></div><div class="opts" id="pk-opts"></div></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="status">
+    <h2>4. Pod status reference</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Status / reason</th><th>Means</th><th>Look at</th><th>Usual causes</th></tr>
+      <tr><td><code>Pending</code></td><td>Not scheduled to a node yet</td><td><code>describe pod</code> → Events: <i>FailedScheduling</i></td><td>Not enough CPU or memory <b>requests</b> capacity; taints or nodeSelector/affinity mismatch; PVC zone mismatch; autoscaler at max</td></tr>
+      <tr><td><code>ContainerCreating</code> (stuck)</td><td>Scheduled, but the container can't start</td><td>Events: <i>FailedMount</i>, <i>FailedCreatePodSandBox</i></td><td>Secret, ConfigMap or Key Vault CSI mount failing; disk attach; CNI or IP exhaustion</td></tr>
+      <tr><td><code>ImagePullBackOff</code></td><td>Can't pull the image</td><td>Events: <i>Failed to pull image</i></td><td>Wrong tag; ACR not attached or no AcrPull; registry firewall or egress blocked; Docker Hub rate limit</td></tr>
+      <tr><td><code>CreateContainerConfigError</code></td><td>Container spec references something missing</td><td>Events</td><td>Missing Secret/ConfigMap <b>key</b>; bad env reference</td></tr>
+      <tr><td><code>CrashLoopBackOff</code></td><td>Starts, exits, restarts with growing backoff</td><td><code>logs --previous</code>; Last State exit code</td><td>App startup exception (config, connection string); OOMKilled; liveness probe killing a slow start</td></tr>
+      <tr><td><code>OOMKilled</code></td><td>Container exceeded its memory limit (exit 137)</td><td>Last State reason</td><td>Leak, limit too low, unbounded caches. See <a href="../01-dotnet-csharp/memory-leaks.html">memory leaks</a>.</td></tr>
+      <tr><td><code>Running</code> but <code>0/1 READY</code></td><td>Readiness probe failing → removed from the Service</td><td>Events: <i>Unhealthy … Readiness probe failed</i></td><td>Dependency down (and readiness checks it); wrong probe path or port; slow warm-up</td></tr>
+      <tr><td><code>Evicted</code></td><td>Kubelet killed it to protect the node</td><td><code>describe pod</code> message; node conditions</td><td>Node memory or disk pressure; ephemeral-storage limit exceeded (logs or temp files)</td></tr>
+      <tr><td><code>Terminating</code> (stuck)</td><td>Deletion not completing</td><td><code>get pod -o yaml</code> → finalizers</td><td>Finalizers; node unreachable; a very long preStop or grace period</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="exit">
+    <h2>5. Exit codes cheat sheet</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Exit code</th><th>Signal</th><th>Meaning in practice</th></tr>
+      <tr><td><b>0</b></td><td>–</td><td>The app exited "successfully". A web app shouldn't exit at all: check for a missing <code>Run()</code>, or a worker that finished its loop.</td></tr>
+      <tr><td><b>1</b> (or other small numbers)</td><td>–</td><td>Unhandled exception at startup. Read <code>logs --previous</code>.</td></tr>
+      <tr><td><b>137</b></td><td>SIGKILL (128+9)</td><td>Reason <b>OOMKilled</b> means the memory limit was hit. Without OOMKilled, it was killed after the grace period, often by a <b>liveness probe</b> failure.</td></tr>
+      <tr><td><b>139</b></td><td>SIGSEGV (128+11)</td><td>Native crash: a native library, or a corrupted image or architecture mismatch (arm64 vs amd64)</td></tr>
+      <tr><td><b>143</b></td><td>SIGTERM (128+15)</td><td>Normal shutdown requested (deploy, scale-in, drain). Repeated 143s with restarts point to probes or evictions.</td></tr>
+      <tr><td><b>134</b></td><td>SIGABRT</td><td>Runtime abort, e.g. .NET fail-fast, or a stack overflow in some runtimes</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="probes">
+    <h2>6. Probes done right (a top cause of self-inflicted outages)</h2>
+    <div class="three">
+      <div class="callout"><b>startupProbe</b><br>"Has the app finished starting?" Liveness and readiness are disabled until it passes. Give slow starters (migrations check, cache warm-up, JIT) enough time here.</div>
+      <div class="callout ok"><b>readinessProbe</b><br>"Should I receive traffic?" Failing it removes the pod from the Service endpoints, without a restart. Use it for warm-up and overload.</div>
+      <div class="callout bad"><b>livenessProbe</b><br>"Is the process hung?" Failing it <b>restarts</b> the container. Keep it cheap and local: <b>never check dependencies here</b>.</div>
+    </div>
+<pre class="yml">startupProbe:
+  httpGet: { path: /health/live, port: 8080 }
+  periodSeconds: 5
+  failureThreshold: 30            # up to 150s to start
+readinessProbe:
+  httpGet: { path: /health/ready, port: 8080 }
+  periodSeconds: 5
+  failureThreshold: 3
+livenessProbe:
+  httpGet: { path: /health/live, port: 8080 }
+  periodSeconds: 15
+  timeoutSeconds: 3
+  failureThreshold: 4             # 60s of consecutive failure before a restart</pre>
+<pre class="hl">// ASP.NET Core: separate endpoints with tags
+builder.Services.AddHealthChecks()
+    .AddCheck("self", () =&gt; HealthCheckResult.Healthy(), tags: ["live"])
+    .AddSqlServer(connStr, tags: ["ready"]);          // AspNetCore.HealthChecks.SqlServer package
+
+app.MapHealthChecks("/health/live",  new HealthCheckOptions { Predicate = r =&gt; r.Tags.Contains("live") });
+app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = r =&gt; r.Tags.Contains("ready") });</pre>
+    <div class="callout bad"><b>Cascading-failure trap:</b> if liveness checks the database and the database blips, <b>every pod restarts at once</b>. You get cold starts, connection storms, and an outage that lasts far longer than the blip. Even readiness checking a <i>shared</i> dependency can pull <b>all</b> pods out of the Service at once, so think about whether a degraded response beats a 503.</div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="network">
+    <h2>7. Networking &amp; DNS</h2>
+    <h3>Service has no endpoints → 503 from the ingress</h3>
+<pre class="sh">$ kubectl get endpointslices -n shop -l kubernetes.io/service-name=shop-api
+NAME             ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+shop-api-7xk2p   IPv4          &lt;unset&gt;   <span class="sh-hot">&lt;unset&gt;</span>     3d     ← no ready pods behind the service
+
+$ kubectl get svc shop-api -n shop -o jsonpath='{.spec.selector}'   # compare with the pod labels
+$ kubectl get pods -n shop --show-labels</pre>
+    <p>Causes: a <b>selector/label mismatch</b> (a typo or a renamed label in Helm), all pods unready, or <code>targetPort</code> not matching the container port the app actually listens on (ASP.NET Core on .NET 8+ defaults to <b>8080</b> in containers, not 80).</p>
+
+    <h3>DNS problems</h3>
+<pre class="sh"># Resolve from INSIDE the cluster (a throwaway debug pod)
+$ kubectl run dnstest -n shop --rm -it --image=nicolaka/netshoot -- bash
+$ nslookup shop-api.shop.svc.cluster.local
+$ nslookup contoso-sql.database.windows.net
+  contoso-sql.database.windows.net  canonical name = contoso-sql.privatelink.database.windows.net
+  Address: <span class="sh-ok">10.20.4.5</span>       ← private endpoint IP = correct
+  # If you get a PUBLIC IP here, the private DNS zone isn't linked to the AKS VNet,
+  # or custom DNS servers don't forward privatelink zones → traffic hits the firewall → timeouts.
+$ curl -v --max-time 5 https://contoso-kv.vault.azure.net/healthstatus</pre>
+    <ul>
+      <li><b>CoreDNS overload</b> shows up as intermittent "Name or service not known" errors. Check the CoreDNS pod CPU and the <code>coredns</code> logs; NodeLocal DNSCache helps at scale.</li>
+      <li><b><code>ndots:5</code></b> makes external names try several cluster search domains first, adding latency. Use FQDNs with a trailing dot for hot external calls, or tune <code>dnsConfig</code>.</li>
+      <li><b>NetworkPolicy</b>: a new default-deny policy silently blocks egress, <b>including DNS on port 53</b>. Allow kube-dns explicitly.</li>
+    </ul>
+
+    <h3>Outbound: SNAT port exhaustion</h3>
+    <p>Symptom: <b>intermittent outbound timeouts under load</b>, while the target looks healthy. With the default Load Balancer outbound, each node gets a limited pool of SNAT ports, and a new <code>HttpClient</code> per request, or no connection reuse, burns through them. Fixes: reuse connections (<code>IHttpClientFactory</code>), use <b>private endpoints</b> for Azure services (no SNAT), and use an <b>Azure NAT Gateway</b> for egress (far more ports). Check AKS Diagnose and Solve → "SNAT port exhaustion".</p>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="perf">
+    <h2>8. Slow but not broken</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Likely cause</th><th>Check</th><th>Fix</th></tr>
+      <tr><td>p99 latency high while average CPU looks low</td><td><b>CPU throttling</b>: the CFS quota is used up in bursts (GC, JIT, request spikes)</td><td>Container Insights / Prometheus <code>container_cpu_cfs_throttled_periods_total</code> ratio</td><td>Raise or remove CPU <b>limits</b> (keep requests), right-size, scale out</td></tr>
+      <tr><td>Latency climbs under load while CPU stays low</td><td>Thread-pool starvation (sync-over-async)</td><td><code>dotnet-counters</code>: ThreadPool Queue Length, Thread Count</td><td>Async all the way. See <a href="../01-dotnet-csharp/parallel-concurrency.html">parallel</a> and <a href="../01-dotnet-csharp/async-await.html#deadlock">async</a>.</td></tr>
+      <tr><td>HPA isn't scaling</td><td><code>&lt;unknown&gt;</code> targets: no CPU <b>requests</b> set, or metrics-server issues</td><td><code>kubectl get hpa</code>, <code>describe hpa</code></td><td>Set requests (HPA % is relative to them); for queues, use KEDA</td></tr>
+      <tr><td>One pod slower than the others</td><td>Noisy neighbour on that node, or a hot partition/key</td><td><code>kubectl top</code> per node; per-pod metrics</td><td>Topology spread, anti-affinity, a separate node pool</td></tr>
+      <tr><td>Slow after every deploy for a few minutes</td><td>Cold start: JIT, empty caches, connection pools</td><td>Latency by pod age</td><td>startupProbe + warm-up endpoint; ReadyToRun; slower rollout</td></tr>
+    </table></div>
+    <div class="callout"><b>.NET and CPU limits:</b> .NET sizes <code>Environment.ProcessorCount</code> from the container's CPU limit. With <code>limits.cpu: 1</code>, the thread pool minimum and Server GC heap count act like a 1-core machine. Tiny limits combined with Server GC and bursty load is a common cause of throttling.</div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="nodes">
+    <h2>9. Node &amp; cluster upgrade issues</h2>
+<pre class="sh">$ kubectl get nodes -o wide
+$ kubectl describe node aks-user-12345678-vmss000003 | grep -A8 Conditions
+  MemoryPressure   False
+  DiskPressure     <span class="sh-hot">True</span>     ← evicting pods: container logs/images/emptyDir filled the OS disk
+  PIDPressure      False
+  Ready            True
+$ az aks nodepool show -g rg-prod --cluster-name aks-prod -n user --query "{k8s:orchestratorVersion, image:nodeImageVersion, surge:upgradeSettings.maxSurge}"</pre>
+    <ul>
+      <li><b>Upgrade stuck draining:</b> a PodDisruptionBudget with <code>minAvailable</code> equal to the replica count (or <code>maxUnavailable: 0</code>) means a node can never be drained. Make sure PDBs allow at least one disruption, and run 2+ replicas.</li>
+      <li><b>Downtime during node upgrades:</b> single-replica deployments, no PDB, or all replicas on the same node. Use <code>topologySpreadConstraints</code> across nodes and zones.</li>
+      <li><b>NotReady nodes:</b> check the kubelet via AKS Diagnose and Solve, VMSS instance health, and disk. Cordon and drain, then let the node pool replace the node.</li>
+      <li>Use <b>max surge</b> on node pools (e.g. 33%) for faster, safer upgrades, and a <b>planned maintenance window</b>.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="identity">
+    <h2>10. Identity &amp; secrets (Workload Identity, Key Vault CSI)</h2>
+    <div class="two">
+      <div>
+        <h3>Workload Identity checklist</h3>
+        <ul>
+          <li>ServiceAccount annotated with <code>azure.workload.identity/client-id</code></li>
+          <li>Pod label <code>azure.workload.identity/use: "true"</code> and <code>serviceAccountName</code> set</li>
+          <li>A federated credential on the managed identity with subject <code>system:serviceaccount:&lt;namespace&gt;:&lt;sa-name&gt;</code> and the cluster's OIDC issuer URL</li>
+          <li>RBAC role assignment on the target resource (e.g. <i>Key Vault Secrets User</i>, <i>Azure Service Bus Data Receiver</i>). Role propagation can take minutes.</li>
+        </ul>
+        <div class="callout warn"><b>AADSTS70021</b> (no matching federated identity record) almost always means a <b>namespace or service-account name mismatch</b> in the federated credential subject.</div>
+      </div>
+<pre class="sh"># Did the webhook inject the identity?
+$ kubectl get pod shop-api-6d8f9-x2kq -n shop -o yaml | grep -E "AZURE_CLIENT_ID|AZURE_FEDERATED_TOKEN_FILE|AZURE_TENANT_ID"
+$ kubectl describe sa shop-api -n shop
+
+# Key Vault CSI mount failing?
+$ kubectl describe pod shop-api-6d8f9-x2kq -n shop | grep -A5 FailedMount
+$ kubectl logs -n kube-system -l app=secrets-store-csi-driver --tail=50</pre>
+    </div>
+    <p><b>Secret or config changed but the app didn't pick it up?</b> Env vars and mounted files read at startup need a pod restart (<code>kubectl rollout restart</code>). The CSI driver can rotate mounted files, but your app still has to reload them (<code>IOptionsMonitor</code>, a reloadable configuration provider).</p>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="incident">
+    <h2>11. Incident walkthrough: "502s during every deployment" ▶</h2>
+    <p class="lead">A realistic investigation, compressed. Press <b>Play</b>.</p>
+    <div class="term">
+      <div class="bar"><i style="background:#ef4444"></i><i style="background:#f59e0b"></i><i style="background:#22c55e"></i><span>incident #482: shop-api 502s</span><button id="t-play">▶ Play</button></div>
+      <pre id="t-out"></pre>
+    </div>
+    <div class="callout ok"><b>Root cause:</b> no readiness probe, so new pods got traffic before Kestrel was listening. There was also no preStop delay, so terminating pods got SIGTERM while the ingress still routed to them. <b>Fix:</b> readiness and startup probes, a <code>preStop</code> sleep, and graceful shutdown. Full explanation on the <a href="zero-downtime-deployments.html#termination">zero-downtime deployments</a> page.</div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="kql">
+    <h2>12. Observability &amp; KQL (Container Insights)</h2>
+<pre class="hl">// Most frequent problem events in the last 6 hours
+KubeEvents
+| where TimeGenerated &gt; ago(6h)
+| where Reason in ("OOMKilling", "BackOff", "FailedScheduling", "Unhealthy", "FailedMount", "Evicted", "FailedCreatePodSandBox")
+| summarize Count = count(), Sample = take_any(Message) by Reason, Namespace, Name
+| order by Count desc
+
+// Exceptions for one deployment, newest first
+ContainerLogV2
+| where TimeGenerated &gt; ago(1h)
+| where PodNamespace == "shop" and ContainerName == "shop-api"
+| where LogMessage has "Exception"
+| project TimeGenerated, PodName, LogMessage
+| order by TimeGenerated desc
+
+// Pods restarting most
+KubePodInventory
+| where TimeGenerated &gt; ago(1d) and Namespace == "shop"
+| summarize Restarts = max(ContainerRestartCount) by Name, ContainerStatusReason
+| where Restarts &gt; 0
+| order by Restarts desc</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Alert on</th><th>Why</th></tr>
+      <tr><td>Container restarts &gt; 0 in 10 minutes / any OOMKilled</td><td>Crash loops and leaks</td></tr>
+      <tr><td>Pods not ready for 5+ minutes; deployment replicas available &lt; desired</td><td>Failed rollouts, capacity</td></tr>
+      <tr><td>Node NotReady, or disk/memory pressure</td><td>Evictions are coming</td></tr>
+      <tr><td>CPU throttling ratio above 25%</td><td>Hidden latency</td></tr>
+      <tr><td>Ingress 5xx rate and p95 latency (per service)</td><td>What users actually feel</td></tr>
+      <tr><td>Pending pods for 5+ minutes</td><td>Autoscaler or quota limits</td></tr>
+    </table></div>
+    <p>Tooling: <b>Container Insights</b> (logs, inventory, events), <b>Managed Prometheus + Managed Grafana</b> (metrics and dashboards), <b>Application Insights / OpenTelemetry</b> (app traces), and <b>AKS Diagnose and Solve problems</b> in the portal (built-in detectors for SNAT, node health and upgrades).</p>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="prevent">
+    <h2>13. Prevention checklist</h2>
+    <div class="two">
+      <ul>
+        <li>✅ CPU and memory <b>requests</b> on every container; memory <b>limits</b>; careful CPU limits</li>
+        <li>✅ Separate startup, readiness and liveness probes; liveness never checks dependencies</li>
+        <li>✅ Graceful shutdown: preStop sleep, <code>terminationGracePeriodSeconds</code>, app shutdown timeout</li>
+        <li>✅ 2+ replicas, a PodDisruptionBudget, topology spread across zones</li>
+        <li>✅ Immutable image tags (git SHA), never <code>:latest</code></li>
+      </ul>
+      <ul>
+        <li>✅ Workload Identity rather than secrets in env; Key Vault CSI with reload</li>
+        <li>✅ Private endpoints + linked private DNS zones; NAT Gateway for egress</li>
+        <li>✅ NetworkPolicies that explicitly allow DNS</li>
+        <li>✅ Separate system and user node pools; resource quotas per namespace</li>
+        <li>✅ Alerts on restarts, OOM, not-ready, throttling, 5xx; runbooks linked from the alerts</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- ============ 14 ============ -->
+  <section id="qa">
+    <h2>14. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>A pod is in CrashLoopBackOff. Walk me through it.</summary><code>kubectl describe pod</code> for the last state, exit code and events; <code>kubectl logs --previous</code> for the crashed instance's output. Exit 1 with a stack trace means an app or config problem (missing setting, bad connection string, failed migration). 137 with OOMKilled means the memory limit or a leak. 137 without OOMKilled usually means a liveness probe killed a slow start, so add a startupProbe. Then fix the cause and roll forward, or roll back.</details>
+    <details><summary>Pods are Pending. What do you check?</summary>The FailedScheduling event message tells you why: insufficient CPU or memory relative to <b>requests</b> (not actual usage), taints and tolerations, nodeSelector or affinity, a PVC zone mismatch, or the cluster autoscaler at its max or failing (quota, subnet IPs). Fix requests, add capacity or a node pool, or fix the constraints.</details>
+    <details><summary>Liveness vs readiness vs startup probes?</summary>Startup: has it finished starting? It gates the other two. Readiness: should it get traffic? Failing removes the pod from Service endpoints without a restart. Liveness: is it hung? Failing restarts the container. Liveness must be cheap and must not depend on external systems, or a dependency blip restarts every pod.</details>
+    <details><summary>Users get intermittent 502s during deployments. Why?</summary>Traffic reaches pods that aren't ready (no or wrong readiness probe), or pods that are shutting down: endpoint removal propagates asynchronously while SIGTERM arrives immediately. Fix: readiness and startup probes, a preStop sleep of 5–15 s so endpoints update before shutdown, graceful shutdown that drains in-flight requests, and enough <code>terminationGracePeriodSeconds</code>.</details>
+    <details><summary>An app on AKS can't connect to Azure SQL through a private endpoint. How do you debug?</summary>From a debug pod, run nslookup on the SQL FQDN. It should CNAME to privatelink and resolve to a private 10.x address. A public IP means the private DNS zone isn't linked to the VNet, or custom DNS isn't forwarding. Then check connectivity with <code>nc -zv host 1433</code> (NSGs, firewalls, UDRs), then authentication (Workload Identity token, SQL user created for the identity).</details>
+    <details><summary>High latency but low CPU. What could it be?</summary>CPU throttling from limits (check the CFS throttled ratio), thread-pool starvation from blocking calls, slow dependencies (check dependency telemetry), DNS latency (ndots, CoreDNS), or SNAT exhaustion causing connection retries. Measure each rather than guessing: traces show where the time goes.</details>
+    <details><summary>Why might a node pool upgrade hang?</summary>Drains are blocked by PodDisruptionBudgets that allow zero disruptions (minAvailable equal to replicas, or a single replica with minAvailable 1), by pods that can't be rescheduled (no capacity, affinity), or by long termination grace periods. Fix the PDBs, keep 2+ replicas, and make sure there's surge capacity.</details>
+    <details><summary>How do you handle secret rotation for apps on AKS?</summary>Store secrets in Key Vault, mounted through the Secrets Store CSI driver with rotation enabled, and have the app reload them (IOptionsMonitor or reloadable config), or roll the pods. Better still, avoid secrets entirely with Workload Identity and Entra ID authentication to Azure services.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · Azure · AKS troubleshooting</footer>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  /* ---------- clickable request path ---------- */
+  const HOPS = {
+    client: '<b>Client.</b> Is it everyone or one region/ISP/customer? Reproduce it with <code>curl -v</code> and capture the response headers (e.g. <code>x-azure-ref</code> from Front Door) for correlation. Browser-only errors: CORS, cookies, cached DNS.',
+    edge: '<b>Front Door / App Gateway / LB.</b> 502/504 here usually means the <b>backend health probe fails</b> or the backend timed out. Check backend health in the portal, the probe path and host header, TLS/SNI to the origin, WAF blocks (403), and request timeouts shorter than the app\'s.',
+    ingress: '<b>Ingress controller.</b> Check <code>kubectl logs -n ingress-nginx deploy/ingress-nginx-controller</code>: "connect() failed (111: Connection refused)" means the pod isn\'t listening (not ready, or shutting down); "upstream timed out" means the app is slow; 503 means <b>no endpoints</b>. Check the ingress class, host rules, path types, and backend port names.',
+    service: '<b>Service.</b> <code>kubectl get endpointslices -l kubernetes.io/service-name=X</code>. Empty means a selector/label mismatch or all pods unready. Also check that <code>port</code>/<code>targetPort</code> match what the container listens on (.NET 8+ images listen on 8080).',
+    pod: '<b>Pod.</b> Status, restarts, last state and exit code, events, <code>logs --previous</code>, probes, resource limits (OOM, throttling), and config/secrets mounted. Is it the new version only? Then compare against the last good deployment.',
+    deps: '<b>Dependencies.</b> Dependency telemetry in App Insights shows which call is slow or failing. From a debug pod: DNS resolves to a private IP? <code>nc -zv host port</code> works? Token for the managed identity OK? Is the dependency throttling you (429) or at its connection limit?',
+    node: '<b>Node.</b> <code>kubectl describe node</code> conditions (Memory/Disk/PID pressure, Ready), <code>kubectl top nodes</code>, recent upgrades or VMSS events. Pod failures spread across many workloads on the same node point to the node, not the app.',
+    dns: '<b>DNS.</b> Public DNS for the entry point, CoreDNS for <code>svc.cluster.local</code>, and <b>Private DNS zones</b> (privatelink.*) for PaaS. Test from <i>inside</i> a pod. A public IP for a private-endpoint resource means the zone isn\'t linked to the VNet or isn\'t forwarded.',
+    egress: '<b>Egress.</b> Intermittent outbound timeouts under load point to SNAT port exhaustion (use NAT Gateway, connection reuse, private endpoints). Consistent failures point to Azure Firewall/NSG/UDR rules. Check the firewall logs for denied flows from the node subnet.',
+  };
+  document.querySelectorAll('.hop').forEach(g => g.addEventListener('click', () => { $('hop-info').innerHTML = HOPS[g.dataset.hop]; }));
+
+  /* ---------- symptom picker ---------- */
+  const A = (h, causes, cmds, fix) => ({ h, causes, cmds, fix });
+  const T = {
+    start: { q: 'What are you seeing?', o: [
+      ['Pod stuck in Pending', 'pending'], ['ImagePullBackOff / ErrImagePull', 'image'], ['CrashLoopBackOff', 'crash'],
+      ['Running but not Ready (0/1)', 'notready'], ['Running & Ready, but users get 502/503/504', 'http'],
+      ['Slow responses', 'slow'], ['Pods Evicted', 'evicted'], ['Can\'t reach Azure SQL / Key Vault / Storage', 'reach'], ['Stuck Terminating', 'term']] },
+    crash: { q: 'What do describe and logs --previous show?', o: [
+      ['Exit code 1 + an exception in the logs', 'crash1'], ['Exit 137 + Reason: OOMKilled', 'crashoom'],
+      ['Exit 137, NOT OOMKilled, "Liveness probe failed" events', 'crashlive'], ['CreateContainerConfigError', 'crashcfg']] },
+    http: { q: 'When do the errors happen?', o: [
+      ['During or right after deployments', 'httpdeploy'], ['Randomly, worse under load', 'httpload'], ['Always (one service or route)', 'httpalways']] },
+    slow: { q: 'What do the metrics say?', o: [
+      ['CPU looks low but there\'s throttling', 'slowthrottle'], ['CPU low, thread count or queue rising', 'slowpool'], ['Time is spent in outbound calls', 'slowdeps']] },
+    pending: A('Pending: the scheduler can\'t place the pod',
+      ['Not enough allocatable CPU/memory for the pod\'s <b>requests</b>', 'Taints without tolerations; nodeSelector/affinity matches no node', 'PVC with an Azure Disk in a different zone from the available nodes', 'Cluster autoscaler at max, out of quota, or the subnet is out of IPs'],
+      'kubectl describe pod <pod> -n <ns>      # Events: "0/6 nodes are available: 3 Insufficient memory, 3 node(s) had untolerated taint"\nkubectl describe nodes | grep -A6 "Allocated resources"\nkubectl get events -n kube-system | grep -i autoscaler',
+      ['Right-size requests; add a node pool or raise the autoscaler max', 'Fix tolerations or affinity', 'Use zone-aware storage classes (ZRS disks) or topology-aware scheduling']),
+    image: A('ImagePullBackOff: can\'t pull the image',
+      ['Tag doesn\'t exist (typo, pipeline pushed a different tag)', 'AKS not attached to ACR / kubelet identity lacks AcrPull', 'Egress to the registry blocked (firewall, private ACR DNS)', 'Docker Hub anonymous rate limits'],
+      'kubectl describe pod <pod> -n <ns>      # "manifest unknown" vs "unauthorized" vs "i/o timeout"\naz aks check-acr -g <rg> -n <cluster> --acr <registry>.azurecr.io\naz acr repository show-tags -n <registry> --repository shop-api -o table',
+      ['"manifest unknown" → fix the tag; "unauthorized" → <code>az aks update --attach-acr</code>; "timeout" → firewall/private DNS', 'Mirror public images into ACR']),
+    crash1: A('CrashLoopBackOff, exit 1: the app throws at startup',
+      ['Missing or wrong configuration (env var, appsettings for the environment)', 'Connection string or secret not mounted; Key Vault access denied', 'Database migration or startup dependency failing', 'Port already in use or wrong URL binding'],
+      'kubectl logs <pod> -n <ns> --previous --tail=100\nkubectl get pod <pod> -n <ns> -o yaml | grep -A20 "env:"\nkubectl exec -it <pod> -n <ns> -- printenv | sort      # if it stays up long enough',
+      ['Fail fast with clear messages: <code>ValidateOnStart()</code> for options', 'Don\'t block startup on optional dependencies; retry with backoff', 'Roll back if it\'s a bad release']),
+    crashoom: A('OOMKilled: the memory limit was exceeded',
+      ['Memory leak (staircase graph)', 'Limit too low for Server GC or the cache size', 'Large requests or batches spiking memory'],
+      'kubectl describe pod <pod> -n <ns> | grep -A5 "Last State"\nkubectl top pod <pod> -n <ns> --containers\n# then dotnet-counters / dotnet-gcdump (see the memory leaks page)',
+      ['Follow the <a href="../01-dotnet-csharp/memory-leaks.html#aks">memory leak investigation</a>', 'Tune <code>DOTNET_GCHeapHardLimitPercent</code> / Workstation GC for small pods', 'Raise the limit as a <b>mitigation</b>, not the fix']),
+    crashlive: A('Killed by the liveness probe',
+      ['App starts slowly (warm-up, migrations) and liveness kicks in too early', 'Liveness checks a dependency that is slow or down', 'Thread-pool starvation makes /health time out under load'],
+      'kubectl describe pod <pod> -n <ns> | grep -E "Liveness|Unhealthy|Killing"\nkubectl get pod <pod> -n <ns> -o yaml | grep -A8 livenessProbe',
+      ['Add a <b>startupProbe</b>; make liveness local and cheap; increase timeout and failureThreshold', 'Fix starvation (async all the way)']),
+    crashcfg: A('CreateContainerConfigError',
+      ['A referenced Secret or ConfigMap doesn\'t exist in this namespace', 'A referenced <b>key</b> doesn\'t exist in it', 'A CSI SecretProviderClass sync failed'],
+      'kubectl describe pod <pod> -n <ns>        # "couldn\'t find key DbPassword in Secret shop/shop-secrets"\nkubectl get secret shop-secrets -n shop -o jsonpath="{.data}" | jq keys',
+      ['Create or fix the key; deploy config <b>before</b> the app that needs it; consider <code>optional: true</code> for optional keys']),
+    notready: A('Running but not Ready',
+      ['Readiness endpoint returns non-2xx (a dependency check fails)', 'Wrong probe path or port (e.g. port 80 vs 8080)', 'Long warm-up with no startupProbe', 'App overloaded, so /health/ready times out'],
+      'kubectl describe pod <pod> -n <ns> | grep -A3 Readiness\nkubectl exec -it <pod> -n <ns> -- wget -qO- http://localhost:8080/health/ready\nkubectl get endpointslices -n <ns> -l kubernetes.io/service-name=<svc>',
+      ['Fix the path or port; check only what\'s needed to serve traffic', 'Decide whether "dependency down" should mean "not ready" for every pod at once (a cascading risk)']),
+    httpdeploy: A('5xx during deployments',
+      ['Traffic sent to pods before they\'re ready (missing or weak readiness)', 'Terminating pods still get traffic: endpoint removal lags behind SIGTERM', 'App doesn\'t drain in-flight requests on SIGTERM', 'maxUnavailable too high → capacity drop'],
+      'kubectl logs -n ingress-nginx deploy/ingress-nginx-controller --since=15m | grep -E " 50[234] "\nkubectl get deploy <name> -n <ns> -o yaml | grep -E -A6 "strategy|readinessProbe|preStop|terminationGrace"',
+      ['Readiness + startup probes; <code>preStop</code> sleep 5–15s; graceful shutdown; maxUnavailable 0 / maxSurge 25%', 'See <a href="zero-downtime-deployments.html">zero-downtime deployments</a>']),
+    httpload: A('5xx randomly, worse under load',
+      ['Pods saturated (CPU throttling, thread-pool starvation), so upstream timeouts', 'SNAT exhaustion on outbound calls', 'Ingress or edge timeouts shorter than the app\'s slow requests', 'HPA too slow, or no requests set'],
+      'kubectl top pods -n <ns>\nkubectl get hpa -n <ns>\n# ingress logs: "upstream timed out" vs "connection refused"\n# App Insights: failed dependencies + request duration',
+      ['Scale out (HPA/KEDA), fix the hot path, raise CPU limits', 'NAT Gateway + connection reuse', 'Align timeouts across edge → ingress → app → dependencies']),
+    httpalways: A('Always failing: a routing or configuration issue',
+      ['Service selector mismatch → no endpoints → 503', 'Wrong targetPort or ingress backend port', 'Ingress host/path rules or the ingress class don\'t match', 'Front Door/App Gateway probe failing → 502'],
+      'kubectl get endpointslices -n <ns> -l kubernetes.io/service-name=<svc>\nkubectl describe ingress <name> -n <ns>\nkubectl port-forward svc/<svc> -n <ns> 8080:80   # bypass the ingress: works? then the problem is upstream of the Service',
+      ['Fix labels and ports; check the ingress class; fix the edge health probe path and host header']),
+    slowthrottle: A('CPU throttling',
+      ['CPU limit is small relative to bursts (GC, JIT, spikes)', '.NET sizes the thread pool and GC from the limit, so 1 core behaves like 1 core'],
+      '# Prometheus: rate(container_cpu_cfs_throttled_periods_total[5m]) / rate(container_cpu_cfs_periods_total[5m])\nkubectl get pod <pod> -n <ns> -o jsonpath="{.spec.containers[*].resources}"',
+      ['Raise or remove the CPU limit (keep requests for scheduling), right-size requests, scale out']),
+    slowpool: A('Thread-pool starvation',
+      ['Sync-over-async (<code>.Result</code>, <code>.Wait()</code>) blocking pool threads', 'Blocking I/O in hot paths'],
+      'kubectl exec -it <pod> -n <ns> -- /tmp/dotnet-counters monitor -p 1 --counters System.Runtime\n# watch "ThreadPool Queue Length" and "ThreadPool Thread Count" climb',
+      ['Remove blocking calls (async all the way)', 'Short-term mitigation only: <code>ThreadPool.SetMinThreads</code>']),
+    slowdeps: A('Slow dependencies',
+      ['Database or API latency; connection pool exhaustion', 'DNS lookups slow (ndots, CoreDNS)', 'SNAT retries on outbound'],
+      '# App Insights → Performance → Dependencies, sorted by duration\nkubectl run t --rm -it --image=nicolaka/netshoot -- bash -c "time nslookup contoso-sql.database.windows.net"',
+      ['Fix queries and indexes; caching; connection pooling', 'NodeLocal DNSCache / FQDN trailing dot', 'NAT Gateway / private endpoints']),
+    evicted: A('Evicted pods',
+      ['Node MemoryPressure: pods using more memory than requested get evicted first', 'DiskPressure: logs, images, or emptyDir filling the OS disk', 'Ephemeral-storage limit exceeded by temp files'],
+      'kubectl get pods -A --field-selector=status.phase=Failed | grep Evicted\nkubectl describe pod <evicted-pod> -n <ns> | grep Message\nkubectl describe node <node> | grep -A8 Conditions',
+      ['Set memory requests close to real usage', 'Ephemeral-storage requests and limits; ship logs out; clean temp files', 'Bigger OS disks or ephemeral OS disks; delete the Failed pods afterwards']),
+    reach: A('Can\'t reach Azure PaaS from the pod',
+      ['Private endpoint DNS resolves to a public IP (zone not linked or not forwarded)', 'NSG, UDR or Azure Firewall blocking', 'Auth: Workload Identity not injected, wrong federated subject, RBAC missing'],
+      'kubectl run t -n <ns> --rm -it --image=nicolaka/netshoot -- bash\nnslookup contoso-kv.vault.azure.net         # expect privatelink CNAME + 10.x IP\nnc -zv contoso-sql.database.windows.net 1433\nkubectl get pod <pod> -n <ns> -o yaml | grep AZURE_',
+      ['Link the privatelink.* zones to the AKS VNet / configure DNS forwarding', 'Allow the flows in the firewall', 'Fix the federated credential subject <code>system:serviceaccount:ns:sa</code> and role assignments']),
+    term: A('Stuck in Terminating',
+      ['Finalizers that never complete (operator or controller gone)', 'Node is NotReady or unreachable', 'A huge terminationGracePeriodSeconds with an app ignoring SIGTERM'],
+      'kubectl get pod <pod> -n <ns> -o jsonpath="{.metadata.finalizers}"\nkubectl get node <node>\n# last resort, after understanding why:\nkubectl delete pod <pod> -n <ns> --grace-period=0 --force',
+      ['Fix the controller that owns the finalizer; recover the node; handle SIGTERM in the app']),
+  };
+  let trail = [];
+  function pk(node) {
+    const n = T[node], q = $('pk-q'), o = $('pk-opts');
+    $('pk-trail').textContent = trail.length ? trail.join('  ›  ') : 'Start here';
+    o.innerHTML = '';
+    const restart = () => { const b = document.createElement('button'); b.className = 'btn sec'; b.textContent = '↺ Start over'; b.onclick = () => { trail = []; pk('start'); }; o.appendChild(b); };
+    if (n.h) {
+      q.innerHTML = '<div class="answer"><h4>🩺 ' + n.h + '</h4><b>Likely causes</b><ul>' + n.causes.map(c => '<li>' + c + '</li>').join('') +
+        '</ul><b>Confirm with</b><pre>' + esc(n.cmds) + '</pre><b>Fix</b><ul>' + n.fix.map(c => '<li>' + c + '</li>').join('') + '</ul></div>';
+      restart(); return;
+    }
+    q.textContent = n.q;
+    n.o.forEach(([label, next]) => { const b = document.createElement('button'); b.className = 'btn'; b.textContent = label; b.onclick = () => { trail.push(label); pk(next); }; o.appendChild(b); });
+    if (trail.length) restart();
+  }
+  pk('start');
+
+  /* ---------- incident terminal ---------- */
+  Deep.terminal($('t-out'), $('t-play'), [
+    ['note', '# 10:02 Alert: shop-api 5xx rate 4% (normally 0.01%). A deploy started at 10:00.'],
+    ['note', '# Step 1: correlate with the rollout'],
+    ['cmd', '$ kubectl rollout status deploy/shop-api -n shop'],
+    ['out', 'Waiting for deployment "shop-api" rollout to finish: 2 of 6 updated replicas are available...'],
+    ['note', '# Step 2: what does the ingress say?'],
+    ['cmd', '$ kubectl logs -n ingress-nginx deploy/ingress-nginx-controller --since=5m | grep " 502 " | head -3'],
+    ['out', '10.0.1.7 - [..] "GET /api/cart HTTP/1.1" <hot>502</hot> 150 ... upstream: 10.244.3.18:8080\n[error] connect() failed (<hot>111: Connection refused</hot>) while connecting to upstream 10.244.3.18:8080\n[error] upstream prematurely closed connection while reading response header, upstream: 10.244.1.42:8080'],
+    ['note', '# Two patterns: "connection refused" = pod not listening yet; "prematurely closed" = pod shutting down mid-request'],
+    ['cmd', '$ kubectl get pods -n shop -o wide | grep -E "10.244.3.18|10.244.1.42"'],
+    ['out', 'shop-api-7c9d4-kp2xw   1/1   Running       0   <hot>4s</hot>   10.244.3.18   ← brand new pod, already "Ready"?\nshop-api-6d8f9-x2kq7   1/1   <hot>Terminating</hot>   0   2d    10.244.1.42   ← old pod, still receiving traffic'],
+    ['note', '# Step 3: inspect the deployment spec'],
+    ['cmd', '$ kubectl get deploy shop-api -n shop -o yaml | grep -E -A3 "readinessProbe|startupProbe|preStop|terminationGrace"'],
+    ['out', '      terminationGracePeriodSeconds: 30\n<hot>(no readinessProbe, no startupProbe, no preStop)</hot>'],
+    ['note', '# Without readiness, a pod is Ready as soon as the container starts, before Kestrel listens → refused.'],
+    ['note', '# Without preStop, SIGTERM arrives while the ingress still routes to the pod for a few seconds → closed.'],
+    ['note', '# Step 4: mitigate, then fix'],
+    ['cmd', '$ kubectl rollout pause deploy/shop-api -n shop      # stop making it worse; or rollout undo'],
+    ['out', '<ok>deployment.apps/shop-api paused</ok>'],
+    ['note', '# Fix PR: readiness + startup probes, preStop sleep 10s, HostOptions.ShutdownTimeout 25s, maxUnavailable 0'],
+    ['cmd', '$ kubectl rollout resume deploy/shop-api -n shop   # after the fixed manifest is applied'],
+    ['out', '<ok>deployment "shop-api" successfully rolled out. 5xx during rollout: 0</ok>'],
+  ]);
+})();
+</script>
+</body>
+</html>

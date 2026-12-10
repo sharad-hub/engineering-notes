@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cloud Interview Scenarios &amp; Azure ↔ AWS Mapping: Migrations, Design Questions, Service Equivalents</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #be123c; --c-soft: #ffe4e6; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #4c0519; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .tl { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; font-size: .84rem; }
+  .tl div { display: grid; grid-template-columns: 110px 1fr; gap: 8px; padding: 4px 8px; border-left: 3px solid var(--c); background: var(--bg); border-radius: 0 6px 6px 0; }
+  .tl div.down { border-left-color: var(--bad); }
+  .tl b { font-family: Consolas, monospace; }
+  .quiz { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; background: var(--bg); }
+  .quiz .q { font-weight: 600; margin-bottom: 8px; }
+  .quiz .opts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+  .quiz .opts button.ok { border-color: var(--ok); color: var(--ok); } .quiz .opts button.no { border-color: var(--bad); color: var(--bad); }
+  .quiz .res { margin-top: 8px; font-size: .88rem; }
+  .score { font-size: .82rem; color: var(--muted); margin-top: 6px; }
+  .frame { counter-reset: step; list-style: none; padding: 0; }
+  .frame li { counter-increment: step; padding: 6px 10px 6px 38px; position: relative; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 5px; background: var(--bg); }
+  .frame li::before { content: counter(step); position: absolute; left: 10px; top: 6px; width: 20px; height: 20px; border-radius: 50%; background: var(--c); color: #fff; font-size: .78rem; text-align: center; line-height: 20px; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } .quiz .opts { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#be123c">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure Cloud topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🧪 Cloud scenarios &amp; Azure ↔ AWS mapping</h1>
+    <p>Part 18 of the Azure &amp; AWS Cloud series. A framework for scenario questions, migrating an on-premises SQL Server and .NET monolith with near-zero downtime, worked design scenarios with model answers, and a complete Azure ↔ AWS service map. With a database migration cutover planner and a service mapping quiz</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#frame">1. Answering scenario questions</a>
+    <a href="#migrate">2. Migrating SQL + a .NET monolith</a>
+    <a href="#cutover">3. Migration cutover planner ▶</a>
+    <a href="#scenarios">4. Design scenarios</a>
+    <a href="#map">5. Azure ↔ AWS service map</a>
+    <a href="#quiz">6. Mapping quiz ▶</a>
+    <a href="#diff">7. Differences that matter</a>
+    <a href="#qa">8. Rapid-fire Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="frame">
+    <h2>1. Answering scenario questions</h2>
+    <p>Senior cloud interviews are mostly open questions: “design…”, “we have this problem…”, “how would you migrate…”. Interviewers look for structured thinking and trade-offs more than for product names. A dependable shape:</p>
+    <ol class="frame">
+      <li><b>Clarify</b> the goal and constraints: users, traffic, data size, latency, RTO/RPO, compliance, budget, team skills, deadline.</li>
+      <li><b>State assumptions</b> out loud and size it roughly (requests per second, GB per day, concurrent users).</li>
+      <li><b>Sketch the simplest design</b> that works end to end: entry, compute, data, messaging, identity, network.</li>
+      <li><b>Walk the non-functional requirements</b>: reliability (zones, regions), security (identity, private networking, secrets), operations (IaC, CI/CD, observability), performance (caching, partitioning), cost.</li>
+      <li><b>Name trade-offs and alternatives</b>: why this option and not the other, what you would change at 10× scale.</li>
+      <li><b>Explain how you would roll it out and know it works</b>: phases, metrics, rollback.</li>
+    </ol>
+    <p>For troubleshooting scenarios, swap steps 3–5 for: stabilize first (rollback, scale, failover), gather evidence (metrics, logs, recent changes), form and test hypotheses, fix, then prevent recurrence.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="migrate">
+    <h2>2. Migrating SQL + a .NET monolith</h2>
+    <p>The classic question: “We have an on-premises SQL Server and a .NET Framework monolith on IIS. Move it to Azure with minimal downtime.”</p>
+    <h3>Phase 0: assess</h3>
+    <ul>
+      <li><b>Azure Migrate</b> for discovery and sizing; <b>Azure SQL migration</b> assessment (in Azure Data Studio / Azure Migrate) for compatibility, feature blockers and SKU recommendations; the App Service migration assistant for IIS apps.</li>
+      <li>Inventory dependencies: other databases (cross-database queries), SQL Agent jobs, linked servers, CLR, file shares, SMTP, Windows auth, scheduled tasks, hard-coded IPs, certificates.</li>
+    </ul>
+    <h3>Phase 1: land it (rehost / replatform)</h3>
+    <ul>
+      <li>Connectivity: site-to-site VPN or ExpressRoute into a landing zone spoke, so the cloud app can still reach on-premises systems during the transition.</li>
+      <li>Database target: <b>Azure SQL Managed Instance</b> when you need instance features (Agent jobs, cross-database queries, CLR, linked servers); <b>Azure SQL Database</b> (often Hyperscale) when the database is self-contained. SQL Server on a VM only when neither fits.</li>
+      <li>App target: <b>App Service</b> (Windows, .NET Framework is supported) or Windows containers on AKS; VMs as a last resort. Move configuration and secrets to App Settings + Key Vault, sessions to Redis, files to Blob/Azure Files.</li>
+      <li>Database sync with an <b>online</b> method (MI link, Log Replay Service, DMS online to MI, or transactional replication) so the source stays live while data streams to Azure.</li>
+    </ul>
+    <h3>Phase 2: cut over</h3>
+    <ul>
+      <li>Rehearse in a staging run, measure the cutover window, and write a runbook with go/no-go checks and a rollback path (keep the source read-only but intact; reverse replication if possible).</li>
+      <li>Lower DNS TTLs days before. At cutover: put the app in maintenance or read-only mode, let replication catch up, fail over or complete the migration, switch connection strings, smoke test, switch traffic (Front Door or DNS), monitor.</li>
+    </ul>
+    <h3>Phase 3: modernize</h3>
+    <ul>
+      <li>Upgrade to modern .NET incrementally (the .NET Upgrade Assistant, side-by-side with YARP routing to old and new apps), then use the <b>strangler fig</b> pattern to carve out services where it pays off (see the microservices lessons).</li>
+      <li>Replace secrets with managed identities, add Application Insights, IaC and CI/CD early, so every later step is safer.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="cutover">
+    <h2>3. Migration cutover planner ▶</h2>
+    <p class="lead">Estimate how long the initial copy takes and how much downtime each migration method causes at cutover, and whether the target supports the features the database uses. Throughput figures are rough planning numbers; measure in a rehearsal.</p>
+    <div class="form">
+      <label><span>Method</span><select id="mg-m"><option value="backup">Offline: backup, copy, restore</option><option value="bacpac">Offline: BACPAC export/import</option><option value="lrs">Online: Log Replay Service / DMS online (to MI)</option><option value="milink" selected>Online: Managed Instance link</option><option value="repl">Online: transactional replication</option></select></label>
+      <label><span>Target</span><select id="mg-t"><option value="mi">Azure SQL Managed Instance</option><option value="db">Azure SQL Database</option></select></label>
+      <label><span>Database size <b id="mg-sv"></b></span><input type="range" id="mg-s" min="1" max="4000" step="1" value="800"></label>
+      <label><span>Changes (log generated) per hour <b id="mg-cv"></b></span><input type="range" id="mg-c" min="0.1" max="100" step="0.1" value="4"></label>
+      <label><span>Network bandwidth to Azure <b id="mg-bv"></b></span><input type="range" id="mg-b" min="50" max="10000" step="50" value="500"></label>
+      <label class="ck"><input type="checkbox" id="mg-agent" checked> Uses SQL Agent jobs</label>
+      <label class="ck"><input type="checkbox" id="mg-xdb"> Cross-database queries</label>
+      <label class="ck"><input type="checkbox" id="mg-clr"> CLR assemblies</label>
+      <label class="ck"><input type="checkbox" id="mg-nopk"> Some tables have no primary key</label>
+    </div>
+    <div class="kpis" id="mg-kpis"></div>
+    <div class="tl" id="mg-tl"></div>
+    <div class="callout info" id="mg-note"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="scenarios">
+    <h2>4. Design scenarios</h2>
+    <p>Short model answers. Practise saying them out loud in 3–5 minutes, then go deeper wherever the interviewer pushes.</p>
+    <details><summary>Design a multi-tenant SaaS API on Azure for 500 business customers.</summary>Front Door with WAF → API Management (products per plan, rate limits per tenant) → Container Apps or AKS for stateless .NET APIs, scaled on HTTP and queue length. Entra ID (or External ID) for sign-in with the tenant id as a claim; authorization checks tenant on every query (EF Core global query filters). Data: pooled Azure SQL elastic pool or Cosmos DB with hierarchical partition key tenantId/…, with a dedicated database option for large or regulated tenants. Service Bus for async work, Blob for files with per-tenant prefixes. Per-tenant telemetry dimension and cost allocation. Zones everywhere; a second region for DR if contracts require it. Trade-offs: pooled is cheaper per tenant, isolated is simpler for compliance and noisy neighbours. See the API design and multi-tenancy lessons.</details>
+    <details><summary>Latency doubled right after a deployment. What do you do?</summary>Stabilize: roll back or shift traffic back (slot swap back, canary weight to zero) if the impact is significant. Evidence: compare before/after in Application Insights by operation and dependency; look for a new N+1 query, a missing index, a removed cache, a synchronous call added, more logging, or a config change (pool size, timeouts). Reproduce under load in staging. Fix forward with a test or alert that would have caught it (performance tests in the pipeline, latency SLO alerts on the canary).</details>
+    <details><summary>AKS or Container Apps for 30 microservices?</summary>Container Apps if the team wants a managed platform: revisions, traffic splitting, KEDA autoscaling, Dapr, scale to zero, no cluster operations. AKS if you need full Kubernetes control: custom operators, service mesh, node-level tuning, GPUs at scale, existing Kubernetes skills and tooling, or portability. Consider team size: AKS needs platform engineers for upgrades, node pools, networking and security. See the compute lesson.</details>
+    <details><summary>EU customers require their data to stay in the EU.</summary>Deploy the data tier and processing in EU regions only, enforce with Azure Policy (allowed locations) at the management group, keep backups and replicas within EU geography (choose GZRS/paired regions inside the EU), check that logs, telemetry and support tooling don’t export personal data elsewhere, and use the EU Data Boundary commitments. For a global product, a deployment stamp per geography with a routing layer by tenant home region.</details>
+    <details><summary>Our function app times out under bursts.</summary>See the <a href="functions-serverless.html">Functions lesson</a>: scale-out lag and cold starts, per-instance concurrency, downstream saturation, the 230-second HTTP limit. Pre-warm (always-ready / minimum instances), move heavy work behind a queue, cap instances to protect the database.</details>
+    <details><summary>The Azure bill went up 40%.</summary>See the <a href="cost-optimization.html">cost lesson</a>: amortized month-over-month analysis by service, resource group and meter; usual causes are expired reservations, forgotten environments, log ingestion and data transfer; then prevention with anomaly alerts, budgets and tag policies.</details>
+    <details><summary>A secret was found in a config file in the repository.</summary>See the <a href="keyvault-secrets.html">Key Vault lesson</a>: rotate immediately, revoke sessions, check access logs, clean history, and replace the secret with a managed identity plus push protection.</details>
+    <details><summary>A whole region is down.</summary>See the <a href="well-architected-dr.html">DR lesson</a>: decide on failover against RTO/RPO, fail over data first, scale compute in the secondary, switch traffic, validate, communicate, then plan failback.</details>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="map">
+    <h2>5. Azure ↔ AWS service map</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Area</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td rowspan="5">Identity &amp; governance</td><td>Microsoft Entra ID</td><td>IAM Identity Center (workforce), IAM; Cognito for customers</td></tr>
+      <tr><td>Managed identity</td><td>IAM roles (instance profile, task role, Pod Identity)</td></tr>
+      <tr><td>Management groups / subscriptions</td><td>Organizations OUs / accounts</td></tr>
+      <tr><td>Azure Policy</td><td>SCPs + AWS Config rules</td></tr>
+      <tr><td>Azure RBAC role assignments</td><td>IAM policies attached to roles</td></tr>
+      <tr><td rowspan="6">Networking</td><td>VNet, subnet</td><td>VPC, subnet (subnets are per AZ)</td></tr>
+      <tr><td>NSG</td><td>Security group (stateful) + network ACL (stateless)</td></tr>
+      <tr><td>Private endpoint / Private Link service</td><td>Interface VPC endpoint (PrivateLink) / endpoint service</td></tr>
+      <tr><td>Load Balancer / Application Gateway</td><td>NLB / ALB</td></tr>
+      <tr><td>Front Door / Traffic Manager / Azure DNS</td><td>CloudFront (+ Global Accelerator) / Route 53</td></tr>
+      <tr><td>VNet peering, Virtual WAN, ExpressRoute</td><td>VPC peering, Transit Gateway, Direct Connect</td></tr>
+      <tr><td rowspan="5">Compute</td><td>Virtual Machines, VM Scale Sets</td><td>EC2, Auto Scaling groups</td></tr>
+      <tr><td>App Service</td><td>Elastic Beanstalk, App Runner</td></tr>
+      <tr><td>Azure Functions</td><td>Lambda</td></tr>
+      <tr><td>Container Apps</td><td>ECS on Fargate, App Runner</td></tr>
+      <tr><td>AKS, Container Registry</td><td>EKS, ECR</td></tr>
+      <tr><td rowspan="5">Storage &amp; data</td><td>Blob Storage / Data Lake Gen2</td><td>S3</td></tr>
+      <tr><td>Managed disks / Azure Files</td><td>EBS / EFS, FSx</td></tr>
+      <tr><td>Azure SQL / PostgreSQL Flexible Server</td><td>RDS / Aurora</td></tr>
+      <tr><td>Cosmos DB</td><td>DynamoDB (and DocumentDB for Mongo)</td></tr>
+      <tr><td>Azure Cache for Redis</td><td>ElastiCache, MemoryDB</td></tr>
+      <tr><td rowspan="5">Integration</td><td>Service Bus queues / topics</td><td>SQS / SNS (+ Amazon MQ)</td></tr>
+      <tr><td>Event Grid</td><td>EventBridge</td></tr>
+      <tr><td>Event Hubs</td><td>Kinesis Data Streams, MSK</td></tr>
+      <tr><td>Logic Apps / Durable Functions</td><td>Step Functions</td></tr>
+      <tr><td>API Management</td><td>API Gateway</td></tr>
+      <tr><td rowspan="4">Security &amp; ops</td><td>Key Vault</td><td>Secrets Manager, KMS, ACM</td></tr>
+      <tr><td>Azure Monitor, Log Analytics, Application Insights</td><td>CloudWatch, CloudWatch Logs Insights, X-Ray</td></tr>
+      <tr><td>Defender for Cloud / Sentinel</td><td>Security Hub, GuardDuty / Security Lake + SIEM</td></tr>
+      <tr><td>Bicep / ARM, Azure DevOps</td><td>CloudFormation / CDK, CodePipeline (or GitHub Actions on both)</td></tr>
+      <tr><td rowspan="3">Data &amp; AI</td><td>Microsoft Fabric, Synapse</td><td>Redshift, Glue, Athena, Lake Formation</td></tr>
+      <tr><td>Azure Databricks</td><td>Databricks on AWS, EMR</td></tr>
+      <tr><td>Azure OpenAI / AI Foundry</td><td>Amazon Bedrock / SageMaker</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="quiz">
+    <h2>6. Mapping quiz ▶</h2>
+    <p class="lead">Pick the closest equivalent on the other cloud. Questions alternate between directions.</p>
+    <div class="quiz">
+      <div class="q" id="qz-q"></div>
+      <div class="opts" id="qz-opts"></div>
+      <div class="res" id="qz-res"></div>
+      <div class="score" id="qz-score"></div>
+      <div style="margin-top:8px"><button id="qz-next">Next question →</button></div>
+    </div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="diff">
+    <h2>7. Differences that matter</h2>
+    <ul>
+      <li><b>Account model</b>: AWS accounts are the main isolation boundary and IAM lives inside each; Azure has one Entra tenant with many subscriptions and a resource group layer AWS lacks.</li>
+      <li><b>Identity</b>: AWS IAM policies are JSON documents with explicit allow/deny on actions and resources, evaluated with SCPs and permission boundaries; Azure RBAC assigns roles at scopes and uses Azure Policy for resource rules.</li>
+      <li><b>Networking</b>: AWS subnets live in one AZ and you think about NAT gateways per AZ; Azure subnets span zones. AWS charges for cross-AZ traffic; Azure does too in some cases, but it matters more on AWS.</li>
+      <li><b>Serverless</b>: Lambda runs one request per execution environment; Azure Functions instances handle many concurrent executions.</li>
+      <li><b>Messaging</b>: Azure has one rich broker (Service Bus); AWS composes SNS + SQS. EventBridge has archive and replay; Event Grid doesn’t.</li>
+      <li><b>Licensing</b>: Azure Hybrid Benefit makes Windows and SQL Server workloads cheaper on Azure.</li>
+      <li><b>Regions and zones</b>: every AWS region has at least 3 AZs; most, not all, Azure regions have zones, and Azure has region pairs.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Rapid-fire Q&amp;A</h2>
+    <details><summary>Azure SQL Database or Managed Instance for a lift-and-shift?</summary>Managed Instance if the database uses instance-level features (SQL Agent, cross-database queries, linked servers, CLR, Service Broker, Database Mail) or needs near-zero-downtime migration via MI link. SQL Database (or Hyperscale) for self-contained databases, with better elasticity and serverless options.</details>
+    <details><summary>What is the strangler fig pattern?</summary>Put a routing layer (YARP, API Management, Front Door rules) in front of the monolith, then move one route or capability at a time to new services, until the old system handles nothing and can be removed. Low risk, reversible at each step, delivers value early.</details>
+    <details><summary>How do you minimize downtime for a database migration?</summary>Use an online method that streams changes (MI link, log replay, replication) so the bulk copy happens while the source is live; rehearse; then a short cutover: stop writes, let replication catch up, switch, smoke test. Keep a rollback path.</details>
+    <details><summary>SQS + SNS vs Service Bus?</summary>Service Bus combines queues, topics with filtered subscriptions, sessions (FIFO per key), transactions and DLQ in one service. On AWS you combine SNS topics fanning out to SQS queues, use SQS FIFO with message group ids for ordering, and redrive policies for DLQs.</details>
+    <details><summary>Lambda vs Azure Functions in one sentence each?</summary>Lambda: one request per environment, concurrency-based scaling, 15-minute limit, provisioned concurrency and SnapStart for cold starts. Functions: many executions per instance, plans from Flex Consumption to Premium and Dedicated, bindings, Durable Functions for workflows.</details>
+    <details><summary>What would you migrate first in a big estate?</summary>Low-risk, high-learning workloads: stateless apps with few dependencies, non-production environments, or a new greenfield service, after the landing zone is in place. Then move in waves grouped by dependencies, leaving tightly coupled, high-risk systems (the core database) for when the team has experience and tested runbooks.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  // ---------- migration planner ----------
+  const METHODS = {
+    backup: { name: 'Backup, copy, restore', online: false, targets: ['mi', 'db'], dbNote: 'SQL Database can’t restore native backups: use BACPAC or DMS (offline) instead' },
+    bacpac: { name: 'BACPAC export/import', online: false, targets: ['mi', 'db'] },
+    lrs: { name: 'Log Replay Service / DMS online', online: true, targets: ['mi'] },
+    milink: { name: 'Managed Instance link', online: true, targets: ['mi'] },
+    repl: { name: 'Transactional replication', online: true, targets: ['mi', 'db'] }
+  };
+  function migrate(o) {
+    const m = METHODS[o.method];
+    const netGBh = o.mbps * 0.7 * 3600 / 8 / 1024;                              // usable GB per hour over the link
+    const blockers = [], warnings = [], steps = [];
+    if (!m.targets.includes(o.target)) blockers.push(m.name + ' doesn’t support Azure SQL Database as a target: choose Managed Instance or another method.');
+    if (o.method === 'backup' && o.target === 'db') blockers.push(m.dbNote);
+    if (o.target === 'db') {
+      if (o.agent) blockers.push('SQL Agent jobs don’t exist in SQL Database: move them to Elastic Jobs, Functions or Data Factory, or choose Managed Instance.');
+      if (o.xdb) blockers.push('Cross-database queries aren’t supported in SQL Database (only elastic query): merge databases or choose Managed Instance.');
+      if (o.clr) blockers.push('CLR assemblies aren’t supported in SQL Database: rewrite them or choose Managed Instance.');
+    }
+    if (o.method === 'repl' && o.nopk) blockers.push('Transactional replication needs a primary key on every published table.');
+    let initialH = 0, downtimeMin = 0, lagOk = true;
+    if (o.method === 'backup') {
+      const backupH = o.sizeGb / 300, copyH = o.sizeGb * 0.5 / netGBh, restoreH = o.sizeGb / 200;
+      downtimeMin = (backupH + copyH + restoreH) * 60 + 20;
+      steps.push(['Stop the app', 'downtime starts'], ['Full backup', fmtH(backupH)], ['Copy (compressed) to Azure', fmtH(copyH)], ['Restore', fmtH(restoreH)], ['Switch connection strings, smoke test', '20 min']);
+    } else if (o.method === 'bacpac') {
+      const exportH = o.sizeGb / 60, copyH = o.sizeGb * 0.4 / netGBh, importH = o.sizeGb / 40;
+      downtimeMin = (exportH + copyH + importH) * 60 + 20;
+      steps.push(['Stop the app', 'downtime starts'], ['Export BACPAC', fmtH(exportH)], ['Copy to Azure', fmtH(copyH)], ['Import', fmtH(importH)], ['Switch, smoke test', '20 min']);
+      if (o.sizeGb > 200) warnings.push('BACPAC is slow and single-threaded for large databases; it is meant for small ones.');
+    } else {
+      initialH = o.sizeGb * 0.5 / netGBh + o.sizeGb / 250;                     // seed copy + restore/initialize
+      lagOk = o.changeGb < netGBh * 0.8;
+      const cut = o.method === 'milink' ? 5 : o.method === 'repl' ? 10 : 15;
+      downtimeMin = lagOk ? cut + 10 : Infinity;
+      steps.push(['Initial seed (app online)', fmtH(initialH)], ['Continuous sync (app online)', lagOk ? 'keeps up: ' + o.changeGb + ' GB/h of changes vs ' + netGBh.toFixed(0) + ' GB/h link' : 'falls behind'], ['Stop writes, let it catch up', 'downtime starts'], [o.method === 'milink' ? 'Fail over the link' : o.method === 'repl' ? 'Stop replication, switch' : 'Complete the migration (last log restore)', cut + ' min'], ['Switch connection strings, smoke test', '10 min']);
+      if (!lagOk) blockers.push('Changes (' + o.changeGb + ' GB/h) arrive faster than the link can ship them (' + netGBh.toFixed(0) + ' GB/h): replication never catches up. Add bandwidth (ExpressRoute) or reduce change volume (index maintenance off during migration).');
+    }
+    if (!m.online && downtimeMin > 240) warnings.push('Several hours offline: plan a weekend window or switch to an online method.');
+    if (o.method === 'milink') warnings.push('MI link uses a distributed availability group: SQL Server 2016 or later, and you can fail back to SQL Server 2022.');
+    return { method: m.name, online: m.online, initialH, downtimeMin: blockers.length ? Infinity : downtimeMin, rawDowntime: downtimeMin, blockers, warnings, steps, netGBh, feasible: !blockers.length };
+  }
+  function fmtH(h) { return h === Infinity ? '∞' : h < 1 ? Math.max(1, Math.round(h * 60)) + ' min' : h < 48 ? h.toFixed(1) + ' h' : (h / 24).toFixed(1) + ' days'; }
+
+  // ---------- mapping quiz ----------
+  const PAIRS = [
+    ['Azure Functions', 'Lambda'], ['Service Bus queues', 'SQS'], ['Event Grid', 'EventBridge'], ['Event Hubs', 'Kinesis Data Streams'], ['Cosmos DB', 'DynamoDB'],
+    ['AKS', 'EKS'], ['Blob Storage', 'S3'], ['Managed identity', 'IAM role'], ['Key Vault secrets', 'Secrets Manager'], ['Application Insights', 'X-Ray'],
+    ['Front Door', 'CloudFront'], ['Application Gateway', 'Application Load Balancer'], ['Network security group', 'Security group'], ['Private endpoint', 'Interface VPC endpoint'], ['Management group', 'Organizational unit'],
+    ['Durable Functions', 'Step Functions'], ['API Management', 'API Gateway'], ['Bicep / ARM', 'CloudFormation'], ['Azure Cache for Redis', 'ElastiCache'], ['Container Apps', 'ECS on Fargate'],
+    ['Log Analytics', 'CloudWatch Logs'], ['Site Recovery', 'Elastic Disaster Recovery'], ['Azure OpenAI', 'Amazon Bedrock'], ['ExpressRoute', 'Direct Connect']
+  ];
+  function question(i) {
+    const p = PAIRS[i % PAIRS.length], toAws = i % 2 === 0, side = toAws ? 1 : 0;
+    const answer = p[side];
+    const opts = [answer];
+    for (let k = 1; opts.length < 4; k++) { const cand = PAIRS[(i * 7 + k * 5) % PAIRS.length][side]; if (!opts.includes(cand)) opts.push(cand); }
+    const rot = i % 4;                                                          // deterministic position of the answer
+    const ordered = opts.slice(1, 1 + rot).concat([answer], opts.slice(1 + rot));
+    return { prompt: (toAws ? 'Azure → AWS: ' : 'AWS → Azure: ') + p[1 - side], options: ordered, answer, pair: p };
+  }
+
+  // ---------- rendering ----------
+  const kpi = ([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>';
+  function renderMig() {
+    const o = { method: $('mg-m').value, target: $('mg-t').value, sizeGb: +$('mg-s').value, changeGb: +$('mg-c').value, mbps: +$('mg-b').value, agent: $('mg-agent').checked, xdb: $('mg-xdb').checked, clr: $('mg-clr').checked, nopk: $('mg-nopk').checked };
+    $('mg-sv').textContent = o.sizeGb >= 1000 ? (o.sizeGb / 1000).toFixed(1) + ' TB' : o.sizeGb + ' GB'; $('mg-cv').textContent = o.changeGb + ' GB'; $('mg-bv').textContent = o.mbps >= 1000 ? (o.mbps / 1000).toFixed(1) + ' Gbps' : o.mbps + ' Mbps';
+    const r = migrate(o);
+    $('mg-kpis').innerHTML = [
+      ['Feasible?', r.feasible ? 'yes' : 'no', r.feasible ? 'good' : 'bad', r.blockers.length ? r.blockers.length + ' blocker' + (r.blockers.length > 1 ? 's' : '') : 'no blockers'],
+      ['Downtime at cutover', r.feasible ? fmtH(r.downtimeMin / 60) : '–', !r.feasible ? 'bad' : r.downtimeMin <= 30 ? 'good' : r.downtimeMin <= 240 ? 'meh' : 'bad', r.online ? 'online method' : 'offline method'],
+      ['Initial sync (app online)', r.online ? fmtH(r.initialH) : 'n/a', '', 'while users keep working'],
+      ['Usable link throughput', r.netGBh.toFixed(0) + ' GB/h', '', '70% of bandwidth']].map(kpi).join('');
+    $('mg-tl').innerHTML = r.steps.map(([a, b]) => '<div class="' + (/downtime starts/.test(b) ? 'down' : '') + '"><b>' + b + '</b><span>' + a + '</span></div>').join('');
+    $('mg-note').innerHTML = (r.blockers.length ? '<b>Blockers:</b> ' + r.blockers.join(' ') + ' ' : '') + (r.warnings.length ? r.warnings.join(' ') : '') + (!r.blockers.length && !r.warnings.length ? 'A workable plan. Rehearse it end to end and time every step before the real cutover.' : '');
+    return r;
+  }
+
+  let qi = 0, right = 0, tried = 0, answered = false;
+  function showQ() {
+    answered = false;
+    const q = question(qi);
+    $('qz-q').textContent = (qi % PAIRS.length + 1) + '/' + PAIRS.length + '. ' + q.prompt;
+    $('qz-opts').innerHTML = q.options.map(op => '<button>' + op + '</button>').join('');
+    $('qz-res').textContent = '';
+    $('qz-opts').querySelectorAll('button').forEach(b => b.onclick = () => {
+      if (answered) return; answered = true; tried++;
+      const ok = b.textContent === q.answer; if (ok) right++;
+      b.classList.add(ok ? 'ok' : 'no');
+      $('qz-opts').querySelectorAll('button').forEach(x => { if (x.textContent === q.answer) x.classList.add('ok'); });
+      $('qz-res').textContent = (ok ? 'Correct: ' : 'Answer: ') + q.pair[0] + ' ↔ ' + q.pair[1] + '.';
+      $('qz-score').textContent = 'Score: ' + right + ' of ' + tried;
+    });
+  }
+  $('qz-next').onclick = () => { qi++; showQ(); };
+
+  ['mg-s', 'mg-c', 'mg-b'].forEach(id => { $(id).oninput = renderMig; });
+  ['mg-m', 'mg-t', 'mg-agent', 'mg-xdb', 'mg-clr', 'mg-nopk'].forEach(id => { $(id).onchange = renderMig; });
+  renderMig(); showQ();
+
+  window.__scenSim2 = { migrate, question, PAIRS };
+})();
+</script>
+</body>
+</html>

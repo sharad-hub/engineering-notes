@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Errors, Logging, OpenTelemetry and Health Checks</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #b45309; --c-soft: #fef3c7; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #451a03; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form .chk { flex-direction: row; align-items: center; gap: 6px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .tl { margin: 10px 0; font-size: .76rem; }
+  .tl .row { display: grid; grid-template-columns: 110px 1fr; gap: 8px; align-items: center; margin: 3px 0; }
+  .tl .cells { display: flex; height: 18px; border-radius: 4px; overflow: hidden; border: 1px solid var(--border); }
+  .tl .cells i { flex: 1; }
+  .tl .axis { display: flex; justify-content: space-between; color: var(--muted); margin-left: 118px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: .78rem; color: var(--muted); }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#b45309">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← ASP.NET Core topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔭 Errors, logging, OpenTelemetry and health checks</h1>
+    <p>Part 5 of the ASP.NET Core series. Consistent error responses with ProblemDetails and IExceptionHandler, structured logging with ILogger, distributed tracing and metrics with OpenTelemetry, and health checks wired to Kubernetes startup, liveness and readiness probes. With a probe timeline simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#errors">1. Errors &amp; ProblemDetails</a>
+    <a href="#logging">2. Structured logging with ILogger</a>
+    <a href="#perflog">3. Logging that scales</a>
+    <a href="#otel">4. OpenTelemetry</a>
+    <a href="#health">5. Health checks &amp; probes</a>
+    <a href="#sim">6. Probe timeline simulator ▶</a>
+    <a href="#dash">7. What to alert on</a>
+    <a href="#qa">8. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="errors">
+    <h2>1. Errors &amp; ProblemDetails</h2>
+<pre>builder.Services.AddProblemDetails(o =&gt; o.CustomizeProblemDetails = c =&gt;
+    c.ProblemDetails.Extensions["traceId"] = Activity.Current?.TraceId.ToString());
+builder.Services.AddExceptionHandler&lt;DomainExceptionHandler&gt;();   <span class="kw">// .NET 8+</span>
+
+app.UseExceptionHandler();        <span class="kw">// unhandled exception → 500 ProblemDetails, logged once</span>
+app.UseStatusCodePages();         <span class="kw">// bare 404/405 → ProblemDetails too</span>
+
+public class DomainExceptionHandler(IProblemDetailsService pds) : IExceptionHandler
+{
+    public async ValueTask&lt;bool&gt; TryHandleAsync(HttpContext ctx, Exception ex, CancellationToken ct)
+    {
+        if (ex is not OrderNotFoundException) return false;           <span class="kw">// let the next handler / default 500 deal with it</span>
+        ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+        return await pds.TryWriteAsync(new() { HttpContext = ctx, ProblemDetails = { Title = "Order not found" } });
+    }
+}</pre>
+    <ul>
+      <li>Every error has the same shape (RFC 9457: <code>type</code>, <code>title</code>, <code>status</code>, <code>detail</code>, <code>instance</code>, plus extensions such as <code>traceId</code> and validation <code>errors</code>). Clients and support can correlate with traces.</li>
+      <li>Never return stack traces or exception messages to clients in production (developer exception page only in Development).</li>
+      <li>Map expected failures explicitly (404, 409, 422) and keep 500 for real bugs, so 5xx alerts stay meaningful.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="logging">
+    <h2>2. Structured logging with ILogger</h2>
+<pre>logger.LogInformation("Order {OrderId} placed by {CustomerId} for {Total}", order.Id, customerId, total);   <span class="kw">// ✔ template</span>
+logger.LogInformation($"Order {order.Id} placed");                                                            <span class="kw">// ✘ interpolation: no fields, allocates always</span>
+
+using (logger.BeginScope(new Dictionary&lt;string, object&gt; { ["TenantId"] = tenantId }))   <span class="kw">// added to every log inside</span>
+{ … }</pre>
+    <ul>
+      <li><b>Message templates</b> keep named properties (<code>OrderId</code>) that you can query in Application Insights / Elastic / Loki, and the same template groups identical events.</li>
+      <li>Levels: Trace, Debug (dev), Information (business events, request summary), Warning (unexpected but handled), Error (operation failed), Critical (app unusable). Configure per category in <code>Logging:LogLevel</code>, e.g. <code>Microsoft.AspNetCore</code> at Warning.</li>
+      <li>Log exceptions with the exception parameter: <code>logger.LogError(ex, "Payment {PaymentId} failed", id)</code>. Log once, at the boundary that handles it.</li>
+      <li><b>Never log</b> secrets, tokens, passwords, full card numbers or unnecessary personal data. Use redaction (<code>Microsoft.Extensions.Compliance.Redaction</code>) for classified fields.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="perflog">
+    <h2>3. Logging that scales</h2>
+<pre>public static partial class Log
+{
+    [LoggerMessage(Level = LogLevel.Information, Message = "Order {OrderId} placed for {Total}")]
+    public static partial void OrderPlaced(this ILogger logger, int orderId, decimal total);   <span class="kw">// source generated, no boxing</span>
+}</pre>
+    <ul>
+      <li>Source-generated <code>[LoggerMessage]</code> methods check <code>IsEnabled</code> first and avoid boxing and parsing the template on each call.</li>
+      <li>Volume is cost: at 2,000 req/s, five Information logs per request is 864 million log lines a day. Log a request summary instead of every step, sample (OpenTelemetry log sampling), and keep debug logs off in production.</li>
+      <li>Serilog or NLog are fine as providers; keep application code on <code>ILogger&lt;T&gt;</code> so the backend can change.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="otel">
+    <h2>4. OpenTelemetry</h2>
+<pre>builder.Services.AddOpenTelemetry()
+    .ConfigureResource(r =&gt; r.AddService("orders-api"))
+    .WithTracing(t =&gt; t.AddAspNetCoreInstrumentation().AddHttpClientInstrumentation().AddSqlClientInstrumentation()
+                       .AddSource("Orders"))
+    .WithMetrics(m =&gt; m.AddAspNetCoreInstrumentation().AddRuntimeInstrumentation().AddMeter("Orders"))
+    .UseOtlpExporter();                         <span class="kw">// or .UseAzureMonitor() (Azure Monitor distro)</span>
+builder.Logging.AddOpenTelemetry(o =&gt; o.IncludeScopes = true);
+
+private static readonly ActivitySource Source = new("Orders");
+private static readonly Counter&lt;long&gt; Placed = new Meter("Orders").CreateCounter&lt;long&gt;("orders.placed");
+
+using var activity = Source.StartActivity("ReserveStock");   <span class="kw">// custom span</span>
+activity?.SetTag("order.id", id);
+Placed.Add(1, new KeyValuePair&lt;string, object?&gt;("region", region));</pre>
+    <ul>
+      <li><b>Traces</b>: a trace ID follows the request across services via the W3C <code>traceparent</code> header (HttpClient and ASP.NET Core propagate it automatically). Each hop is a span with timing and tags.</li>
+      <li><b>Metrics</b>: aggregated numbers (request rate, duration histograms, errors, runtime counters). Cheap to keep; base alerts and SLOs on them. Keep tag cardinality low (no user IDs as tags).</li>
+      <li><b>Logs</b> are correlated with the current trace and span IDs automatically.</li>
+      <li>.NET uses its own APIs (<code>ActivitySource</code>, <code>Meter</code>, <code>ILogger</code>); OpenTelemetry collects and exports them. Send OTLP to a Collector, which can sample (tail sampling keeps all errors and slow traces) and fan out to Azure Monitor, Grafana, Datadog or X-Ray.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="health">
+    <h2>5. Health checks &amp; probes</h2>
+<pre>builder.Services.AddHealthChecks()
+    .AddCheck("self", () =&gt; HealthCheckResult.Healthy(), tags: ["live"])
+    .AddSqlServer(cs, tags: ["ready"])
+    .AddRedis(redisCs, tags: ["ready"]);
+
+app.MapHealthChecks("/health/live",  new() { Predicate = c =&gt; c.Tags.Contains("live") }).AllowAnonymous();
+app.MapHealthChecks("/health/ready", new() { Predicate = c =&gt; c.Tags.Contains("ready") }).AllowAnonymous();</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Probe</th><th>Question</th><th>On failure</th><th>Should check</th></tr>
+      <tr><td><b>Startup</b></td><td>Has the app finished starting?</td><td>Restart after the threshold</td><td>Same as liveness; generous threshold for slow starts</td></tr>
+      <tr><td><b>Liveness</b></td><td>Is the process stuck beyond repair?</td><td><b>Container is restarted</b></td><td>Only the process itself. <b>Never dependencies.</b></td></tr>
+      <tr><td><b>Readiness</b></td><td>Can it serve traffic right now?</td><td>Removed from Service endpoints (no restart)</td><td>Warm-up done, critical dependencies reachable</td></tr>
+    </table></div>
+    <div class="callout warn">If liveness checks the database, a database outage restarts every pod at once: they come back with cold caches, in back-off, just when the database recovers. Use readiness for dependencies, and consider whether even readiness should fail for a dependency every pod shares (removing all pods turns degraded service into none).</div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="sim">
+    <h2>6. Probe timeline simulator ▶</h2>
+    <p class="lead">One pod over 4 minutes. The database has an outage. Liveness runs every 10 s and readiness every 5 s, both with failureThreshold 3; the startup probe runs every 5 s.</p>
+    <div class="form">
+      <label><span>App startup time <b id="pr-sv"></b></span><input type="range" id="pr-s" min="5" max="90" step="5" value="40"></label>
+      <label><span>Liveness initialDelaySeconds <b id="pr-iv"></b></span><input type="range" id="pr-i" min="0" max="60" step="5" value="10"></label>
+      <label><span>Database outage at <b id="pr-ov"></b></span><input type="range" id="pr-o" min="0" max="200" step="5" value="100"></label>
+      <label><span>Outage duration <b id="pr-dv"></b></span><input type="range" id="pr-d" min="0" max="120" step="5" value="45"></label>
+      <label class="chk"><input type="checkbox" id="pr-sp" checked> Startup probe (failureThreshold 24 → 120 s)</label>
+      <label class="chk"><input type="checkbox" id="pr-ld" checked> Liveness checks the database</label>
+      <label class="chk"><input type="checkbox" id="pr-rd" checked> Readiness checks the database</label>
+    </div>
+    <div class="tl" id="pr-tl"></div>
+    <div class="legend"><span><i style="background:#94a3b8"></i>starting</span><span><i style="background:#16a34a"></i>running / in rotation</span><span><i style="background:#f59e0b"></i>back-off</span><span><i style="background:#dc2626"></i>DB down / serving errors</span><span><i style="background:#e2e8f0"></i>out of rotation</span></div>
+    <div class="kpis" id="pr-kpis"></div>
+    <div class="callout info" id="pr-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="dash">
+    <h2>7. What to alert on</h2>
+    <ul>
+      <li><b>Symptoms, not causes</b>: error rate and latency per endpoint against SLOs (burn-rate alerts), from metrics.</li>
+      <li><b>Saturation</b>: CPU, memory vs limit, thread pool queue length, connection pool usage, GC % (scenarios lesson).</li>
+      <li><b>Dependencies</b>: dependency failure rate and latency from client spans; circuit breaker state.</li>
+      <li><b>Platform</b>: pod restarts (and their reason: OOMKilled, liveness), readiness flapping, failed deployments.</li>
+      <li>Dashboards answer "what is happening"; traces and logs answer "why". Link alerts to runbooks.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Interview Q&amp;A</h2>
+    <details><summary>Liveness vs readiness vs startup probes?</summary>Liveness: is the process healthy; failing restarts the container, so it should only check the process itself. Readiness: can it take traffic now; failing removes it from the Service without a restart, so it can include warm-up and critical dependencies. Startup: gives slow-starting apps time; liveness and readiness start only after it succeeds.</details>
+    <details><summary>Why is checking the database in a liveness probe a bad idea?</summary>A database problem isn’t fixed by restarting the app. During an outage all pods fail liveness together and restart repeatedly, entering CrashLoopBackOff with growing delays; when the database comes back the pods are still in back-off or starting cold, so recovery takes much longer and the restart storm can hit the database too.</details>
+    <details><summary>How do you make errors consistent across an API?</summary>AddProblemDetails plus UseExceptionHandler (with IExceptionHandler implementations for known exception types) and UseStatusCodePages, validation returning ValidationProblemDetails, and a traceId extension so clients and support can find the trace. No stack traces outside Development.</details>
+    <details><summary>Why use message templates instead of string interpolation in logs?</summary>Templates keep named, queryable properties and a constant message for grouping, and the formatting work is skipped when the level is disabled. Interpolation produces a flat string, always allocates, and loses structure. For hot paths use the LoggerMessage source generator.</details>
+    <details><summary>How does a trace follow a request across services?</summary>W3C Trace Context: the caller sends a traceparent header with the trace ID and parent span ID; ASP.NET Core starts a server Activity with that parent, HttpClient instrumentation adds the header to outgoing calls, and messaging libraries carry it in message headers. OpenTelemetry exports spans that share the trace ID so the backend can draw the full tree.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  function probes(o) {
+    const T = 240, out = [];
+    let start = 0, restarts = 0, backoffUntil = 0, startupPassed = !o.startupProbe, sf = 0, lf = 0, rf = 0, ready = false, livenessFrom = o.initDelay;
+    const doRestart = t => {
+      restarts++;
+      const delay = restarts === 1 ? 0 : Math.min(300, 10 * Math.pow(2, restarts - 2));   // kubelet back-off: 0, 10, 20, 40 … s
+      backoffUntil = t + 1 + delay; start = backoffUntil; ready = false; sf = lf = rf = 0; startupPassed = !o.startupProbe; livenessFrom = o.initDelay;
+    };
+    for (let t = 0; t < T; t++) {
+      const db = !(t >= o.outAt && t < o.outAt + o.outDur);
+      if (t < backoffUntil) { out.push({ t, proc: 'backoff', ready: false, db }); continue; }
+      const age = t - start, up = age >= o.startup;
+      const live = up && (!o.liveDb || db), readyOk = up && (!o.readyDb || db);
+      let restarted = false;
+      if (!startupPassed) {
+        if (age > 0 && age % 5 === 0) {
+          if (up) { startupPassed = true; livenessFrom = age; } else if (++sf >= 24) { doRestart(t); restarted = true; }
+        }
+      } else {
+        if (age >= livenessFrom && (age - livenessFrom) % 10 === 0) { if (live) lf = 0; else if (++lf >= 3) { doRestart(t); restarted = true; } }
+        if (!restarted && age > 0 && age % 5 === 0) { if (readyOk) { rf = 0; ready = true; } else if (++rf >= 3 || !ready) { ready = false; } }
+      }
+      out.push({ t, proc: restarted ? 'backoff' : up ? 'running' : 'starting', ready: !restarted && ready, db, up: up && !restarted });
+    }
+    const outEnd = o.outAt + o.outDur;
+    const errSec = out.filter(s => s.ready && !s.db).length;
+    const firstReady = out.findIndex(s => s.ready);
+    const rec = o.outDur > 0 ? out.findIndex(s => s.t >= outEnd && s.ready) : -1;
+    const notReady = out.filter(s => !s.ready).length;
+    return { out, restarts, errSec, firstReady, recovery: o.outDur > 0 && outEnd < T ? (rec >= 0 ? rec - outEnd : null) : 0, notReady, crashLoop: restarts >= 3 && firstReady < 0 };
+  }
+  const C = { starting: '#94a3b8', running: '#16a34a', backoff: '#f59e0b' };
+  function render() {
+    const o = { startup: +$('pr-s').value, initDelay: +$('pr-i').value, outAt: +$('pr-o').value, outDur: +$('pr-d').value, startupProbe: $('pr-sp').checked, liveDb: $('pr-ld').checked, readyDb: $('pr-rd').checked };
+    $('pr-sv').textContent = o.startup + ' s'; $('pr-iv').textContent = o.initDelay + ' s'; $('pr-ov').textContent = o.outAt + ' s'; $('pr-dv').textContent = o.outDur + ' s';
+    const r = probes(o);
+    const step = 2, cells = f => { let h = ''; for (let i = 0; i < r.out.length; i += step) h += '<i style="background:' + f(r.out[i]) + '"></i>'; return h; };
+    $('pr-tl').innerHTML =
+      '<div class="row"><span>Database</span><div class="cells">' + cells(s => s.db ? '#16a34a' : '#dc2626') + '</div></div>' +
+      '<div class="row"><span>Container</span><div class="cells">' + cells(s => C[s.proc]) + '</div></div>' +
+      '<div class="row"><span>In rotation</span><div class="cells">' + cells(s => s.ready ? (s.db ? '#16a34a' : '#dc2626') : '#e2e8f0') + '</div></div>' +
+      '<div class="axis"><span>0 s</span><span>60 s</span><span>120 s</span><span>180 s</span><span>240 s</span></div>';
+    $('pr-kpis').innerHTML = [['Restarts', r.restarts, r.restarts ? 'bad' : 'good', r.crashLoop ? 'CrashLoopBackOff' : 'liveness kills'], ['First ready', r.firstReady >= 0 ? r.firstReady + ' s' : 'never', r.firstReady < 0 ? 'bad' : r.firstReady > 60 ? 'meh' : 'good', 'after pod start'], ['Recovery after DB returns', o.outDur === 0 || o.outAt + o.outDur >= 240 ? '—' : r.recovery == null ? '> ' + (240 - o.outAt - o.outDur) + ' s' : r.recovery + ' s', r.recovery == null ? 'bad' : r.recovery > 30 ? 'meh' : 'good', 'until back in rotation'], ['Serving errors', r.errSec + ' s', r.errSec > 20 ? 'meh' : 'good', 'in rotation while DB down']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const killWindow = o.initDelay + 20;
+    $('pr-note').innerHTML = r.crashLoop ? 'The app needs ' + o.startup + ' s to start but liveness kills it after ' + killWindow + ' s (initialDelay + 3 failures × 10 s): a crash loop that never ends. Add a startup probe (or raise initialDelaySeconds).' :
+      o.liveDb && r.restarts && o.outDur ? 'Liveness checks the database, so the outage restarted the container ' + r.restarts + ' time(s). After the DB came back the pod was still in back-off or starting, adding ' + (r.recovery == null ? 'minutes' : r.recovery + ' s') + ' of downtime. Uncheck “Liveness checks the database”.' :
+      !o.readyDb && o.outDur ? 'Readiness ignores the database, so the pod stays in rotation and returns errors for ' + r.errSec + ' s. That can be right if the app degrades gracefully (cached data, queued writes); otherwise readiness should reflect critical dependencies.' :
+      'Readiness takes the pod out of rotation during the outage and puts it back within seconds after the database returns, with no restarts: the intended behavior.';
+    return r;
+  }
+  ['pr-s', 'pr-i', 'pr-o', 'pr-d'].forEach(id => { $(id).oninput = render; });
+  ['pr-sp', 'pr-ld', 'pr-rd'].forEach(id => { $(id).onchange = render; });
+  render();
+
+  window.__probeSim = { probes };
+})();
+</script>
+</body>
+</html>

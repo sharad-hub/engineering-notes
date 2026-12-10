@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Service Bus vs Event Grid vs Event Hubs: Choosing Azure Messaging (and SQS, SNS, EventBridge, Kinesis)</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #db2777; --c-soft: #fce7f3; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #500724; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .rank { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+  .svc { border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; background: var(--bg); }
+  .svc.win { border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok) inset; }
+  .svc.out { opacity: .6; }
+  .svc h4 { margin: 0 0 4px; display: flex; justify-content: space-between; font-size: .95rem; }
+  .svc h4 small { font: 600 .8rem Consolas, monospace; color: var(--muted); }
+  .svc ul { margin: 2px 0 0 18px; padding: 0; font-size: .82rem; }
+  .svc li.plus { color: var(--ok); } .svc li.minus { color: var(--warn); } .svc li.block { color: var(--bad); font-weight: 600; }
+  .drill { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; background: var(--bg); }
+  .drill .q { font-weight: 600; margin-bottom: 8px; }
+  .drill .opts { display: flex; flex-wrap: wrap; gap: 6px; }
+  .drill .res { margin-top: 8px; font-size: .88rem; }
+  .drill .res.ok b { color: var(--ok); } .drill .res.no b { color: var(--bad); }
+  .score { font-size: .82rem; color: var(--muted); margin-top: 6px; }
+</style>
+</head>
+<body style="--accent:#db2777">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure Cloud topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>📬 Service Bus vs Event Grid vs Event Hubs</h1>
+    <p>Part 6 of the Azure &amp; AWS Cloud series. Commands vs events vs streams, what each Azure messaging service is built for, delivery and ordering guarantees, retries and dead-lettering, how they combine in real architectures, and the SQS, SNS, EventBridge and Kinesis equivalents. With a requirements-based service chooser and a scenario drill</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#kinds">1. Messages, events and streams</a>
+    <a href="#sb">2. Service Bus in one page</a>
+    <a href="#eg">3. Event Grid</a>
+    <a href="#eh">4. Event Hubs in one page</a>
+    <a href="#compare">5. Side-by-side comparison</a>
+    <a href="#chooser">6. Service chooser ▶</a>
+    <a href="#combos">7. Combining them</a>
+    <a href="#drill">8. Scenario drill ▶</a>
+    <a href="#aws">9. The AWS side</a>
+    <a href="#qa">10. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="kinds">
+    <h2>1. Messages, events and streams</h2>
+    <p>The question “which messaging service?” is mostly answered by asking <b>what kind of thing you are sending</b>.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Kind</th><th>Meaning</th><th>Sender expects</th><th>Example</th><th>Fits</th></tr>
+      <tr><td><b>Command / message</b></td><td>“Please do this”: the payload is the work</td><td>Exactly one consumer processes it, reliably, maybe in order</td><td><code>ChargePayment</code>, <code>SendInvoice</code></td><td>Service Bus queue</td></tr>
+      <tr><td><b>Discrete event</b> (notification)</td><td>“This happened”: a fact, often small, with a link to the data</td><td>Nothing; zero or many subscribers react</td><td><code>BlobCreated</code>, <code>OrderShipped</code></td><td>Event Grid</td></tr>
+      <tr><td><b>Event stream</b> (telemetry)</td><td>A continuous series of events analyzed together</td><td>High throughput, ordering per key, replay</td><td>Clickstream, IoT readings, logs, CDC</td><td>Event Hubs</td></tr>
+    </table></div>
+    <p>A business event like <code>OrderPlaced</code> can be either: if subscribers must each process it reliably (billing, shipping) publish it to a <b>Service Bus topic</b>; if it just notifies interested parties with push delivery, use <b>Event Grid</b>; if analytics needs the full history, also stream it to <b>Event Hubs</b>.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="sb">
+    <h2>2. Service Bus in one page</h2>
+    <p>A full enterprise broker (covered in depth in the <a href="servicebus-deep-dive.html">Service Bus deep dive</a>). Consumers <b>pull</b> messages with a peek-lock, settle them (complete, abandon, dead-letter, defer) and the broker tracks each message individually.</p>
+    <ul>
+      <li>Queues (point-to-point) and topics with subscriptions and SQL/correlation filters (pub/sub with durable copies per subscriber).</li>
+      <li><b>Sessions</b> for FIFO per key, duplicate detection, scheduled messages, deferral, transactions across entities, dead-letter queue with max delivery count.</li>
+      <li>Messages up to 256 KB (Standard) or 100 MB (Premium). Premium has dedicated messaging units, VNet/private endpoints, geo-replication.</li>
+      <li>No replay: once completed, a message is gone.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="eg">
+    <h2>3. Event Grid</h2>
+    <p>A serverless event router. Publishers (Azure services or your code) send events to a <b>topic</b>; <b>event subscriptions</b> filter them and <b>push</b> each event to a handler: Functions, a webhook, Service Bus, Storage Queue, Event Hubs, Logic Apps.</p>
+    <ul>
+      <li><b>System topics</b>: built-in events from Azure resources (Blob created/deleted, resource group changes, Key Vault secret near expiry, ACR image pushed, Container Apps / AKS events).</li>
+      <li><b>Custom topics</b> and <b>namespace topics</b> for your own events; supports the CloudEvents 1.0 schema. Namespaces add <b>pull delivery</b> (consumers receive and acknowledge like a queue) and an MQTT broker for IoT devices.</li>
+      <li>Filtering on event type, subject prefix/suffix and advanced filters on data fields, so a handler only gets what it needs.</li>
+      <li><b>Delivery</b>: at-least-once, no ordering guarantee. Retries with exponential backoff for up to 24 hours (configurable, up to 30 attempts); after that, events go to a <b>dead-letter</b> blob container if you configured one, or are dropped.</li>
+      <li>Webhook handlers must validate the subscription (validation handshake) and should return 2xx fast and process asynchronously.</li>
+      <li>Pricing per operation; very high fan-out at low cost; near real-time (sub-second) push.</li>
+    </ul>
+<pre><span class="kw">// Publishing a custom event (CloudEvents schema) with a managed identity</span>
+var client = new EventGridPublisherClient(new Uri(topicEndpoint), new DefaultAzureCredential());
+await client.SendEventAsync(new CloudEvent("/orders", "Shop.Order.Shipped", new { orderId, carrier })
+{ Subject = $"tenants/{tenantId}/orders/{orderId}" });</pre>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="eh">
+    <h2>4. Event Hubs in one page</h2>
+    <p>A partitioned, append-only log for ingesting millions of events per second (covered in depth in the <a href="eventhub-consumer.html">Event Hubs consumer lesson</a>).</p>
+    <ul>
+      <li>Producers send with an optional partition key; events with the same key go to the same partition and stay in order.</li>
+      <li>Consumers read with an offset, in <b>consumer groups</b> (independent readers of the whole stream), and <b>checkpoint</b> their position in Blob storage. The broker does not track individual messages: no per-message ack, no DLQ.</li>
+      <li><b>Retention</b> (1–7 days Standard, up to 90 days Premium/Dedicated) allows <b>replay</b> from any point. Capture writes the stream to Blob / Data Lake as Avro or Parquet.</li>
+      <li>Kafka-compatible endpoint: existing Kafka clients work by changing the connection settings.</li>
+      <li>Capacity: throughput units (Standard, about 1 MB/s or 1,000 events/s ingress each) or processing units (Premium) or dedicated clusters.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="compare">
+    <h2>5. Side-by-side comparison</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Service Bus</th><th>Event Grid</th><th>Event Hubs</th><th>Storage Queue</th></tr>
+      <tr><td>Built for</td><td>Business messages, commands</td><td>Reactive event notification</td><td>Telemetry and event streams</td><td>Simple, cheap work queues</td></tr>
+      <tr><td>Delivery</td><td>Pull, peek-lock, per-message settle</td><td>Push (or pull with namespaces)</td><td>Pull by offset from partitions</td><td>Pull with visibility timeout</td></tr>
+      <tr><td>Ordering</td><td>FIFO per session</td><td>None</td><td>Per partition (partition key)</td><td>None</td></tr>
+      <tr><td>Replay</td><td>No</td><td>No</td><td>Yes, within retention</td><td>No</td></tr>
+      <tr><td>Failed messages</td><td>DLQ, max delivery count</td><td>Retry up to 24 h, then dead-letter blob</td><td>Consumer’s problem (park in a store)</td><td>Dequeue count, manual poison queue</td></tr>
+      <tr><td>Fan-out</td><td>Topics + subscriptions (up to 2,000)</td><td>Many subscriptions with filters</td><td>Consumer groups</td><td>No</td></tr>
+      <tr><td>Throughput</td><td>Thousands/s per messaging unit</td><td>Millions/s</td><td>Millions/s</td><td>~2,000/s per queue</td></tr>
+      <tr><td>Max size</td><td>256 KB / 100 MB Premium</td><td>1 MB</td><td>1 MB</td><td>64 KB</td></tr>
+      <tr><td>Transactions, duplicate detection, scheduling</td><td>Yes</td><td>No</td><td>No (idempotent producer in Premium/Kafka)</td><td>Visibility delay only</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="chooser">
+    <h2>6. Service chooser ▶</h2>
+    <p class="lead">Describe the requirement. The chooser scores each service, crosses out services that can’t meet a hard requirement and estimates the monthly cost at that volume (rough list prices, illustrative only).</p>
+    <div class="form">
+      <label><span>What are you sending?</span><select id="mc-kind"><option value="command">Commands / work items</option><option value="notify">Notifications that something happened</option><option value="stream">A stream of telemetry / events</option></select></label>
+      <label><span>Messages per second <b id="mc-ratev"></b></span><input type="range" id="mc-rate" min="0" max="5" step="0.1" value="1.7"></label>
+      <label><span>Ordering</span><select id="mc-order"><option value="none">Not needed</option><option value="key">In order per key (customer, device)</option></select></label>
+      <label><span>Independent subscribers <b id="mc-fanv"></b></span><input type="range" id="mc-fan" min="1" max="20" step="1" value="1"></label>
+      <label><span>Message size <b id="mc-sizev"></b></span><input type="range" id="mc-size" min="1" max="1024" step="1" value="4"></label>
+      <label class="ck"><input type="checkbox" id="mc-replay"> Must replay history</label>
+      <label class="ck"><input type="checkbox" id="mc-txn"> Transactions / duplicate detection</label>
+      <label class="ck"><input type="checkbox" id="mc-dlq" checked> Per-message retry and dead-lettering</label>
+      <label class="ck"><input type="checkbox" id="mc-push"> Push to handlers (webhooks / Functions)</label>
+    </div>
+    <div class="rank" id="mc-rank"></div>
+    <div class="callout info" id="mc-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="combos">
+    <h2>7. Combining them</h2>
+    <p>Real systems use more than one. Common shapes:</p>
+    <ul>
+      <li><b>Event Grid → Service Bus queue → worker</b>: a blob upload raises <code>BlobCreated</code>; Event Grid delivers it into a queue so a worker can process it with peek-lock, retries, DLQ and controlled concurrency, rather than a push storm hitting a webhook.</li>
+      <li><b>Transactional outbox → Service Bus topic</b>: the order service writes the order and an outbox row in one SQL transaction; a relay publishes <code>OrderPlaced</code> to a topic with billing, shipping and email subscriptions (see the microservices messaging lessons).</li>
+      <li><b>Event Hubs → Stream Analytics / Fabric / Databricks</b>: telemetry flows into a hub; one consumer group feeds real-time dashboards, another Capture writes Parquet to the lake.</li>
+      <li><b>Event Hubs → Function → Service Bus</b>: a stream processor detects “temperature above threshold for 5 minutes” and sends a <code>DispatchTechnician</code> command to a queue.</li>
+      <li><b>Cosmos DB change feed → Event Grid / Service Bus</b>: publish domain events from data changes without dual writes.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="drill">
+    <h2>8. Scenario drill ▶</h2>
+    <p class="lead">Pick the best primary service for each scenario. Answers explain the trade-off.</p>
+    <div class="drill">
+      <div class="q" id="dr-q"></div>
+      <div class="opts" id="dr-opts"></div>
+      <div class="res" id="dr-res"></div>
+      <div class="score" id="dr-score"></div>
+      <div style="margin-top:8px"><button id="dr-next">Next scenario →</button></div>
+    </div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="aws">
+    <h2>9. The AWS side</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Azure</th><th>AWS</th><th>Notes</th></tr>
+      <tr><td>Service Bus queue</td><td>SQS (Standard or FIFO)</td><td>FIFO queues with message group id ≈ sessions; DLQ via redrive policy; visibility timeout ≈ lock</td></tr>
+      <tr><td>Service Bus topic + subscriptions</td><td>SNS topic → SQS queues (fan-out), or Amazon MQ</td><td>SNS filter policies ≈ subscription filters</td></tr>
+      <tr><td>Event Grid</td><td>EventBridge</td><td>Event buses, rules with event patterns, schema registry, archive and replay, Pipes; AWS service events land on the default bus</td></tr>
+      <tr><td>Event Hubs</td><td>Kinesis Data Streams, or MSK (managed Kafka)</td><td>Shards ≈ partitions; Firehose ≈ Capture</td></tr>
+      <tr><td>Storage Queue</td><td>SQS Standard</td><td></td></tr>
+      <tr><td>Event Grid MQTT broker</td><td>IoT Core</td><td></td></tr>
+    </table></div>
+    <p>A notable difference: EventBridge can <b>archive and replay</b> events, which Event Grid cannot. In Azure you would add Event Hubs for replay.</p>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="qa">
+    <h2>10. Interview Q&amp;A</h2>
+    <details><summary>Service Bus, Event Grid and Event Hubs: when do you use each?</summary>Service Bus for business messages that must each be processed reliably: commands, workflows, ordered per-entity processing, transactions, DLQ. Event Grid for reacting to discrete events with push delivery and filtering, especially Azure resource events, at very low cost. Event Hubs for high-volume streams of telemetry or events that are processed in bulk, need ordering per partition key and replay. The kind of payload (command, notification, stream) usually decides it.</details>
+    <details><summary>Why not use Event Hubs for business commands?</summary>Event Hubs tracks a consumer’s position per partition, not individual messages. There is no per-message lock, no dead-letter queue, no delivery count. One poison message blocks its partition unless you park it somewhere yourself, and you can’t retry one message without replaying from a checkpoint. Service Bus handles all of that for you.</details>
+    <details><summary>A webhook subscribed to Event Grid is being overwhelmed during spikes. What do you do?</summary>Event Grid pushes as fast as events arrive and retries failures with backoff, which can amplify load. Put a Service Bus or Storage queue in between (Event Grid supports them as handlers), let workers pull at a controlled concurrency, and scale workers on queue length. Also tighten subscription filters, and configure a dead-letter destination so events aren’t lost after 24 hours of retries.</details>
+    <details><summary>How do you guarantee ordering per customer?</summary>Service Bus: sessions with SessionId = customerId; one receiver holds a session lock at a time. Event Hubs: partition key = customerId; one consumer per partition processes in order. Event Grid and Storage Queues give no ordering. Remember retries can still reorder side effects, so keep handlers idempotent and version-aware.</details>
+    <details><summary>We need to reprocess last week’s events after a bug fix. Which service allows that?</summary>Event Hubs, if retention covers it (or Capture files in the lake), by resetting a consumer group’s checkpoint. Service Bus and Event Grid delete messages once delivered. If replay matters, design for it: keep an event store, Capture, or a copy in Event Hubs. On AWS, EventBridge archive and replay or Kinesis retention.</details>
+    <details><summary>Map these to AWS: Service Bus topic, Event Grid, Event Hubs.</summary>Service Bus topic ≈ SNS fan-out to SQS queues (or SQS FIFO for ordered queues). Event Grid ≈ EventBridge (rules, patterns, AWS service events, plus archive/replay). Event Hubs ≈ Kinesis Data Streams, or MSK when you want Kafka itself.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const NAMES = { sb: 'Service Bus', eg: 'Event Grid', eh: 'Event Hubs', sq: 'Storage Queue' };
+
+  function cost(id, o) {
+    const perMonth = o.rate * 3600 * 730, mOps = perMonth / 1e6;
+    if (id === 'sb') {
+      const premium = o.sizeKb > 256 || o.rate > 1500;
+      if (premium) { const mu = Math.max(1, Math.ceil(o.rate / 4000)); return { cost: mu * 677, tier: 'Premium, ' + mu + ' MU' }; }
+      return { cost: 10 + Math.max(0, mOps * (1 + o.fanout) - 13) * 0.8, tier: 'Standard' };
+    }
+    if (id === 'eg') return { cost: Math.max(0, mOps * (1 + o.fanout) * Math.ceil(o.sizeKb / 64) - 0.1) * 0.6, tier: 'per operation' };
+    if (id === 'eh') { const tu = Math.max(1, Math.ceil(Math.max(o.rate / 1000, o.rate * o.sizeKb / 1024))); return { cost: tu * 0.03 * 730 + mOps * 0.028, tier: tu + ' TU (Standard)' }; }
+    return { cost: mOps * 2 * 0.04, tier: 'pay per operation' };
+  }
+
+  function recommend(o) {
+    const svc = {};
+    const add = (id, pts, text, kind) => { svc[id].score += pts; svc[id].why.push([kind || (pts >= 0 ? 'plus' : 'minus'), text]); };
+    const block = (id, text) => { svc[id].blocked = true; svc[id].why.push(['block', text]); };
+    for (const id of Object.keys(NAMES)) svc[id] = { id, name: NAMES[id], score: 0, why: [], blocked: false };
+    // kind of payload
+    if (o.kind === 'command') { add('sb', 3, 'built for commands with per-message settlement'); add('sq', 1, 'fine for simple work items'); add('eg', -2, 'events, not commands: no consumer owns the work'); add('eh', -2, 'a log, not a work queue'); }
+    if (o.kind === 'notify') { add('eg', 3, 'designed for discrete event notification'); add('sb', 1, 'topics work if each subscriber must process reliably'); add('eh', -1, 'overkill for occasional notifications'); }
+    if (o.kind === 'stream') { add('eh', 3, 'designed for high-volume streams'); add('sb', -2, 'per-message broker overhead for telemetry'); add('eg', -1, 'push per event is costly for streams'); add('sq', -2, 'no partitions, no ordering'); }
+    // ordering
+    if (o.order === 'key') { add('sb', 2, 'sessions give FIFO per key'); add('eh', 2, 'partition key keeps order per key'); block('eg', 'no ordering guarantee'); block('sq', 'no ordering guarantee'); }
+    // replay
+    if (o.replay) { add('eh', 3, 'retention allows replay from any offset'); block('sb', 'messages are gone once completed'); block('eg', 'no replay (EventBridge has it, Event Grid doesn’t)'); block('sq', 'no replay'); }
+    // transactions
+    if (o.txn) { add('sb', 3, 'transactions, duplicate detection, scheduling'); block('eg', 'no transactions or duplicate detection'); block('eh', 'no broker-side transactions'); block('sq', 'no transactions'); }
+    // dead-lettering
+    if (o.dlq) { add('sb', 2, 'DLQ with max delivery count'); add('eg', 1, 'retries for 24 h, then dead-letter blob'); add('eh', -2, 'no per-message retry or DLQ'); add('sq', 0, 'dequeue count; you move poison messages yourself', 'minus'); }
+    // fan-out
+    if (o.fanout > 1) { add('eg', 2, 'cheap fan-out with filters per subscription'); add('sb', 1, 'topic with one subscription per subscriber'); add('eh', 1, 'one consumer group per subscriber'); block('sq', 'one consumer group only'); }
+    // push
+    if (o.push) { add('eg', 2, 'pushes to webhooks, Functions and queues'); add('sb', 0, 'pull, but Functions triggers hide that', 'plus'); add('eh', 0, 'pull; Functions trigger reads batches', 'plus'); }
+    // throughput
+    if (o.rate > 20000) { add('eh', 2, 'scales to millions of events/s'); add('eg', 1, 'scales very high'); add('sb', -3, 'needs many Premium messaging units'); block('sq', 'about 2,000 messages/s per queue'); }
+    else if (o.rate > 2000) { add('eh', 1, 'comfortable at this rate'); add('sb', -1, 'needs Premium at this rate'); block('sq', 'about 2,000 messages/s per queue'); }
+    // size
+    if (o.sizeKb > 1024) { block('eg', 'max 1 MB'); block('eh', 'max 1 MB'); }
+    if (o.sizeKb > 256) { add('sb', 0, 'large messages need Premium (up to 100 MB); consider the claim-check pattern', 'minus'); }
+    if (o.sizeKb > 64) block('sq', 'max 64 KB');
+    if (o.kind === 'command' && o.order === 'none' && o.fanout === 1 && !o.txn && !o.dlq && !o.replay && o.rate <= 2000 && o.sizeKb <= 64) add('sq', 3, 'simplest and cheapest when no broker features are needed');
+    const list = Object.values(svc).map(s => Object.assign(s, cost(s.id, o)));
+    list.sort((a, b) => (a.blocked - b.blocked) || (b.score - a.score) || (a.cost - b.cost));
+    return { ranked: list, best: list[0].blocked ? null : list[0].id };
+  }
+
+  const SCEN = [
+    { q: 'Process a payment for each order exactly once, retrying failures, with poison orders set aside for investigation.', a: 'sb', why: 'A command that one consumer must own, with peek-lock, max delivery count and a DLQ: Service Bus queue. Make the handler idempotent because delivery is at-least-once.' },
+    { q: 'Generate a thumbnail every time an image lands in a storage container.', a: 'eg', why: 'Blob Storage publishes BlobCreated to an Event Grid system topic; subscribe a Function filtered on the container and suffix. Under heavy load, route into a queue first.' },
+    { q: '50,000 vehicles send GPS positions every 5 seconds; dashboards and a data lake both consume them.', a: 'eh', why: '10,000 events/s of telemetry, ordered per vehicle (partition key = vehicleId), two consumer groups, Capture to the lake. Event Hubs.' },
+    { q: 'Updates for a customer’s account must be applied strictly in the order they were sent.', a: 'sb', why: 'Service Bus sessions with SessionId = customerId give FIFO per customer with one active receiver per session, plus DLQ and retries. Event Hubs could order per partition but has no per-message settlement.' },
+    { q: 'Tell 12 internal teams whenever a resource group is created or deleted in the subscription.', a: 'eg', why: 'Azure Resource Manager events on an Event Grid system topic, one filtered subscription per team. Push delivery, minimal cost.' },
+    { q: 'After fixing a bug in the fraud model, re-score all transactions from the last three days.', a: 'eh', why: 'Replay requires a retained log. Reset a consumer group’s checkpoint on Event Hubs (retention ≥ 3 days) or reprocess Capture files.' },
+    { q: 'Debit one account and enqueue a notification atomically; never send a notification for a failed debit.', a: 'sb', why: 'Service Bus transactions can complete a received message and send new messages atomically; combined with an outbox for the database write. Event Grid and Event Hubs have no transactions.' },
+    { q: 'A nightly batch job drops 5,000 independent resize jobs; cost matters more than features.', a: 'sq', why: 'Simple, unordered work with no fan-out at low volume: Storage Queues are cheapest and enough. Choose Service Bus if you later need DLQ semantics or sessions.' }
+  ];
+  function drill(i, choice) { const s = SCEN[i]; return { ok: choice === s.a, answer: s.a, why: s.why }; }
+
+  const money = v => v < 1 ? '&lt; $1' : '$' + Math.round(v).toLocaleString();
+  function renderChooser() {
+    const o = { kind: $('mc-kind').value, rate: Math.round(Math.pow(10, +$('mc-rate').value)), order: $('mc-order').value, fanout: +$('mc-fan').value, sizeKb: +$('mc-size').value, replay: $('mc-replay').checked, txn: $('mc-txn').checked, dlq: $('mc-dlq').checked, push: $('mc-push').checked };
+    $('mc-ratev').textContent = o.rate.toLocaleString() + '/s'; $('mc-fanv').textContent = o.fanout; $('mc-sizev').textContent = o.sizeKb + ' KB';
+    const r = recommend(o);
+    $('mc-rank').innerHTML = r.ranked.map(s => '<div class="svc' + (s.id === r.best ? ' win' : '') + (s.blocked ? ' out' : '') + '"><h4><span>' + (s.id === r.best ? '✓ ' : s.blocked ? '✗ ' : '') + s.name + '</span><small>score ' + s.score + ' · ' + money(s.cost) + '/month · ' + s.tier + '</small></h4><ul>' + s.why.map(([k, t]) => '<li class="' + k + '">' + t + '</li>').join('') + '</ul></div>').join('');
+    const notes = [];
+    if (!r.best) notes.push('No single service meets every hard requirement. Combine them: for example Service Bus for the commands plus Event Hubs for replayable history.');
+    else notes.push('Best fit: <b>' + NAMES[r.best] + '</b>.');
+    if (o.replay && o.txn) notes.push('Replay and transactions together usually means an event store or outbox in your database, published to Event Hubs.');
+    if (o.sizeKb > 256) notes.push('For large payloads, store the body in Blob storage and send a reference (claim check).');
+    $('mc-note').innerHTML = notes.join(' ');
+    return r;
+  }
+
+  let cur = 0, right = 0, tried = 0, answered = false;
+  function showScenario() {
+    answered = false;
+    $('dr-q').textContent = (cur + 1) + '/' + SCEN.length + '. ' + SCEN[cur].q;
+    $('dr-opts').innerHTML = Object.keys(NAMES).map(id => '<button data-id="' + id + '">' + NAMES[id] + '</button>').join('');
+    $('dr-res').innerHTML = ''; $('dr-res').className = 'res';
+    $('dr-opts').querySelectorAll('button').forEach(b => b.onclick = () => answer(b.dataset.id));
+  }
+  function answer(id) {
+    if (answered) return; answered = true;
+    const r = drill(cur, id); tried++; if (r.ok) right++;
+    $('dr-res').className = 'res ' + (r.ok ? 'ok' : 'no');
+    $('dr-res').innerHTML = (r.ok ? '<b>Correct.</b> ' : '<b>Best answer: ' + NAMES[r.answer] + '.</b> ') + r.why;
+    $('dr-score').textContent = 'Score: ' + right + ' of ' + tried;
+  }
+  $('dr-next').onclick = () => { cur = (cur + 1) % SCEN.length; showScenario(); };
+
+  ['mc-rate', 'mc-fan', 'mc-size'].forEach(id => { $(id).oninput = renderChooser; });
+  ['mc-kind', 'mc-order', 'mc-replay', 'mc-txn', 'mc-dlq', 'mc-push'].forEach(id => { $(id).onchange = renderChooser; });
+  renderChooser(); showScenario();
+
+  window.__msgSim = { recommend, drill, cost, SCEN };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>API Design: Versioning, OpenAPI, Kestrel, YARP and Multi-Tenancy</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #7c3aed; --c-soft: #ede9fe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #2e1065; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form .chk { flex-direction: row; align-items: center; gap: 6px; }
+  table.tm td, table.tm th { font-size: .84rem; }
+  table.tm tr.rec td { background: var(--c-soft); font-weight: 600; }
+  table.tm td.bad { color: var(--bad); } table.tm td.good { color: var(--ok); } table.tm td.meh { color: var(--warn); }
+  .dots { letter-spacing: 2px; color: var(--c); }
+</style>
+</head>
+<body style="--accent:#7c3aed">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← ASP.NET Core topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>📐 API design: versioning, OpenAPI, Kestrel, YARP and multi-tenancy</h1>
+    <p>Part 9 of the ASP.NET Core series. Evolving APIs without breaking clients, versioning strategies, OpenAPI documents, Kestrel limits and running behind reverse proxies, building a gateway with YARP, and multi-tenant SaaS design: tenant resolution, data isolation models, noisy neighbors. With a tenancy model comparison simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#evolve">1. Evolving an API</a>
+    <a href="#versioning">2. Versioning</a>
+    <a href="#openapi">3. OpenAPI</a>
+    <a href="#kestrel">4. Kestrel &amp; reverse proxies</a>
+    <a href="#yarp">5. YARP</a>
+    <a href="#tenancy">6. Multi-tenancy</a>
+    <a href="#sim">7. Tenancy model simulator ▶</a>
+    <a href="#qa">8. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="evolve">
+    <h2>1. Evolving an API</h2>
+    <ul>
+      <li><b>Non-breaking</b>: adding endpoints, optional request fields, response fields (clients must ignore unknown fields), new enum values only if clients tolerate them.</li>
+      <li><b>Breaking</b>: removing or renaming fields, changing types or meaning, making optional fields required, changing status codes or error shapes, tightening validation.</li>
+      <li>Prefer additive change; version only for real breaks. Contract tests (consumer-driven, e.g. Pact) and OpenAPI diffs in CI catch accidental breaks.</li>
+      <li>Resource design basics: nouns and HTTP verbs, plural collections, pagination (cursor-based for large or changing data), filtering, consistent ProblemDetails errors, idempotency keys for POSTs that create or pay.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="versioning">
+    <h2>2. Versioning</h2>
+<pre>builder.Services.AddApiVersioning(o =&gt;
+{
+    o.DefaultApiVersion = new ApiVersion(1);
+    o.AssumeDefaultVersionWhenUnspecified = true;
+    o.ReportApiVersions = true;                               <span class="kw">// api-supported-versions / api-deprecated-versions headers</span>
+    o.ApiVersionReader = new UrlSegmentApiVersionReader();
+}).AddApiExplorer(o =&gt; o.GroupNameFormat = "'v'V");          <span class="kw">// Asp.Versioning.Http / .Mvc</span>
+
+var orders = app.NewVersionedApi("Orders");
+var v1 = orders.MapGroup("/api/v{version:apiVersion}/orders").HasApiVersion(1.0).HasDeprecatedApiVersion(1.0);
+var v2 = orders.MapGroup("/api/v{version:apiVersion}/orders").HasApiVersion(2.0);</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Strategy</th><th>Example</th><th>Notes</th></tr>
+      <tr><td>URL segment</td><td><code>/api/v2/orders</code></td><td>Most visible, easy to route and cache; most common for public APIs</td></tr>
+      <tr><td>Query string</td><td><code>?api-version=2.0</code></td><td>Azure’s convention; easy defaults</td></tr>
+      <tr><td>Header</td><td><code>X-Api-Version: 2</code></td><td>Clean URLs; less visible, harder to test in a browser</td></tr>
+      <tr><td>Media type</td><td><code>Accept: application/json;v=2</code></td><td>Most "RESTful", least convenient</td></tr>
+    </table></div>
+    <p>Announce deprecation with <code>Deprecation</code> and <code>Sunset</code> headers and docs, measure who still calls the old version (per client ID), and support at least two versions in parallel for a defined window.</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="openapi">
+    <h2>3. OpenAPI</h2>
+<pre>builder.Services.AddOpenApi();                    <span class="kw">// .NET 9+: Microsoft.AspNetCore.OpenApi, build-time generation possible</span>
+app.MapOpenApi();                                 <span class="kw">// /openapi/v1.json</span>
+if (app.Environment.IsDevelopment()) app.MapScalarApiReference();   <span class="kw">// or Swagger UI (Swashbuckle no longer in templates)</span></pre>
+    <ul>
+      <li>The document is generated from endpoints and metadata: <code>TypedResults</code>, <code>Produces</code>, <code>WithSummary</code>, <code>WithTags</code>, XML comments, document and operation transformers (add security schemes, servers).</li>
+      <li>Use it for client generation (NSwag, Kiota), API gateways (import into APIM), contract diffs in CI, and documentation portals.</li>
+      <li>Design-first (write the spec, generate stubs) suits public APIs with many consumers; code-first suits internal APIs that evolve with their single client.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="kestrel">
+    <h2>4. Kestrel &amp; reverse proxies</h2>
+<pre>builder.WebHost.ConfigureKestrel(k =&gt;
+{
+    k.Limits.MaxRequestBodySize = 10 * 1024 * 1024;               <span class="kw">// 10 MB (default ~28.6 MB)</span>
+    k.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(15);
+    k.Limits.Http2.MaxStreamsPerConnection = 200;
+    k.AddServerHeader = false;
+});
+builder.Services.Configure&lt;ForwardedHeadersOptions&gt;(o =&gt;
+{
+    o.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    o.KnownNetworks.Add(new(IPAddress.Parse("10.0.0.0"), 8));     <span class="kw">// only trust your proxies</span>
+});
+app.UseForwardedHeaders();                                      <span class="kw">// first, before anything that reads scheme or client IP</span></pre>
+    <ul>
+      <li>Kestrel is production-ready on its own, but usually sits behind an ingress controller, Application Gateway, Front Door, ALB or APIM that does TLS termination, WAF, routing and global load balancing.</li>
+      <li>Behind a proxy, the app sees the proxy’s IP and <code>http</code>. Forwarded headers restore the original client IP and scheme (needed for redirects, auth callbacks, rate limiting by IP, logging), but only trust them from known proxies.</li>
+      <li>Most defaults are fine. Tune limits for abuse protection (body size, header timeouts, connection limits) and for long-lived connections (WebSockets, gRPC streams, keep-alive timeouts aligned with the load balancer’s idle timeout to avoid 502s).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="yarp">
+    <h2>5. YARP</h2>
+<pre>builder.Services.AddReverseProxy().LoadFromConfig(builder.Configuration.GetSection("ReverseProxy"));
+app.MapReverseProxy();
+
+"ReverseProxy": {
+  "Routes":   { "orders": { "ClusterId": "orders", "Match": { "Path": "/orders/{**rest}" }, "AuthorizationPolicy": "default" } },
+  "Clusters": { "orders": { "LoadBalancingPolicy": "PowerOfTwoChoices",
+                            "HealthCheck": { "Active": { "Enabled": true, "Path": "/health/ready" } },
+                            "Destinations": { "a": { "Address": "http://orders-a:8080" }, "b": { "Address": "http://orders-b:8080" } } } }
+}</pre>
+    <ul>
+      <li>YARP (Yet Another Reverse Proxy) is a library for building your own proxy in ASP.NET Core: routing, load balancing, health checks, session affinity, request/response transforms, and the full ASP.NET Core middleware (auth, rate limiting, output caching) in front.</li>
+      <li>Uses: API gateway / BFF for a SPA, strangler-fig migration from a legacy app (route path by path), tenant-aware routing to deployment stamps, internal edge proxy. Microsoft runs it at large scale.</li>
+      <li>Managed alternatives: APIM (policies, developer portal, products and subscriptions), Application Gateway, Front Door, AWS API Gateway. Choose YARP when you need custom logic in C#.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="tenancy">
+    <h2>6. Multi-tenancy</h2>
+<pre><span class="kw">// 1. resolve the tenant once per request (middleware), from a trusted source</span>
+var tenantId = ctx.User.FindFirst("tid")?.Value ?? ResolveFromHost(ctx.Request.Host);   <span class="kw">// claim, subdomain, header from gateway</span>
+tenantContext.Set(tenantId);                                                               <span class="kw">// scoped service</span>
+
+<span class="kw">// 2. enforce it in data access: EF Core global query filter</span>
+modelBuilder.Entity&lt;Order&gt;().HasQueryFilter(o =&gt; o.TenantId == _tenant.Id);
+
+<span class="kw">// 3. use it everywhere: cache keys, rate-limit partitions, logs, metrics tags, blob paths</span></pre>
+    <ul>
+      <li><b>Tenant resolution</b>: from the token’s claim (most trustworthy), subdomain/host, path segment, or a header set by the gateway. Never from a client-controlled header without validation.</li>
+      <li><b>Isolation models</b>: shared database with a <code>TenantId</code> column (plus SQL row-level security), schema per tenant, database per tenant (elastic pools), or a full deployment stamp per tenant. Often a <b>hybrid</b>: small tenants shared, large or regulated tenants dedicated.</li>
+      <li><b>Noisy neighbors</b>: per-tenant rate limits and quotas, per-tenant concurrency limits, separate queues or priority, and moving heavy tenants to their own resources.</li>
+      <li><b>Operations</b>: per-tenant migrations, onboarding automation, per-tenant metrics and cost attribution, tenant-aware backups and deletion (GDPR).</li>
+      <li>Biggest risk: a query, cache key or blob path that forgets the tenant = cross-tenant data leak. Test it with two tenants in integration tests.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="sim">
+    <h2>7. Tenancy model simulator ▶</h2>
+    <p class="lead">Compare isolation models for your SaaS. Costs are rough monthly estimates for Azure SQL-style pricing plus app hosting, for illustration only.</p>
+    <div class="form">
+      <label><span>Tenants <b id="tn-nv"></b></span><input type="range" id="tn-n" min="1" max="3.7" step="0.05" value="2.3"></label>
+      <label><span>Data per tenant <b id="tn-dv"></b></span><input type="range" id="tn-d" min="1" max="500" step="1" value="10"></label>
+      <label><span>Largest tenant’s share of load <b id="tn-bv"></b></span><input type="range" id="tn-b" min="1" max="60" step="1" value="8"></label>
+      <label class="chk"><input type="checkbox" id="tn-c"> Some tenants require dedicated resources / own region</label>
+    </div>
+    <div class="tablewrap"><table class="tm" id="tn-t"></table></div>
+    <div class="callout info" id="tn-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Interview Q&amp;A</h2>
+    <details><summary>How do you version an ASP.NET Core API?</summary>Prefer additive, non-breaking changes; when a break is needed, use Asp.Versioning with a clear strategy (URL segment is the most common for public APIs, query string or header also work), report supported and deprecated versions in headers, document each version in OpenAPI, measure usage of old versions per client, and retire them on a published schedule with Deprecation and Sunset headers.</details>
+    <details><summary>Which multi-tenancy model would you choose?</summary>It depends on the number of tenants, their size, isolation and compliance needs and cost targets. Many small tenants: shared database with TenantId, global query filters and row-level security. Tens to hundreds of mid-size tenants: database per tenant in elastic pools for isolation, per-tenant restore and less noisy-neighbor risk. Regulated or very large tenants: dedicated stamps. Usually a hybrid with tenant-aware routing so tenants can move between tiers.</details>
+    <details><summary>How do you prevent cross-tenant data leaks?</summary>Resolve the tenant from a trusted source (token claim) once, store it in a scoped tenant context, enforce it centrally (EF global query filters, SQL row-level security, tenant in every cache key, blob path and message), forbid bypassing filters without review, and run integration tests with two tenants asserting isolation.</details>
+    <details><summary>What is YARP and when would you use it?</summary>A reverse proxy library for ASP.NET Core. Use it to build a custom gateway or BFF, migrate a legacy system path by path (strangler fig), route tenants to stamps, or add C# logic in the proxy, with ASP.NET Core auth, rate limiting and caching available. Use APIM or a cloud gateway when you mainly need managed policies, a developer portal and subscriptions.</details>
+    <details><summary>Why use forwarded headers middleware?</summary>Behind a proxy or load balancer, the app sees the proxy’s address and plain HTTP. UseForwardedHeaders (configured with known proxies) restores the original client IP and scheme from X-Forwarded-For/Proto, which redirects, authentication callbacks, HTTPS enforcement, rate limiting and logging depend on.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  function tenancy(o) {
+    const n = o.n, gb = o.gb * n, big = o.big;
+    const storage = gb * 0.12;
+    const vcoreCost = 180;
+    const models = [];
+    // shared database (sharded beyond ~ 2,000 tenants or 4 TB)
+    { const shards = Math.max(1, Math.ceil(n / 2000), Math.ceil(gb / 4000)); const v = Math.max(2, Math.ceil(n / 60)) + 2 * (shards - 1);
+      models.push({ id: 'shared', name: 'Shared DB + TenantId', cost: v * vcoreCost + storage + 100, iso: 1, noisy: big > 20 ? 'high' : big > 8 ? 'medium' : 'low', migr: shards, onboard: 'seconds (insert a row)', restore: 'hard (filter rows)', limit: 'very high (shard)' }); }
+    { const dbs = Math.max(1, Math.ceil(n / 1000), Math.ceil(gb / 4000)); const v = Math.max(2, Math.ceil(n / 55)) + 2 * (dbs - 1);
+      models.push({ id: 'schema', name: 'Schema per tenant', cost: v * vcoreCost + storage + 100 + n * 0.5, iso: 2, noisy: big > 20 ? 'high' : big > 8 ? 'medium' : 'low', migr: n, onboard: 'minutes (create schema)', restore: 'medium', limit: '~1,000 per DB' }); }
+    { const pools = Math.max(1, Math.ceil(n / 500)); const v = Math.max(2 * pools, Math.ceil(n / 30)); const dedicated = big > 30 ? 4 : 0;
+      models.push({ id: 'dbpt', name: 'Database per tenant (elastic pools)', cost: v * vcoreCost * 1.1 + storage + pools * 150 + dedicated * vcoreCost, iso: 3, noisy: big > 30 ? 'low (big one moved out)' : 'low', migr: n, onboard: 'minutes (create DB)', restore: 'easy, per tenant', limit: '500 DBs per pool' }); }
+    { models.push({ id: 'stamp', name: 'Deployment stamp per tenant', cost: n * 650 + storage, iso: 4, noisy: 'none', migr: n, onboard: 'hours (IaC pipeline)', restore: 'easy', limit: 'ops-bound (dozens to hundreds)' }); }
+    let rec;
+    if (o.dedicated) rec = n > 50 ? 'hybrid' : 'stamp';
+    else if (n >= 1000 && o.gb <= 50) rec = 'shared';
+    else if (n <= 500 || big > 20) rec = 'dbpt';
+    else rec = models[2].cost < models[0].cost ? 'dbpt' : 'shared';
+    return { models, rec };
+  }
+  const money = v => v >= 1e6 ? '$' + (v / 1e6).toFixed(2) + 'M' : v >= 1e4 ? '$' + Math.round(v / 1000) + 'k' : '$' + Math.round(v).toLocaleString();
+  function render() {
+    const o = { n: Math.round(Math.pow(10, +$('tn-n').value)), gb: +$('tn-d').value, big: +$('tn-b').value, dedicated: $('tn-c').checked };
+    $('tn-nv').textContent = o.n.toLocaleString(); $('tn-dv').textContent = o.gb + ' GB'; $('tn-bv').textContent = o.big + '%';
+    const r = tenancy(o);
+    const cls = v => /high/.test(v) ? 'bad' : /medium/.test(v) ? 'meh' : 'good';
+    $('tn-t').innerHTML = '<tr><th>Model</th><th>Cost / month</th><th>Per tenant</th><th>Isolation</th><th>Noisy neighbor risk</th><th>Migrations per release</th><th>Onboarding</th><th>Per-tenant restore</th></tr>' +
+      r.models.map(m => '<tr class="' + (m.id === r.rec || (r.rec === 'hybrid' && (m.id === 'dbpt' || m.id === 'stamp')) ? 'rec' : '') + '"><td>' + m.name + '</td><td>' + money(m.cost) + '</td><td>' + money(m.cost / o.n) + '</td><td class="dots">' + '●'.repeat(m.iso) + '○'.repeat(4 - m.iso) + '</td><td class="' + cls(m.noisy) + '">' + m.noisy + '</td><td class="' + (m.migr > 200 ? 'meh' : '') + '">' + m.migr.toLocaleString() + '</td><td>' + m.onboard + '</td><td>' + m.restore + '</td></tr>').join('');
+    const shared = r.models[0], dbpt = r.models[2], stamp = r.models[3];
+    $('tn-note').innerHTML = r.rec === 'hybrid' ? 'Hybrid: most tenants in pooled databases (' + money(dbpt.cost / o.n) + ' each), and the tenants that require it on dedicated stamps (' + money(650) + '+ each, charged as a premium tier). A routing layer (tenant catalog + YARP / Front Door) sends each tenant to its home.' :
+      r.rec === 'stamp' ? 'With few tenants that need dedicated resources, a stamp per tenant is affordable (' + money(stamp.cost) + '/month) and gives full isolation, data residency and independent upgrades. Automate stamps with IaC.' :
+      r.rec === 'shared' ? 'Many small tenants: a shared database costs ' + money(shared.cost / o.n) + ' per tenant versus ' + money(stamp.cost / o.n) + ' for stamps. Make isolation airtight in code (global query filters, RLS, tenant in every key) and move outgrowing tenants out.' :
+      'Database per tenant in elastic pools balances cost (' + money(dbpt.cost / o.n) + ' per tenant) with strong isolation, per-tenant restore and easy moves' + (o.big > 30 ? '; the dominant tenant (' + o.big + '% of load) gets its own dedicated database' : '') + '. The price is ' + o.n.toLocaleString() + ' migrations per release: automate them.';
+    return r;
+  }
+  ['tn-n', 'tn-d', 'tn-b'].forEach(id => { $(id).oninput = render; });
+  $('tn-c').onchange = render;
+  render();
+
+  window.__tenSim = { tenancy };
+})();
+</script>
+</body>
+</html>

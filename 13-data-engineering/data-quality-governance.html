@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Data Quality &amp; Governance: Checks, Contracts, Observability, Lineage, Purview, Unity Catalog, Lake Formation, GDPR Erasure</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #1d4ed8; --c-soft: #dbeafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #172554; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form label.ck span { display: block; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .chart { display: flex; align-items: flex-end; gap: 3px; height: 140px; border-bottom: 1px solid var(--border); margin: 12px 0 2px; }
+  .chart div { flex: 1; background: var(--c); opacity: .75; border-radius: 3px 3px 0 0; position: relative; }
+  .chart div.we { opacity: .4; }
+  .chart div.fa { background: var(--warn); opacity: 1; }
+  .chart div.today { background: var(--bad); opacity: 1; }
+  .chart div.today.okd { background: var(--ok); }
+  .cap { display: flex; justify-content: space-between; font-size: .74rem; color: var(--muted); }
+  .alerts { display: grid; gap: 6px; margin: 10px 0; }
+  .alert { border: 1px solid var(--border); border-left: 5px solid var(--ok); border-radius: 8px; padding: 6px 10px; font-size: .86rem; background: var(--bg); }
+  .alert.fire { border-left-color: var(--bad); background: var(--bad-soft); }
+  .alert.miss { border-left-color: var(--warn); background: var(--warn-soft); }
+  .places { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px; margin: 10px 0; }
+  .place { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); font-size: .84rem; }
+  .place.left { border-color: var(--bad); background: var(--bad-soft); }
+  .place.done { border-color: var(--ok); background: var(--ok-soft); }
+  .place b { display: block; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#1d4ed8">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Data Engineering topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🛡️ Data quality &amp; governance</h1>
+    <p>Part 15 of the Data Engineering series. Quality dimensions, where checks belong in a pipeline, tools (expectations, dbt tests, Great Expectations, Soda, Deequ), data contracts, data observability and anomaly detection, catalogs, ownership, classification, access control and lineage with Unity Catalog, Microsoft Purview and AWS Lake Formation / DataZone, and erasing personal data from a lakehouse. With a monitoring simulator and a GDPR erasure simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#dims">1. Quality dimensions</a>
+    <a href="#where">2. Where checks belong</a>
+    <a href="#tools">3. Tools</a>
+    <a href="#contracts">4. Data contracts</a>
+    <a href="#sim">5. Monitoring simulator ▶</a>
+    <a href="#gov">6. Governance</a>
+    <a href="#privacy">7. Personal data &amp; erasure</a>
+    <a href="#erase">8. Erasure simulator ▶</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="dims">
+    <h2>1. Quality dimensions</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Dimension</th><th>Question</th><th>Example check</th></tr>
+      <tr><td>Completeness</td><td>Is everything there?</td><td>Null rate of customer_id &lt; 0.5%; row count within the expected range</td></tr>
+      <tr><td>Validity</td><td>Do values follow the rules?</td><td>amount &gt; 0; country in the ISO list; email matches a pattern</td></tr>
+      <tr><td>Uniqueness</td><td>Are keys unique?</td><td>No duplicate order_id in silver</td></tr>
+      <tr><td>Consistency / integrity</td><td>Do datasets agree?</td><td>Every order’s customer exists; gold revenue = silver revenue</td></tr>
+      <tr><td>Timeliness / freshness</td><td>Is it recent enough?</td><td>Latest order_ts within 2 hours; table updated by 06:00</td></tr>
+      <tr><td>Accuracy</td><td>Does it match reality?</td><td>Reconciliation with the source system or finance ledger</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="where">
+    <h2>2. Where checks belong</h2>
+    <ol>
+      <li><b>At the source (shift left)</b>: data contracts, schema validation in the producing service, outbox events with schemas in a registry.</li>
+      <li><b>At ingestion (bronze)</b>: schema and parse checks; quarantine unreadable records instead of failing the whole load; record file counts and row counts.</li>
+      <li><b>In transformations (silver)</b>: row-level rules (expectations): drop, quarantine or fail; uniqueness and referential checks after joins.</li>
+      <li><b>Before publishing (gold)</b>: business reconciliations and thresholds as a gate: write to a staging table or branch, check, then publish (write-audit-publish).</li>
+      <li><b>Continuously (observability)</b>: freshness, volume, schema and distribution monitors that learn normal behaviour, plus lineage to find impact and root cause.</li>
+    </ol>
+    <p>Decide the action per rule: <b>fail</b> (bad data must never pass: keys, money), <b>quarantine</b> (keep good rows flowing, fix bad ones later), or <b>warn</b> (track a metric). Every alert needs an owner and a runbook, or people learn to ignore them.</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="tools">
+    <h2>3. Tools</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Tool</th><th>Style</th><th>Notes</th></tr>
+      <tr><td>Lakeflow / DLT expectations</td><td>Declarative rules on pipeline tables</td><td>warn / drop / fail, metrics in the event log</td></tr>
+      <tr><td>Databricks data quality monitoring (Lakehouse Monitoring)</td><td>Profiles, drift and anomaly detection on Unity Catalog tables</td><td>Freshness and completeness anomaly detection at schema level</td></tr>
+      <tr><td>dbt tests</td><td>SQL tests in the transformation project</td><td><code>unique</code>, <code>not_null</code>, <code>relationships</code>, <code>accepted_values</code>, custom tests, model contracts</td></tr>
+      <tr><td>Great Expectations (GX)</td><td>Python expectation suites</td><td>Data docs, checkpoints in any pipeline</td></tr>
+      <tr><td>Soda</td><td>YAML checks (SodaCL)</td><td>Easy thresholds, anomaly checks, cloud alerting</td></tr>
+      <tr><td>Deequ / PyDeequ</td><td>Spark library from AWS</td><td>Constraint verification and profiling at scale; powers AWS Glue Data Quality (DQDL)</td></tr>
+      <tr><td>Observability platforms</td><td>Monte Carlo, Bigeye, Anomalo, Purview data quality</td><td>ML-based monitors across many tables with lineage</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="contracts">
+    <h2>4. Data contracts</h2>
+<pre>dataContractSpecification: 1.1.0
+id: orders-events
+info: { title: Orders, owner: team-checkout, version: 2.1.0 }
+servers:
+  production: { type: kafka, topic: orders.v2 }
+models:
+  orders:
+    fields:
+      order_id:    { type: string, required: true, unique: true }
+      customer_id: { type: string, required: true, pii: false }
+      amount:      { type: decimal, required: true, minimum: 0 }
+      currency:    { type: string, enum: [EUR, USD, GBP] }
+      order_ts:    { type: timestamp, required: true }
+servicelevels:
+  freshness: { threshold: 15m, timestampField: order_ts }
+  availability: { percentage: 99.9% }</pre>
+    <ul>
+      <li>A contract is an agreement between producer and consumers about <b>schema, semantics, quality rules and service levels</b>, versioned like an API.</li>
+      <li>Enforced in CI of the producing service (breaking changes fail the build), at the schema registry (compatibility modes), and at ingestion (validation against the contract).</li>
+      <li>Breaking changes go out as a new version alongside the old one, with a deprecation period, instead of surprising downstream teams.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="sim">
+    <h2>5. Monitoring simulator ▶</h2>
+    <p class="lead">Four weeks of daily order loads (weekends are quieter), then today’s load. Pick what happened today and how the checks are configured: which alerts fire today, and how many false alarms the volume rule would have raised over the past 27 days?</p>
+    <div class="form">
+      <label><span>Today’s incident</span><select id="dq-sc">
+        <option value="normal">nothing wrong</option>
+        <option value="partial" selected>partial load (one source file missing)</option>
+        <option value="dupe">duplicate load (job ran twice)</option>
+        <option value="nulls">customer_id null after an upstream change</option>
+        <option value="late">load arrived 9 hours late</option>
+        <option value="drift">amount reported in cents instead of euros</option>
+      </select></label>
+      <label><span>Volume check</span><select id="dq-vol"><option value="fixed">±20% vs yesterday</option><option value="season" selected>same weekday, last 3 weeks, ±3σ</option><option value="off">off</option></select></label>
+      <label><span>Null rate threshold <b id="dq-nv"></b></span><input type="range" id="dq-n" min="0.5" max="20" step="0.5" value="2"></label>
+      <label><span>Freshness SLA</span><select id="dq-f"><option value="2">2 hours</option><option value="6" selected>6 hours</option><option value="12">12 hours</option></select></label>
+      <label class="ck"><input type="checkbox" id="dq-u" checked> Uniqueness check on order_id</label>
+      <label class="ck"><input type="checkbox" id="dq-d"> Distribution check on avg(amount)</label>
+    </div>
+    <div class="chart" id="dq-chart"></div>
+    <div class="cap"><span>4 weeks ago</span><span>orange: false alarms of the volume rule · last bar: today</span><span>today</span></div>
+    <div class="alerts" id="dq-alerts"></div>
+    <div class="kpis" id="dq-kpis"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="gov">
+    <h2>6. Governance</h2>
+    <ul>
+      <li><b>Catalog and discovery</b>: every dataset has an owner, description, tags, classification and certification status so people can find and trust it.</li>
+      <li><b>Ownership</b>: domain teams own their data products (data mesh) with a central platform providing tools and policies (federated governance).</li>
+      <li><b>Classification</b>: scan and tag PII, financial and confidential columns automatically, then drive policies from tags (ABAC) rather than per-table grants.</li>
+      <li><b>Access control</b>: least privilege through groups; row filters and column masks for sensitive data; separate prod and dev; service principals for jobs; audit logs reviewed.</li>
+      <li><b>Lineage</b>: table and column lineage from Spark, SQL and BI tools to answer “where does this number come from?” and “what breaks if I change this?”.</li>
+    </ul>
+    <div class="tablewrap"><table>
+      <tr><th>Capability</th><th>Databricks</th><th>Azure / Microsoft</th><th>AWS</th></tr>
+      <tr><td>Technical catalog and access</td><td>Unity Catalog</td><td>Fabric OneLake catalog, OneLake security</td><td>Glue Data Catalog + Lake Formation (row, column, cell, tag-based)</td></tr>
+      <tr><td>Enterprise catalog, business glossary</td><td>Unity Catalog (tags, metrics), partner tools</td><td>Microsoft Purview Unified Catalog, data products</td><td>Amazon DataZone / SageMaker Unified Studio catalog</td></tr>
+      <tr><td>Classification</td><td>Data classification in UC</td><td>Purview scanning and sensitivity labels</td><td>Macie for S3, DataZone metadata</td></tr>
+      <tr><td>Lineage</td><td>Automatic in UC</td><td>Purview (from ADF, Synapse, Fabric, Databricks)</td><td>DataZone / OpenLineage</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="privacy">
+    <h2>7. Personal data &amp; erasure</h2>
+    <ul>
+      <li><b>Minimize</b>: don’t copy PII into every layer; keep it in a few governed tables and join by surrogate keys elsewhere.</li>
+      <li><b>Pseudonymize</b>: replace direct identifiers with tokens or keyed hashes; keep the mapping in a protected table.</li>
+      <li><b>Erasure (right to be forgotten)</b> in a lakehouse is harder than a DELETE: old table versions keep the rows until VACUUM, raw files in bronze/landing still contain them, change feeds, streaming checkpoints, Kafka topics, backups and downstream extracts may too.</li>
+      <li><b>Crypto-shredding</b>: encrypt each person’s PII with a per-person key; deleting the key makes every copy unreadable, including backups.</li>
+      <li>Document retention per dataset and automate deletion; keep an auditable log of erasure requests and what was done.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="erase">
+    <h2>8. Erasure simulator ▶</h2>
+    <p class="lead">Customer 4711 asks to be forgotten. Tick the steps your process performs and see where their data still exists.</p>
+    <div class="form">
+      <label class="ck"><input type="checkbox" id="er-del" checked><span>DELETE FROM silver and gold tables</span></label>
+      <label class="ck"><input type="checkbox" id="er-vac"><span>VACUUM after the retention period</span></label>
+      <label class="ck"><input type="checkbox" id="er-bronze"><span>Rewrite bronze tables and raw landing files</span></label>
+      <label class="ck"><input type="checkbox" id="er-cdf"><span>Change Data Feed / CDC history covered by VACUUM and retention</span></label>
+      <label class="ck"><input type="checkbox" id="er-kafka"><span>Kafka / Event Hubs topics expire within 7 days</span></label>
+      <label class="ck"><input type="checkbox" id="er-bi"><span>Refresh BI import models and delete exports</span></label>
+      <label class="ck"><input type="checkbox" id="er-backup"><span>Backups expire or are excluded by policy</span></label>
+      <label class="ck"><input type="checkbox" id="er-crypto"><span>PII is encrypted per customer; delete the key (crypto-shredding)</span></label>
+    </div>
+    <div class="kpis" id="er-kpis"></div>
+    <div class="places" id="er-places"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>How do you build data quality into a pipeline?</summary>Define rules with the business per dimension (completeness, validity, uniqueness, consistency, freshness), enforce schema and contracts at ingestion, apply row-level expectations in silver with an action per rule (fail, quarantine, warn), gate gold publication with reconciliations (write-audit-publish), and run continuous observability monitors for freshness, volume, schema and distribution, routed to owners with runbooks.</details>
+    <details><summary>Your volume alerts fire every Monday and Saturday. What do you change?</summary>The rule compares to yesterday, so weekly seasonality looks like an anomaly. Compare with the same weekday over the past few weeks (or use a seasonal anomaly model), use standard deviations instead of fixed percentages, and tune thresholds on history to measure false positives before enabling paging.</details>
+    <details><summary>What is a data contract?</summary>A versioned agreement between a producer and its consumers that specifies schema, semantics, quality rules, ownership and service levels (freshness, availability). It is enforced automatically: in the producer’s CI, in the schema registry and at ingestion, so breaking changes are caught before they reach downstream tables.</details>
+    <details><summary>Purview or Unity Catalog?</summary>Unity Catalog governs and enforces access for Databricks assets (tables, volumes, models, functions) with lineage. Purview is an enterprise-wide catalog and compliance layer across Azure, Fabric, on-premises and multi-cloud sources, with classification, sensitivity labels, glossary and data products. Many organizations use both: Unity Catalog for enforcement in Databricks, Purview for estate-wide discovery and policy, connected through scanning.</details>
+    <details><summary>How do you delete a customer’s data from a Delta lakehouse?</summary>Find every table holding their identifiers (classification and lineage help), DELETE or MERGE them out of bronze, silver and gold, then VACUUM after the retention period so old files are physically removed; cover raw landing files, change data feeds, streaming topics, BI extracts and backups by retention policies. Better still, minimize PII copies and use per-customer encryption keys so deleting a key erases everything at once.</details>
+    <details><summary>Fail the pipeline or quarantine bad rows?</summary>Fail when bad data would corrupt critical outputs or break invariants (duplicate keys, wrong currency, unparseable money), because publishing wrong numbers is worse than late ones. Quarantine when a small share of rows is bad and the rest is valuable on time; monitor the quarantine rate and have a replay path once rows are fixed.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  // 28 days of history, day 0 = Monday four weeks ago; today = day 28 (a Monday)
+  const BASE = [100000, 102000, 101000, 103000, 108000, 62000, 51000];
+  function history() {
+    const r = rng(7), h = [];
+    for (let d = 0; d < 28; d++) h.push({ d, dow: d % 7, rows: Math.round(BASE[d % 7] * (0.97 + 0.06 * r())), nullPct: 0.2 + 0.2 * r(), lagH: 1 + r(), avgAmt: 58 + 4 * r(), dupes: 0 });
+    return h;
+  }
+  const H = history();
+  function today(sc) {
+    const t = { d: 28, dow: 0, rows: Math.round(BASE[0] * 1.01), nullPct: 0.3, lagH: 1.4, avgAmt: 60, dupes: 0 };
+    if (sc === 'partial') t.rows = Math.round(t.rows * 0.45);
+    if (sc === 'dupe') { t.dupes = t.rows; t.rows *= 2; }
+    if (sc === 'nulls') t.nullPct = 18;
+    if (sc === 'late') t.lagH = 9.2;
+    if (sc === 'drift') t.avgAmt = 6000;
+    return t;
+  }
+  function volAlert(rule, series, i) {
+    const x = series[i];
+    if (rule === 'fixed') { if (i === 0) return false; const y = series[i - 1].rows; return Math.abs(x.rows - y) / y > 0.2; }
+    if (rule === 'season') {
+      const past = [1, 2, 3].map(w => series[i - 7 * w]).filter(Boolean).map(p => p.rows);
+      if (past.length < 2) return false;
+      const mu = past.reduce((a, b) => a + b, 0) / past.length, sd = Math.sqrt(past.reduce((a, b) => a + (b - mu) * (b - mu), 0) / past.length);
+      return Math.abs(x.rows - mu) > 3 * Math.max(sd, mu * 0.02);   // floor sigma at 2% so tiny variance doesn't over-alert
+    }
+    return false;
+  }
+  function checks(o) {
+    const t = today(o.sc), series = H.concat([t]);
+    const falseAlarms = o.vol === 'off' ? [] : H.map((_, i) => i).filter(i => volAlert(o.vol, series, i));
+    const alerts = [];
+    const volFire = o.vol !== 'off' && volAlert(o.vol, series, 28);
+    alerts.push({ name: 'Volume', fire: volFire, on: o.vol !== 'off', txt: t.rows.toLocaleString() + ' rows today' });
+    alerts.push({ name: 'Null rate of customer_id', fire: t.nullPct > o.nullThr, on: true, txt: t.nullPct.toFixed(1) + '% (threshold ' + o.nullThr + '%)' });
+    alerts.push({ name: 'Freshness', fire: t.lagH > o.sla, on: true, txt: 'loaded ' + t.lagH.toFixed(1) + ' h after midnight (SLA ' + o.sla + ' h)' });
+    alerts.push({ name: 'Uniqueness of order_id', fire: o.uniq && t.dupes > 0, on: o.uniq, txt: t.dupes ? t.dupes.toLocaleString() + ' duplicate keys' : 'no duplicates' });
+    const mu = H.reduce((a, b) => a + b.avgAmt, 0) / 28;
+    alerts.push({ name: 'Distribution of avg(amount)', fire: o.dist && Math.abs(t.avgAmt - mu) / mu > 0.3, on: o.dist, txt: 'avg ' + t.avgAmt.toFixed(0) + ' vs typical ' + mu.toFixed(0) });
+    const detected = alerts.some(a => a.on && a.fire);
+    const incident = o.sc !== 'normal';
+    return { t, series, falseAlarms, alerts, detected, incident };
+  }
+  function renderDQ() {
+    const o = { sc: $('dq-sc').value, vol: $('dq-vol').value, nullThr: +$('dq-n').value, sla: +$('dq-f').value, uniq: $('dq-u').checked, dist: $('dq-d').checked };
+    $('dq-nv').textContent = o.nullThr + '%';
+    const r = checks(o);
+    const mx = Math.max(...r.series.map(x => x.rows));
+    $('dq-chart').innerHTML = r.series.map((x, i) => '<div class="' + (i === 28 ? 'today' + (!r.incident ? ' okd' : '') : r.falseAlarms.includes(i) ? 'fa' : x.dow >= 5 ? 'we' : '') + '" style="height:' + (x.rows / mx * 100).toFixed(1) + '%" title="' + ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][x.dow] + ': ' + x.rows.toLocaleString() + ' rows"></div>').join('');
+    $('dq-alerts').innerHTML = r.alerts.map(a => '<div class="alert ' + (!a.on ? '' : a.fire ? 'fire' : '') + '"><b>' + (!a.on ? '○ ' : a.fire ? '🔔 ' : '✓ ') + a.name + '</b>' + (!a.on ? ' · not configured' : ' · ' + a.txt) + '</div>').join('');
+    const fa = r.falseAlarms.length;
+    const caught = r.detected;
+    const note = o.vol === 'fixed' && o.sc === 'partial' ? 'Today is a Monday compared with a quiet Sunday, so the 55% drop looks like a small change: the fixed rule misses the partial load. ' : '';
+    $('dq-kpis').innerHTML = [
+      ['Today’s incident', !r.incident ? 'none' : caught ? 'caught' : 'missed', !r.incident ? 'good' : caught ? 'good' : 'bad', !r.incident ? '' : caught ? 'before users notice' : note ? 'Monday vs Sunday hides the drop' : 'users will find it first'],
+      ['Alerts today', r.alerts.filter(a => a.on && a.fire).length, !r.incident && r.alerts.some(a => a.on && a.fire) ? 'bad' : '', ''],
+      ['Volume false alarms', fa + ' in 27 days', fa > 4 ? 'bad' : fa ? 'meh' : 'good', o.vol === 'fixed' ? 'weekly seasonality looks like an anomaly' : o.vol === 'season' ? 'compares like with like' : 'no volume check'],
+      ['Alert fatigue risk', fa > 4 ? 'high' : fa ? 'some' : 'low', fa > 4 ? 'bad' : fa ? 'meh' : 'good', '']].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    return r;
+  }
+  ['dq-n'].forEach(id => { $(id).oninput = renderDQ; });
+  ['dq-sc', 'dq-vol', 'dq-f', 'dq-u', 'dq-d'].forEach(id => { $(id).onchange = renderDQ; });
+  renderDQ();
+
+  // ---------- erasure ----------
+  const PLACES = [
+    { id: 'tables', name: 'Silver & gold tables (current version)', by: ['del'] },
+    { id: 'versions', name: 'Old Delta versions (time travel files)', by: ['del+vac'] },
+    { id: 'bronze', name: 'Bronze tables and raw JSON in landing', by: ['bronze+vac'] },
+    { id: 'cdf', name: 'Change Data Feed / CDC history', by: ['cdf'] },
+    { id: 'kafka', name: 'Kafka / Event Hubs topic', by: ['kafka'] },
+    { id: 'bi', name: 'Power BI import model, CSV exports', by: ['bi'] },
+    { id: 'backup', name: 'Backups and deep clones', by: ['backup'] }
+  ];
+  function erasure(s) {
+    const res = PLACES.map(p => {
+      let gone = false, why = '';
+      if (s.crypto && p.id !== 'bi') { gone = true; why = 'the customer’s key is deleted: every encrypted copy is unreadable'; }
+      else if (p.id === 'tables') { gone = s.del; why = s.del ? 'deleted in the current version' : 'still queryable'; }
+      else if (p.id === 'versions') { gone = s.del && s.vac; why = !s.del ? 'nothing deleted yet' : s.vac ? 'files removed by VACUUM after retention' : 'DELETE only writes a new version: VERSION AS OF yesterday still returns the rows'; }
+      else if (p.id === 'bronze') { gone = s.bronze && s.vac; why = s.bronze ? (s.vac ? 'rewritten and vacuumed' : 'rewritten, but old files remain until VACUUM') : 'raw files still contain the customer, and a replay would bring them back'; }
+      else if (p.id === 'cdf') { gone = s.cdf && s.vac; why = s.cdf && s.vac ? 'change files expire with the table’s retention' : 'table_changes() still returns the pre-delete rows'; }
+      else if (p.id === 'kafka') { gone = s.kafka; why = s.kafka ? 'messages age out after 7 days' : 'compacted or long-retention topics keep the events'; }
+      else if (p.id === 'bi') { gone = s.bi; why = s.bi ? 'models refreshed, exports deleted' : 'imported copies live outside the lakehouse'; if (s.crypto && !s.bi) why += ' (decrypted values were copied there)'; }
+      else if (p.id === 'backup') { gone = s.backup; why = s.backup ? 'expire within the documented period' : 'restoring a backup would bring the data back'; }
+      return { p, gone, why };
+    });
+    return { res, left: res.filter(r => !r.gone).length };
+  }
+  const ERIDS = { del: 'er-del', vac: 'er-vac', bronze: 'er-bronze', cdf: 'er-cdf', kafka: 'er-kafka', bi: 'er-bi', backup: 'er-backup', crypto: 'er-crypto' };
+  function renderER() {
+    const s = {}; Object.entries(ERIDS).forEach(([k, id]) => { s[k] = $(id).checked; });
+    const r = erasure(s);
+    $('er-kpis').innerHTML = [['Places still holding the data', r.left + ' of ' + PLACES.length, r.left ? 'bad' : 'good', r.left ? 'request not fully complete' : 'erasure complete'],
+      ['Approach', s.crypto ? 'crypto-shredding' : 'delete everywhere', '', s.crypto ? 'one key deletion covers all encrypted copies' : 'every copy must be found and removed']].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('er-places').innerHTML = r.res.map(x => '<div class="place ' + (x.gone ? 'done' : 'left') + '"><b>' + (x.gone ? '✓ ' : '✗ ') + x.p.name + '</b>' + x.why + '</div>').join('');
+    return r;
+  }
+  Object.values(ERIDS).forEach(id => { $(id).onchange = renderER; });
+  renderER();
+
+  window.__dqSim = { checks, erasure, volAlert, H };
+})();
+</script>
+</body>
+</html>

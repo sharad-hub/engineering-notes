@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PySpark Coding Patterns: Top N per Group, Dedupe Latest, Sessionize, Explode JSON, Gaps and Islands, Pivot</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #c026d3; --c-soft: #fae8ff; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #4a044e; } }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .task { border-left: 4px solid var(--c); background: var(--c-soft); padding: 8px 12px; border-radius: 6px; margin: 8px 0; font-size: .92rem; }
+  .grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+  .grid2 h4 { margin: 4px 0; font-size: .86rem; }
+  .grid2 table { font-size: .78rem; }
+  td.hl { background: var(--warn-soft); font-weight: 700; }
+  tr.bad td { color: var(--bad); }
+  .code { font: .82rem/1.5 Consolas, monospace; background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 8px 12px; margin: 8px 0; white-space: pre; overflow-x: auto; }
+  details.sol summary { cursor: pointer; font-weight: 600; color: var(--c); }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#c026d3">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← PySpark topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🧩 PySpark coding patterns</h1>
+    <p>Part 17 of the Data Engineering series. The patterns that come up again and again in data engineering coding interviews and real pipelines: top N per group, keeping the latest row per key, sessionizing clickstreams, exploding nested JSON, gaps and islands (streaks), and pivot / unpivot. Each pattern has a task, a pattern runner that computes the result on sample data, the PySpark and SQL solutions, and the common mistake</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#approach">1. How to approach a coding round</a>
+    <a href="#sim">2. Pattern runner ▶</a>
+    <a href="#ref">3. Quick reference</a>
+    <a href="#tips">4. Testing PySpark code</a>
+    <a href="#qa">5. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="approach">
+    <h2>1. How to approach a coding round</h2>
+    <ol>
+      <li><b>Clarify the grain</b>: one row per what in the output? What about ties, NULLs, empty arrays, late data, time zones?</li>
+      <li><b>Sketch input and output</b> with three or four rows, including an edge case, before writing code.</li>
+      <li><b>Name the pattern</b>: most problems are a window function (ranking, lag/lead, running sums), a group-by-then-join, an explode, or a self-join.</li>
+      <li><b>Write with built-ins</b>: <code>pyspark.sql.functions</code> and <code>Window</code>, no Python UDFs, no <code>collect()</code>.</li>
+      <li><b>Talk about scale</b>: which steps shuffle, what happens with a skewed key, whether a broadcast join applies.</li>
+    </ol>
+<pre>from pyspark.sql import functions as F, Window</pre>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="sim">
+    <h2>2. Pattern runner ▶</h2>
+    <p class="lead">Pick a pattern, read the task, try it yourself, then compare with the computed result and the solution. The “mistake” option shows what the common wrong answer produces.</p>
+    <div class="tabs" id="pt-tabs"></div>
+    <div class="task" id="pt-task"></div>
+    <div class="form" id="pt-form"></div>
+    <div class="grid2">
+      <div><h4>Input</h4><div class="tablewrap" id="pt-in"></div></div>
+      <div><h4 id="pt-outh">Output</h4><div class="tablewrap" id="pt-out"></div></div>
+    </div>
+    <div class="callout info" id="pt-note"></div>
+    <details class="sol"><summary>Show the PySpark and SQL solution</summary><div class="code" id="pt-py"></div><div class="code" id="pt-sql"></div></details>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="ref">
+    <h2>3. Quick reference</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Problem</th><th>Pattern</th></tr>
+      <tr><td>Top N per group, latest per key</td><td><code>row_number()</code> / <code>rank()</code> / <code>dense_rank()</code> over a window, filter</td></tr>
+      <tr><td>Change vs previous row, time between events</td><td><code>lag</code> / <code>lead</code></td></tr>
+      <tr><td>Running total, moving average</td><td><code>sum().over(w.rowsBetween(Window.unboundedPreceding, 0))</code>, <code>rowsBetween(-6, 0)</code></td></tr>
+      <tr><td>Sessions, streaks, islands</td><td>flag boundaries with <code>lag</code>, then cumulative <code>sum</code> of the flag; or <code>date − row_number</code></td></tr>
+      <tr><td>Percent of total</td><td><code>col / sum(col).over(Window.partitionBy(group))</code></td></tr>
+      <tr><td>Nested arrays and structs</td><td><code>explode</code> / <code>explode_outer</code> / <code>posexplode</code>, <code>col("a.b")</code>, <code>inline</code></td></tr>
+      <tr><td>Rows ↔ columns</td><td><code>groupBy().pivot(col, values)</code>; <code>unpivot</code> (3.4+) or <code>stack</code></td></tr>
+      <tr><td>Missing in B, exists in B</td><td><code>left_anti</code> / <code>left_semi</code> joins</td></tr>
+      <tr><td>Array logic without exploding</td><td><code>transform</code>, <code>filter</code>, <code>aggregate</code>, <code>array_contains</code>, <code>size</code></td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="tips">
+    <h2>4. Testing PySpark code</h2>
+<pre>import pytest
+from pyspark.sql import SparkSession
+from pyspark.testing import assertDataFrameEqual          <span class="kw"># Spark 3.5+</span>
+
+@pytest.fixture(scope="session")
+def spark():
+    return SparkSession.builder.master("local[2]").config("spark.sql.shuffle.partitions", 2).getOrCreate()
+
+def test_latest_per_key(spark):
+    df = spark.createDataFrame([(1, "a", "2026-01-01"), (1, "b", "2026-02-01")], "id INT, email STRING, updated_at STRING")
+    assertDataFrameEqual(latest_per_key(df), spark.createDataFrame([(1, "b", "2026-02-01")], df.schema))</pre>
+    <ul>
+      <li>Put transformations in plain functions that take and return DataFrames; notebooks only wire them together.</li>
+      <li>Small local SparkSession with few shuffle partitions; test edge cases (ties, NULLs, empty arrays) explicitly.</li>
+      <li>Use <code>chispa</code> or <code>assertDataFrameEqual</code> / <code>assertSchemaEqual</code>; ignore row order unless order is part of the contract.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="qa">
+    <h2>5. Interview Q&amp;A</h2>
+    <details><summary>row_number vs rank vs dense_rank?</summary>row_number gives a unique sequence (1, 2, 3, 4) even for ties, so the row chosen among ties is arbitrary unless you add a tie-breaker. rank gives ties the same number and skips (1, 1, 3, 4). dense_rank gives ties the same number without gaps (1, 1, 2, 3). For “top 2 products” decide whether ties should be included (rank / dense_rank) or exactly two rows returned (row_number with a tie-breaker).</details>
+    <details><summary>Why not dropDuplicates to keep the latest row?</summary>dropDuplicates(["id"]) keeps an arbitrary row per id, typically the first one encountered in each partition, which depends on file and partition order. To keep the latest, rank with row_number over partitionBy(id).orderBy(desc(updated_at), plus a tie-breaker) and keep rn = 1.</details>
+    <details><summary>How do you sessionize clickstream data?</summary>Order each user’s events by time, compute the gap to the previous event with lag, flag a new session when the gap exceeds the timeout (or there is no previous event), and take a cumulative sum of the flag over the same window as the session number. Combine with the user id for a session id, then aggregate start, end, duration and event count.</details>
+    <details><summary>explode vs explode_outer?</summary>explode drops rows whose array is empty or NULL; explode_outer keeps them with a NULL element. If orders without items must still appear (for example to count all orders), use explode_outer or aggregate array sizes without exploding.</details>
+    <details><summary>How do you find consecutive-day streaks?</summary>Gaps and islands: for each user, order the distinct dates and subtract row_number days from the date. Consecutive dates share the same difference, which identifies the island; group by user and that key to get streak start, end and length.</details>
+    <details><summary>What do you check before running your solution on billions of rows?</summary>Which steps shuffle (window partitions, groupBy, joins), whether a partition key is skewed (one huge user or a NULL key), whether a small table can be broadcast, that no UDFs or collect() slipped in, and that the window ordering is deterministic so reruns give the same answer.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const tbl = (cols, rows, mark) => '<table><tr>' + cols.map(c => '<th>' + c + '</th>').join('') + '</tr>' + rows.map((r, i) => '<tr class="' + (mark && mark(r, i) === 'bad' ? 'bad' : '') + '">' + cols.map(c => '<td' + (mark && mark(r, i, c) === 'hl' ? ' class="hl"' : '') + '>' + (r[c] === null || r[c] === undefined ? '<i>NULL</i>' : Array.isArray(r[c]) ? (r[c].length ? JSON.stringify(r[c]).replace(/"/g, '') : '[]') : r[c]) + '</td>').join('') + '</tr>').join('') + '</table>';
+
+  // ---------- 1. top N ----------
+  const SALES = [
+    { region: 'EU', product: 'A', revenue: 500 }, { region: 'EU', product: 'B', revenue: 500 }, { region: 'EU', product: 'C', revenue: 300 }, { region: 'EU', product: 'D', revenue: 200 },
+    { region: 'US', product: 'E', revenue: 900 }, { region: 'US', product: 'F', revenue: 400 }, { region: 'US', product: 'G', revenue: 400 }, { region: 'US', product: 'H', revenue: 100 }];
+  function topN(n, fn) {
+    const out = [];
+    ['EU', 'US'].forEach(g => {
+      const rows = SALES.filter(r => r.region === g).sort((a, b) => b.revenue - a.revenue || a.product.localeCompare(b.product));
+      let rank = 0, dense = 0, prev = null;
+      rows.forEach((r, i) => {
+        if (r.revenue !== prev) { rank = i + 1; dense++; prev = r.revenue; }
+        const v = fn === 'row_number' ? i + 1 : fn === 'rank' ? rank : dense;
+        if (v <= n) out.push(Object.assign({}, r, { [fn]: v }));
+      });
+    });
+    return out;
+  }
+  // ---------- 2. dedupe ----------
+  const UPD = [
+    { id: 1, email: 'ana@old.com', updated_at: '2026-01-01 08:00', ingest_id: 1 },
+    { id: 2, email: 'ben@x.com', updated_at: '2026-01-05 09:00', ingest_id: 2 },
+    { id: 1, email: 'ana@new.com', updated_at: '2026-03-01 10:00', ingest_id: 3 },
+    { id: 3, email: 'cy@a.com', updated_at: '2026-02-02 12:00', ingest_id: 4 },
+    { id: 1, email: 'ana@mid.com', updated_at: '2026-02-01 11:00', ingest_id: 5 },
+    { id: 2, email: 'ben@x.com', updated_at: '2026-01-05 09:00', ingest_id: 6 },
+    { id: 3, email: 'cy@b.com', updated_at: '2026-02-02 12:00', ingest_id: 7 }];
+  function dedupe(method) {
+    if (method === 'drop') { const seen = new Set(); return UPD.filter(r => { if (seen.has(r.id)) return false; seen.add(r.id); return true; }); }
+    if (method === 'distinct') { const seen = new Set(); return UPD.filter(r => { const k = r.id + r.email + r.updated_at; if (seen.has(k)) return false; seen.add(k); return true; }); }
+    const by = {};
+    UPD.forEach(r => { const b = by[r.id]; if (!b || r.updated_at > b.updated_at || (method === 'rn_tb' && r.updated_at === b.updated_at && r.ingest_id > b.ingest_id)) by[r.id] = r; });
+    return Object.values(by).sort((a, b) => a.id - b.id);
+  }
+  // ---------- 3. sessionize ----------
+  const CLICKS = [['u1', '09:00'], ['u1', '09:10'], ['u1', '09:25'], ['u1', '10:30'], ['u1', '10:45'], ['u1', '12:00'], ['u2', '09:05'], ['u2', '09:50'], ['u2', '09:55']].map(([u, t]) => ({ user: u, ts: t }));
+  const mins = t => +t.slice(0, 2) * 60 + +t.slice(3);
+  function sessionize(gap, mistake) {
+    const out = [];
+    ['u1', 'u2'].forEach(u => {
+      let prev = null, sid = 0;
+      CLICKS.filter(c => c.user === u).forEach(c => {
+        const g = prev === null ? null : mins(c.ts) - mins(prev);
+        const isNew = mistake ? (g !== null && g > gap ? 1 : 0) : (g === null || g > gap ? 1 : 0);
+        sid += isNew;
+        out.push({ user: u, ts: c.ts, gap_min: g, new_session: isNew, session: u + '-' + sid });
+        prev = c.ts;
+      });
+    });
+    return out;
+  }
+  // ---------- 4. explode ----------
+  const ORDERS = [
+    { order_id: 'o1', items: [{ sku: 'A', qty: 2, price: 10 }, { sku: 'B', qty: 1, price: 25 }] },
+    { order_id: 'o2', items: [] },
+    { order_id: 'o3', items: null },
+    { order_id: 'o4', items: [{ sku: 'C', qty: 3, price: 5 }] }];
+  function explodeItems(outer) {
+    const out = [];
+    ORDERS.forEach(o => {
+      if (!o.items || !o.items.length) { if (outer) out.push({ order_id: o.order_id, sku: null, qty: null, price: null, line_total: null }); return; }
+      o.items.forEach(i => out.push({ order_id: o.order_id, sku: i.sku, qty: i.qty, price: i.price, line_total: i.qty * i.price }));
+    });
+    return out;
+  }
+  // ---------- 5. streaks ----------
+  const LOGINS = { u1: [1, 2, 3, 5, 6, 9, 9], u2: [2, 3, 4, 5, 8] };
+  function streaks(dupFix) {
+    const detail = [], out = [];
+    Object.entries(LOGINS).forEach(([u, days]) => {
+      const ds = dupFix ? [...new Set(days)] : days.slice();
+      ds.forEach((d, i) => detail.push({ user: u, day: d, rn: i + 1, grp: d - (i + 1) }));
+    });
+    const groups = {};
+    detail.forEach(r => { const k = r.user + '|' + r.grp; (groups[k] = groups[k] || []).push(r.day); });
+    Object.entries(groups).forEach(([k, ds]) => { const [u] = k.split('|'); out.push({ user: u, start_day: Math.min(...ds), end_day: Math.max(...ds), days: ds.length }); });
+    out.sort((a, b) => a.user.localeCompare(b.user) || a.start_day - b.start_day);
+    return { detail, out };
+  }
+  // ---------- 6. pivot ----------
+  const MONTHLY = [['2026-01', 'books', 120], ['2026-01', 'games', 300], ['2026-02', 'books', 90], ['2026-02', 'toys', 40], ['2026-03', 'games', 410], ['2026-03', 'books', 100], ['2026-03', 'toys', 60]].map(([m, c, r]) => ({ month: m, category: c, revenue: r }));
+  function pivot(fill) {
+    const cats = [...new Set(MONTHLY.map(r => r.category))].sort();
+    const months = [...new Set(MONTHLY.map(r => r.month))].sort();
+    return { cols: ['month'].concat(cats), rows: months.map(m => { const row = { month: m }; cats.forEach(c => { const r = MONTHLY.filter(x => x.month === m && x.category === c).reduce((a, b) => a + b.revenue, 0); row[c] = r || (fill ? 0 : null); }); return row; }) };
+  }
+
+  const P = {
+    topn: { name: 'Top N per group', task: 'Return the top 2 products by revenue in each region. Note: EU has a tie for first place, US a tie for second.',
+      form: '<label><span>N <b id="f-nv"></b></span><input type="range" id="f-n" min="1" max="4" value="2"></label><label><span>Ranking function</span><select id="f-fn"><option value="row_number">row_number</option><option value="rank">rank</option><option value="dense_rank" selected>dense_rank</option></select></label>',
+      run() { const n = +$('f-n').value, fn = $('f-fn').value; $('f-nv').textContent = n; const out = topN(n, fn);
+        return { in: tbl(['region', 'product', 'revenue'], SALES), out: tbl(['region', 'product', 'revenue', fn], out), note: fn === 'row_number' ? 'row_number returns exactly ' + n + ' rows per region; between tied products (A/B, F/G) the choice is arbitrary unless you add a tie-breaker to orderBy (here product name).' : fn === 'rank' ? 'rank includes ties and skips numbers after them: EU A and B both rank 1, so C is rank 3' + (n >= 3 ? '' : ' and not included') + '.' : 'dense_rank includes ties without gaps: “top ' + n + ' revenue values”, which can return more than ' + n + ' products.', count: out.length }; },
+      py: 'w = Window.partitionBy("region").orderBy(F.desc("revenue"), F.asc("product"))   # tie-breaker\ntop = (sales.withColumn("rk", F.dense_rank().over(w))\n            .filter(F.col("rk") <= 2))',
+      sql: 'SELECT * FROM (\n  SELECT *, DENSE_RANK() OVER (PARTITION BY region ORDER BY revenue DESC) AS rk\n  FROM sales) WHERE rk <= 2;\n-- Databricks / Snowflake: ... QUALIFY DENSE_RANK() OVER (...) <= 2' },
+    dedupe: { name: 'Latest row per key', task: 'Keep the most recent email per customer id. Note: id 2 has an exact duplicate, id 3 has two different emails with the same timestamp.',
+      form: '<label><span>Method</span><select id="f-m"><option value="drop">dropDuplicates(["id"])</option><option value="distinct">distinct()</option><option value="rn">row_number by updated_at desc</option><option value="rn_tb" selected>row_number by updated_at desc, ingest_id desc</option></select></label>',
+      run() { const m = $('f-m').value, out = dedupe(m);
+        const latest = dedupe('rn_tb'); const wrong = out.filter(r => { const l = latest.find(x => x.id === r.id); return !l || l.email !== r.email; });
+        return { in: tbl(['id', 'email', 'updated_at', 'ingest_id'], UPD), out: tbl(['id', 'email', 'updated_at', 'ingest_id'], out, (r) => wrong.includes(r) || (m === 'distinct' && out.filter(x => x.id === r.id).length > 1) ? 'bad' : ''), note: m === 'drop' ? 'dropDuplicates keeps whichever row it meets first: here the oldest email for id 1. The result depends on file and partition order.' : m === 'distinct' ? 'distinct only removes exact duplicates; id 1 and id 3 still have several rows.' : m === 'rn' ? 'Correct for ids 1 and 2, but id 3 has a tie on updated_at: which email wins is arbitrary and may change between runs. Add a tie-breaker.' : 'Deterministic: latest updated_at, and the later ingestion breaks ties.' }; },
+      py: 'w = Window.partitionBy("id").orderBy(F.desc("updated_at"), F.desc("ingest_id"))\nlatest = (updates.withColumn("rn", F.row_number().over(w))\n                 .filter("rn = 1").drop("rn"))',
+      sql: 'SELECT * FROM updates\nQUALIFY ROW_NUMBER() OVER (PARTITION BY id ORDER BY updated_at DESC, ingest_id DESC) = 1;' },
+    session: { name: 'Sessionize clickstream', task: 'Assign a session id to each click: a new session starts when a user is inactive for more than the timeout.',
+      form: '<label><span>Timeout (minutes) <b id="f-gv"></b></span><input type="range" id="f-g" min="5" max="90" step="5" value="30"></label><label><span>Variant</span><select id="f-s"><option value="ok" selected>first event counts as new session</option><option value="bad">mistake: NULL gap not flagged</option></select></label>',
+      run() { const g = +$('f-g').value, bad = $('f-s').value === 'bad'; $('f-gv').textContent = g; const out = sessionize(g, bad);
+        const n = new Set(out.map(r => r.session)).size;
+        return { in: tbl(['user', 'ts'], CLICKS), out: tbl(['user', 'ts', 'gap_min', 'new_session', 'session'], out, (r, i, c) => c === 'new_session' && r.new_session ? 'hl' : bad && r.session.endsWith('-0') ? 'bad' : ''), note: n + ' sessions with a ' + g + '-minute timeout.' + (bad ? ' The first event has no previous click, so lag() is NULL and the comparison is NULL (false): sessions start at 0 and the numbering is off by one. Treat a NULL gap as a new session.' : ' lag() finds the gap, the flag marks session starts, and a running sum of flags numbers the sessions.') }; },
+      py: 'w = Window.partitionBy("user").orderBy("ts")\ngap = (F.col("ts").cast("long") - F.lag("ts").over(w).cast("long")) / 60\nsessions = (clicks\n  .withColumn("new_session", F.when(gap.isNull() | (gap > 30), 1).otherwise(0))\n  .withColumn("session_no", F.sum("new_session").over(w.rowsBetween(Window.unboundedPreceding, 0)))\n  .withColumn("session_id", F.concat_ws("-", "user", "session_no")))',
+      sql: 'WITH g AS (\n  SELECT *, CASE WHEN LAG(ts) OVER (PARTITION BY user ORDER BY ts) IS NULL\n                 OR ts > LAG(ts) OVER (PARTITION BY user ORDER BY ts) + INTERVAL 30 MINUTES\n            THEN 1 ELSE 0 END AS new_session\n  FROM clicks)\nSELECT *, SUM(new_session) OVER (PARTITION BY user ORDER BY ts\n          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS session_no\nFROM g;' },
+    explode: { name: 'Explode nested JSON', task: 'Turn orders with an items array into one row per item with a line total. Order o2 has an empty array, o3 has NULL items.',
+      form: '<label><span>Function</span><select id="f-e"><option value="explode">explode</option><option value="outer" selected>explode_outer</option></select></label>',
+      run() { const outer = $('f-e').value === 'outer', out = explodeItems(outer);
+        return { in: tbl(['order_id', 'items'], ORDERS.map(o => ({ order_id: o.order_id, items: o.items ? o.items.map(i => i.sku + '×' + i.qty + '@' + i.price) : null }))), out: tbl(['order_id', 'sku', 'qty', 'price', 'line_total'], out, r => r.sku === null ? 'bad' : ''), note: outer ? 'explode_outer keeps o2 and o3 with NULL item columns, so “number of orders” still counts 4.' : 'explode silently drops o2 and o3: a count of orders after exploding says 2, not 4.' }; },
+      py: 'items = (orders\n  .select("order_id", F.explode_outer("items").alias("item"))\n  .select("order_id", "item.sku", "item.qty", "item.price",\n          (F.col("item.qty") * F.col("item.price")).alias("line_total")))\n# without exploding: F.aggregate("items", F.lit(0.0), lambda acc, i: acc + i.qty * i.price)',
+      sql: 'SELECT o.order_id, i.sku, i.qty, i.price, i.qty * i.price AS line_total\nFROM orders o\nLATERAL VIEW OUTER explode(o.items) t AS i;' },
+    streak: { name: 'Gaps and islands (streaks)', task: 'Find each user’s consecutive-day login streaks. u1 logged in twice on day 9.',
+      form: '<label><span>Variant</span><select id="f-d"><option value="fix" selected>distinct days first</option><option value="nofix">mistake: keep duplicate days</option></select></label>',
+      run() { const fix = $('f-d').value === 'fix', r = streaks(fix);
+        return { in: tbl(['user', 'day', 'rn', 'grp'], r.detail, (x, i, c) => c === 'grp' ? 'hl' : ''), out: tbl(['user', 'start_day', 'end_day', 'days'], r.out, x => r.out.filter(y => y.user === x.user && y.start_day === x.start_day).length > 1 ? 'bad' : ''), note: fix ? 'day − row_number is constant within a run of consecutive days: that value identifies the island.' : 'With the duplicate day 9, row_number advances without the date advancing, so u1’s day 9 lands in two different islands and is reported as two separate one-day streaks (red). Deduplicate dates first; on longer runs the duplicate also cuts a streak in two.' }; },
+      py: 'days = logins.select("user", F.to_date("login_ts").alias("d")).distinct()\nw = Window.partitionBy("user").orderBy("d")\nstreaks = (days\n  .withColumn("grp", F.date_sub("d", F.row_number().over(w)))\n  .groupBy("user", "grp")\n  .agg(F.min("d").alias("start"), F.max("d").alias("end"), F.count("*").alias("days")))',
+      sql: 'WITH d AS (SELECT DISTINCT user, CAST(login_ts AS DATE) AS d FROM logins),\ng AS (SELECT *, DATE_SUB(d, ROW_NUMBER() OVER (PARTITION BY user ORDER BY d)) AS grp FROM d)\nSELECT user, MIN(d) AS start, MAX(d) AS end, COUNT(*) AS days\nFROM g GROUP BY user, grp;' },
+    pivot: { name: 'Pivot / unpivot', task: 'Show revenue per month with one column per category. Not every category sells every month.',
+      form: '<label><span>Missing cells</span><select id="f-p"><option value="null">leave NULL</option><option value="zero" selected>fill with 0</option></select></label>',
+      run() { const fill = $('f-p').value === 'zero', r = pivot(fill);
+        return { in: tbl(['month', 'category', 'revenue'], MONTHLY), out: tbl(r.cols, r.rows), note: (fill ? 'fillna(0) turns missing combinations into 0, which is usually what reports want.' : 'Missing month/category combinations are NULL after pivot.') + ' Passing the list of values to pivot() avoids an extra job that computes the distinct categories and fixes the column order.' }; },
+      py: 'wide = (monthly.groupBy("month")\n  .pivot("category", ["books", "games", "toys"])   # explicit values: no extra job\n  .agg(F.sum("revenue")).fillna(0))\n\nlong = wide.unpivot("month", ["books", "games", "toys"], "category", "revenue")   # Spark 3.4+\n# older: wide.select("month", F.expr("stack(3, \'books\', books, \'games\', games, \'toys\', toys) as (category, revenue)"))',
+      sql: 'SELECT * FROM monthly\nPIVOT (SUM(revenue) FOR category IN (\'books\', \'games\', \'toys\'));' }
+  };
+  let cur = 'topn';
+  $('pt-tabs').className = 'tabs';
+  $('pt-tabs').innerHTML = Object.entries(P).map(([k, p]) => '<button data-k="' + k + '"' + (k === cur ? ' class="on"' : '') + '>' + p.name + '</button>').join('');
+  $('pt-tabs').querySelectorAll('button').forEach(b => b.onclick = () => { cur = b.dataset.k; $('pt-tabs').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b)); setup(); });
+  function setup() {
+    const p = P[cur];
+    $('pt-task').innerHTML = '<b>Task:</b> ' + p.task;
+    $('pt-form').innerHTML = p.form;
+    $('pt-form').querySelectorAll('input,select').forEach(el => { el.oninput = el.onchange = draw; });
+    $('pt-py').textContent = '# PySpark\n' + p.py;
+    $('pt-sql').textContent = '-- SQL\n' + p.sql;
+    draw();
+  }
+  function draw() {
+    const r = P[cur].run();
+    $('pt-in').innerHTML = r.in; $('pt-out').innerHTML = r.out; $('pt-note').innerHTML = r.note;
+    return r;
+  }
+  setup();
+
+  window.__codeSim = { topN, dedupe, sessionize, explodeItems, streaks, pivot };
+})();
+</script>
+</body>
+</html>

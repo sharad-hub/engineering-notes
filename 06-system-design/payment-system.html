@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Design a Payment System</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #15803d; --c-soft: #dcfce7; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #052e16; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  td.num { text-align: right; font-family: Consolas, monospace; }
+  .path { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; font-size: .84rem; }
+  .path span { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); text-align: center; }
+  .path span small { display: block; color: var(--muted); font-size: .72rem; }
+  .path i { color: var(--muted); font-style: normal; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#15803d">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>💳 Design a payment system</h1>
+    <p>Part 22 of the System Design series. A Stripe-like payment platform or an e-commerce checkout: the money flow through PSPs, card networks and banks, payment state machines, idempotency keys and safe retries, double-entry ledgers, reconciliation, webhooks, PCI DSS and tokenisation, fraud checks and payouts. Correctness over speed. With a retry and double-charge simulator and a ledger and reconciliation playground</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#req">1. Requirements</a>
+    <a href="#flow">2. How money actually moves</a>
+    <a href="#arch">3. Architecture</a>
+    <a href="#state">4. Payment state machine</a>
+    <a href="#idem">5. Idempotency and retries ▶</a>
+    <a href="#ledger">6. Double-entry ledger ▶</a>
+    <a href="#recon">7. Reconciliation</a>
+    <a href="#security">8. PCI, tokens, fraud</a>
+    <a href="#clouds">9. Azure &amp; AWS reference</a>
+    <a href="#incidents">10. Real-world incidents</a>
+    <a href="#qa">11. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="req">
+    <h2>1. Requirements</h2>
+    <div class="two">
+      <div>
+        <h3>Functional</h3>
+        <ul>
+          <li>Accept payments (cards, wallets, bank transfers) for orders; authorise, capture, refund, handle chargebacks.</li>
+          <li>Pay out to sellers / merchants on a schedule, minus fees.</li>
+          <li>Show balances and transaction history; produce reports for finance.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Non-functional</h3>
+        <ul>
+          <li><b>Exactly-once effect</b>: never charge twice, never lose a payment. Every cent accounted for.</li>
+          <li><b>Auditability</b>: immutable history; who did what when.</li>
+          <li><b>Security and compliance</b>: PCI DSS, PSD2 / SCA in Europe, data residency.</li>
+          <li>Throughput is modest (even large merchants: hundreds to thousands of payments/s at peak); latency matters less than correctness. External providers are slow (1–5 s) and sometimes fail.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="flow">
+    <h2>2. How money actually moves</h2>
+    <div class="path">
+      <span>Customer<small>card</small></span><i>→</i>
+      <span>Merchant / your system</span><i>→</i>
+      <span>PSP / acquirer<small>Stripe, Adyen, a bank</small></span><i>→</i>
+      <span>Card network<small>Visa, Mastercard</small></span><i>→</i>
+      <span>Issuing bank<small>approve / decline</small></span>
+    </div>
+    <div class="steps">
+      <div class="step"><b>Authorise</b>The issuer checks funds and fraud and places a hold. Takes ~1–3 s synchronously. Nothing has moved yet.</div>
+      <div class="step"><b>Capture</b>The merchant confirms the amount (at checkout or when shipping); can be partial. Holds expire after ~7 days if not captured.</div>
+      <div class="step"><b>Clearing and settlement</b>In daily batches, the network moves money from issuer to acquirer; the acquirer pays the merchant (minus fees) T+1 to T+3 days later.</div>
+      <div class="step"><b>Refund / chargeback</b>Refunds are new money movements back; chargebacks are disputes the customer raises with their bank, weeks later.</div>
+    </div>
+    <div class="callout info">Most companies never talk to card networks directly: a PSP handles that and the PCI burden. "Design a payment system" usually means the layer between your product and one or more PSPs, plus the internal ledger, payouts and reconciliation.</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="arch">
+    <h2>3. Architecture</h2>
+    <div class="path">
+      <span>Checkout / Order service</span><i>→ idempotency key →</i>
+      <span>Payment service<small>state machine, payments DB</small></span><i>→</i>
+      <span>PSP adapter(s)<small>timeouts, retries, routing</small></span><i>→</i>
+      <span>PSP</span>
+    </div>
+    <div class="path">
+      <span>Payment events<small>outbox → Kafka</small></span><i>→</i>
+      <span>Ledger service<small>double-entry, append-only</small></span><i>→</i>
+      <span>Wallet / balances</span><i>·</i>
+      <span>Payouts</span><i>·</i>
+      <span>Reconciliation</span><i>·</i>
+      <span>Notifications</span>
+    </div>
+    <ul>
+      <li><b>Relational database</b> (SQL Server, PostgreSQL) with ACID transactions for payments and ledger. This is the textbook case for strong consistency (consistency lesson).</li>
+      <li><b>Transactional outbox</b>: the state change and the event to publish are written in one transaction, then relayed; no "updated the DB but the event was lost".</li>
+      <li><b>Webhooks from the PSP</b> (payment succeeded, dispute opened) are verified (signatures), deduplicated by event id, and processed idempotently; also <b>poll</b> for anything unresolved, because webhooks can be late or lost.</li>
+      <li><b>Multiple PSPs</b> for redundancy and cost: route by country, method and health; retry declines on another PSP only where rules allow.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="state">
+    <h2>4. Payment state machine</h2>
+<pre>CREATED ─► AUTHORISING ─► AUTHORISED ─► CAPTURING ─► CAPTURED ─► (REFUNDED | PARTIALLY_REFUNDED | DISPUTED)
+              │   │                         │
+              │   └► DECLINED               └► CAPTURE_FAILED
+              └► <span class="kw">UNKNOWN</span>  <span class="kw"># timeout: we don’t know if the PSP charged. Never assume failure.</span>
+                    └─ resolve by querying the PSP with the same idempotency key / reference</pre>
+    <ul>
+      <li>Every transition is a conditional update (<code>UPDATE … SET state='AUTHORISED' WHERE id=@id AND state='AUTHORISING'</code>) plus an event row: illegal transitions are impossible and concurrent workers can’t both act.</li>
+      <li>The <b>UNKNOWN</b> state is the heart of payment design: a timeout tells you nothing. A background resolver queries the PSP; the user sees "processing", not "failed" (which would invite them to pay again).</li>
+      <li>Amounts in <b>integer minor units</b> (cents) with an ISO currency code, never floats.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="idem">
+    <h2>5. Idempotency and retries ▶</h2>
+    <p class="lead">Requests time out after the PSP has already charged the card; responses get lost; users double-click; workers crash after charging but before saving. Simulate 10,000 checkouts with these failures and see what each protection buys.</p>
+    <div class="form">
+      <label><span>Timeouts / lost responses <b id="id-tv"></b></span><input type="range" id="id-t" min="0" max="10" step="0.5" value="3"></label>
+      <label><span>Users who double-click or resubmit <b id="id-uv"></b></span><input type="range" id="id-u" min="0" max="10" step="0.5" value="2"></label>
+      <label><span>Worker crash after PSP call, before save <b id="id-cv"></b></span><input type="range" id="id-c" min="0" max="3" step="0.1" value="0.5"></label>
+      <label><span>Protection</span><select id="id-p"><option value="none">None: retry blindly</option><option value="noretry">No retries (fail on timeout)</option><option value="client">Idempotency key from client only</option><option value="full" selected>Client key + PSP idempotency + resolver</option></select></label>
+    </div>
+    <div class="kpis" id="id-kpis"></div>
+    <div class="tablewrap"><table id="id-table"></table></div>
+    <div class="callout info" id="id-note"></div>
+<pre><span class="kw">// ASP.NET Core: idempotent endpoint</span>
+app.MapPost("/payments", async (PaymentRequest req, [FromHeader(Name = "Idempotency-Key")] string key, PayDb db) =&gt; {
+    var existing = await db.Idempotency.FindAsync(req.MerchantId, key);
+    if (existing is not null)
+        return existing.RequestHash == Hash(req) ? Results.Json(existing.Response, statusCode: existing.Status)
+                                                 : Results.UnprocessableEntity("key reused with a different body");
+    <span class="kw">// INSERT with a unique (merchant, key) constraint wins the race; losers wait and re-read</span>
+    await db.Idempotency.AddAsync(new(req.MerchantId, key, Hash(req), status: "IN_PROGRESS"));
+    await db.SaveChangesAsync();
+    var payment = await payments.ExecuteAsync(req, pspIdempotencyKey: $"{req.MerchantId}:{key}");
+    ...                                                  <span class="kw">// store response with the key, then return it</span>
+});</pre>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="ledger">
+    <h2>6. Double-entry ledger ▶</h2>
+    <p class="lead">Every movement is recorded as entries that sum to zero: money leaves one account and enters another. Balances are derived from entries, never edited. Run a marketplace order through the ledger and see why errors become visible immediately.</p>
+    <div class="form">
+      <label><span>Order amount <b id="lg-av"></b></span><input type="range" id="lg-a" min="10" max="500" step="10" value="100"></label>
+      <label><span>Platform fee <b id="lg-fv"></b></span><input type="range" id="lg-f" min="0" max="30" step="1" value="10"></label>
+      <label><span>Scenario</span><select id="lg-s"><option value="happy" selected>Charge, settle, pay out</option><option value="refund">Charge, then full refund</option><option value="dispute">Charge, payout, then chargeback</option><option value="bug">Bug: fee entry written twice (single-entry would hide it)</option></select></label>
+    </div>
+    <div class="two">
+      <div><div class="tablewrap"><table id="lg-entries"></table></div></div>
+      <div><div class="tablewrap"><table id="lg-bal"></table></div></div>
+    </div>
+    <div class="callout info" id="lg-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="recon">
+    <h2>7. Reconciliation</h2>
+    <p>Your ledger, the PSP and the bank are three independent records. Reconciliation compares them daily (and continuously where possible):</p>
+    <div class="tablewrap"><table>
+      <tr><th>Compare</th><th>Typical mismatch</th><th>Action</th></tr>
+      <tr><td>Internal payments vs PSP settlement report</td><td>PSP charged, we recorded UNKNOWN or FAILED (lost response)</td><td>Resolver marks CAPTURED and fulfils the order, or refunds</td></tr>
+      <tr><td>PSP report vs bank statement</td><td>Settlement amount differs: fees, FX, reserves, chargebacks</td><td>Book fee / FX entries; investigate the remainder</td></tr>
+      <tr><td>Ledger balances vs payouts sent</td><td>Payout sent twice or not at all</td><td>Idempotent payout keys; hold and alert</td></tr>
+      <tr><td>Orders vs payments</td><td>Order shipped without a captured payment</td><td>Block fulfilment until CAPTURED; daily exception report</td></tr>
+    </table></div>
+    <div class="callout warn">Reconciliation is not optional cleanup; it is how payment systems achieve correctness given unreliable networks. Every unmatched item becomes a ticket with an owner and an age.</div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="security">
+    <h2>8. PCI, tokens, fraud</h2>
+    <div class="three">
+      <div>
+        <h3>PCI DSS scope</h3>
+        <p>Never let card numbers touch your servers: the PSP’s hosted fields / payment element collects them in an iframe and returns a <b>token</b>. Your scope drops to the lightest questionnaire (SAQ A). If you must store cards, isolate a small vault service with HSM-backed encryption.</p>
+      </div>
+      <div>
+        <h3>Strong customer authentication</h3>
+        <p>PSD2 in Europe requires 3-D Secure challenges for many payments: the flow becomes asynchronous (redirect to the bank app and back), so the state machine needs a REQUIRES_ACTION state and timeouts.</p>
+      </div>
+      <div>
+        <h3>Fraud</h3>
+        <p>Risk scoring before authorisation: velocity checks (cards per device, attempts per minute), device fingerprint, geo mismatch, ML models (or the PSP’s, like Stripe Radar). Card-testing attacks hit checkout with thousands of small attempts: rate-limit and CAPTCHA.</p>
+      </div>
+    </div>
+    <ul>
+      <li>Encrypt sensitive data at rest with keys in Key Vault / KMS; least privilege; audit logs on every manual adjustment; four-eyes approval for payouts above thresholds.</li>
+      <li>Payouts: batch, idempotent per (seller, period), with holds for new or risky sellers and reserves for expected refunds.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="clouds">
+    <h2>9. Azure &amp; AWS reference</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Component</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Payments and ledger DB</td><td>Azure SQL (Business Critical) / PostgreSQL Flexible Server, zone-redundant</td><td>Aurora PostgreSQL / RDS, Multi-AZ</td></tr>
+      <tr><td>Immutable ledger option</td><td>Azure SQL ledger tables (tamper-evident), Azure Confidential Ledger</td><td>Aurora with audit tables; (QLDB was discontinued in 2025)</td></tr>
+      <tr><td>Events, outbox relay</td><td>Service Bus (sessions, dedup), Event Hubs</td><td>SQS FIFO, EventBridge, MSK</td></tr>
+      <tr><td>Workflows (resolver, payouts)</td><td>Durable Functions</td><td>Step Functions</td></tr>
+      <tr><td>Secrets, keys, HSM</td><td>Key Vault / Managed HSM</td><td>KMS / CloudHSM, Payment Cryptography</td></tr>
+      <tr><td>Fraud signals</td><td>Microsoft Dynamics 365 Fraud Protection, Azure ML</td><td>Amazon Fraud Detector (limited to existing users), SageMaker</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="incidents">
+    <h2>10. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>Customers charged twice during a PSP slowdown</td><td>Client timeout shorter than PSP latency; retries without an idempotency key</td><td>Idempotency keys end to end; timeouts become UNKNOWN, not FAILED</td></tr>
+      <tr><td>Thousands of orders paid but never shipped</td><td>Webhook endpoint down for an hour; events dropped</td><td>Store-then-process webhooks; polling resolver; daily reconciliation</td></tr>
+      <tr><td>Balance off by a few cents per transaction</td><td>Floating-point amounts and inconsistent rounding of fees</td><td>Integer minor units; one rounding rule; ledger invariants</td></tr>
+      <tr><td>Duplicate payouts to sellers</td><td>Payout job re-run after a crash, no idempotency per batch</td><td>Payout ids derived from (seller, period); conditional state updates</td></tr>
+      <tr><td>Card-testing attack ran up fees</td><td>Unauthenticated checkout API with no velocity limits</td><td>Rate limits, CAPTCHA, risk scoring before authorisation</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="qa">
+    <h2>11. Interview Q&amp;A</h2>
+    <details><summary>How do you avoid charging a customer twice?</summary>The client generates an idempotency key per checkout attempt; the payment service stores the key with a unique constraint and returns the stored result for repeats; the same key (or a derived one) is passed to the PSP, which deduplicates on its side; timeouts move the payment to UNKNOWN and a resolver queries the PSP instead of retrying blindly; the UI disables resubmission and shows "processing". Reconciliation catches anything that slips through and refunds it.</details>
+    <details><summary>Why double-entry bookkeeping?</summary>Each transaction posts balanced entries (debits equal credits), so the sum over all accounts is always zero. Any bug that creates or destroys money shows up as an imbalance immediately. Entries are append-only, so history is auditable and balances can be recomputed at any point in time. Corrections are new reversing entries, never edits.</details>
+    <details><summary>The PSP call timed out. What do you do?</summary>Do not mark it failed and do not tell the user to retry. Mark the payment UNKNOWN, show "processing", and let a resolver query the PSP by reference / idempotency key (with backoff) until it learns the outcome, then continue the state machine. If the PSP supports it, retry the same request with the same idempotency key, which is safe.</details>
+    <details><summary>SQL or NoSQL for the ledger?</summary>A relational database: multi-row ACID transactions (all entries of a transaction or none), constraints, strong consistency and mature auditing. Volume is modest. Shard by account or merchant if needed, keep each transaction’s entries in one shard, or use a database with distributed transactions (Spanner, CockroachDB) at very large scale.</details>
+    <details><summary>How do webhooks fit in?</summary>PSPs report asynchronous outcomes (3-D Secure completed, capture succeeded, dispute opened) via webhooks. Verify the signature, store the raw event, acknowledge quickly, process asynchronously and idempotently by event id, and tolerate out-of-order delivery by checking the state machine. Never rely on webhooks alone: poll for anything still pending.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+  /* ---------- 5. Idempotency Monte Carlo ---------- */
+  function simulate(o) {
+    const r = rng(42), N = 10000;
+    let ok = 0, dbl = 0, lost = 0, failedButCharged = 0, declined = 0, pspCalls = 0;
+    for (let i = 0; i < N; i++) {
+      let charges = 0, recorded = false, userSawFail = false;
+      const attempt = () => {          // one call to the PSP; returns whether we learned the outcome
+        pspCalls++;
+        if (o.prot === 'full' && charges > 0) return true;                  // PSP dedupes on the same key
+        charges++;
+        if (r() < o.crash) return false;                                    // crash after charge, before save
+        if (r() < o.timeout) return false;                                  // response lost
+        return true;
+      };
+      // server-side handling of one user request
+      const request = () => {
+        if ((o.prot === 'client' || o.prot === 'full') && recorded) return;  // key already completed: return stored result
+        if (o.prot === 'noretry') { if (attempt()) recorded = true; else userSawFail = true; return; }
+        let learned = attempt();
+        if (!learned) {
+          if (o.prot === 'full') { learned = true; }                          // resolver queries PSP by key: outcome known
+          else if (o.prot === 'client') { learned = attempt(); if (!learned) userSawFail = true; }  // retry once; client key does not reach the PSP
+          else { learned = attempt(); if (!learned) userSawFail = true; }
+        }
+        if (learned) recorded = true;
+      };
+      request();
+      if (r() < o.dupe || (userSawFail && r() < 0.6)) request();             // double click, or user retries after an error
+      if (charges === 0) declined++;
+      else if (charges > 1) dbl++;
+      else if (!recorded) failedButCharged++;
+      else ok++;
+      if (charges > 0 && !recorded) lost++;
+    }
+    return { N, ok, dbl, failedButCharged, lost, pspCalls };
+  }
+  function renderId() {
+    const o = { timeout: +$('id-t').value / 100, dupe: +$('id-u').value / 100, crash: +$('id-c').value / 100, prot: $('id-p').value };
+    $('id-tv').textContent = (o.timeout * 100).toFixed(1) + '%'; $('id-uv').textContent = (o.dupe * 100).toFixed(1) + '%'; $('id-cv').textContent = (o.crash * 100).toFixed(1) + '%';
+    const r = simulate(o);
+    $('id-kpis').innerHTML = [
+      ['Charged exactly once, recorded', (r.ok / r.N * 100).toFixed(2) + '%', r.ok / r.N > 0.995 ? 'good' : 'meh', r.ok.toLocaleString() + ' of ' + r.N.toLocaleString()],
+      ['Double charges', r.dbl.toLocaleString(), r.dbl ? 'bad' : 'good', 'angry customers, refunds, chargebacks'],
+      ['Charged but not recorded', r.failedButCharged.toLocaleString(), r.failedButCharged ? 'bad' : 'good', 'money taken, order not fulfilled'],
+      ['PSP calls', r.pspCalls.toLocaleString(), '', 'per 10,000 checkouts']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const names = { none: 'None: retry blindly', noretry: 'No retries', client: 'Client key only', full: 'Client key + PSP key + resolver' };
+    $('id-table').innerHTML = '<tr><th>Protection (same failure rates)</th><th>Double charges</th><th>Charged, not recorded</th><th>Correct</th></tr>' + Object.keys(names).map(k => { const x = simulate({ ...o, prot: k }); return '<tr' + (k === o.prot ? ' style="font-weight:700"' : '') + '><td>' + names[k] + '</td><td class="' + (x.dbl ? 'bad' : 'good') + '">' + x.dbl + '</td><td class="' + (x.failedButCharged ? 'bad' : 'good') + '">' + x.failedButCharged + '</td><td>' + (x.ok / x.N * 100).toFixed(2) + '%</td></tr>'; }).join('');
+    $('id-note').innerHTML = {
+      none: 'Blind retries turn every lost response into a second charge, and double-clicks into two payments. This is the classic production bug.',
+      noretry: 'Not retrying avoids server-side duplicates, but a timeout looks like a failure: the user is told it failed (though the card was charged) and often pays again.',
+      client: 'A client idempotency key stops double-clicks (the second request returns the stored result), but if the key is not passed to the PSP, the server’s own retry after a timeout can still charge twice.',
+      full: 'End-to-end idempotency: the client key dedupes user retries, the derived key makes PSP retries safe, and the resolver turns timeouts into known outcomes. Remaining issues, if any, are caught by reconciliation.'
+    }[o.prot];
+    return r;
+  }
+  ['id-t', 'id-u', 'id-c', 'id-p'].forEach(id => { $(id).oninput = renderId; $(id).onchange = renderId; });
+  renderId();
+
+  /* ---------- 6. Ledger ---------- */
+  function ledger(amount, feePct, scenario) {
+    const A = Math.round(amount * 100), fee = Math.round(A * feePct / 100), pspFee = Math.round(A * 0.029) + 30;
+    const tx = [];
+    const post = (desc, lines) => tx.push({ desc, lines });
+    post('Customer pays order (captured)', [['PSP receivable', A], ['Customer funds held', -A]]);
+    post('Allocate: seller share and platform fee', [['Customer funds held', A], ['Seller payable', -(A - fee)], ['Platform revenue', -fee]]);
+    if (scenario === 'bug') tx.push({ desc: 'BUG: fee posted again (single line)', lines: [['Platform revenue', -fee]] });
+    post('PSP settles to our bank (minus PSP fee)', [['Bank', A - pspFee], ['PSP fees expense', pspFee], ['PSP receivable', -A]]);
+    if (scenario === 'refund') post('Full refund to customer', [['Seller payable', A - fee], ['Platform revenue', fee], ['Bank', -A]]);
+    if (scenario !== 'refund') post('Payout to seller', [['Seller payable', A - fee], ['Bank', -(A - fee)]]);
+    if (scenario === 'dispute') { post('Chargeback: bank debits us', [['Chargeback losses', A + 1500], ['Bank', -(A + 1500)]]); post('Recover from seller balance (negative balance owed)', [['Seller receivable', A - fee], ['Chargeback losses', -(A - fee)]]); }
+    const bal = {};
+    tx.forEach(t => t.lines.forEach(([acc, v]) => { bal[acc] = (bal[acc] || 0) + v; }));
+    const sums = tx.map(t => t.lines.reduce((a, l) => a + l[1], 0));
+    const total = Object.values(bal).reduce((a, b) => a + b, 0);
+    return { tx, bal, sums, total, balanced: sums.every(s => s === 0) && total === 0 };
+  }
+  const money = c => (c < 0 ? '−' : '') + '$' + (Math.abs(c) / 100).toFixed(2);
+  function renderLg() {
+    const a = +$('lg-a').value, f = +$('lg-f').value, sc = $('lg-s').value;
+    $('lg-av').textContent = '$' + a; $('lg-fv').textContent = f + '%';
+    const L = ledger(a, f, sc);
+    $('lg-entries').innerHTML = '<tr><th>Transaction / account</th><th>Debit (+)</th><th>Credit (−)</th></tr>' + L.tx.map((t, i) => '<tr><td colspan="3"><b>' + (i + 1) + '. ' + t.desc + '</b>' + (L.sums[i] !== 0 ? ' <span style="color:var(--bad)">unbalanced by ' + money(L.sums[i]) + '</span>' : '') + '</td></tr>' + t.lines.map(([acc, v]) => '<tr><td>&nbsp;&nbsp;' + acc + '</td><td class="num">' + (v > 0 ? money(v) : '') + '</td><td class="num">' + (v < 0 ? money(-v) : '') + '</td></tr>').join('')).join('');
+    $('lg-bal').innerHTML = '<tr><th>Account balance</th><th>Amount</th></tr>' + Object.entries(L.bal).map(([k, v]) => '<tr><td>' + k + '</td><td class="num">' + money(v) + '</td></tr>').join('') + '<tr><td><b>Sum of all accounts</b></td><td class="num ' + (L.total === 0 ? 'good' : 'bad') + '">' + money(L.total) + '</td></tr>';
+    const bank = L.bal['Bank'] || 0;
+    $('lg-note').innerHTML = sc === 'bug' ? 'The duplicate fee line has no balancing entry, so its transaction does not sum to zero and the whole ledger is off by ' + money(L.total) + '. A database constraint (entries of a transaction must sum to zero) rejects it before it is committed. In a single-entry system that just adds to a revenue counter, the extra ' + money(-L.total) + ' of "revenue" would look perfectly normal until reconciliation.' :
+      sc === 'refund' ? 'After the refund, seller and platform balances are back to zero but the bank shows ' + money(bank) + ': the PSP fee is usually not returned on refunds. The ledger makes that cost explicit in "PSP fees expense".' :
+      sc === 'dispute' ? 'A chargeback after the payout leaves the platform out of pocket (amount plus a $15 dispute fee) and the seller owing ' + money(L.bal['Seller receivable'] || 0) + '. This is why marketplaces hold reserves and delay payouts for new sellers.' :
+      'Every transaction sums to zero, and so does the whole ledger. Bank ends at ' + money(bank) + ' = platform fee ' + money(-(L.bal['Platform revenue'] || 0)) + ' minus PSP fee ' + money(L.bal['PSP fees expense'] || 0) + '. Balances are sums over append-only entries; corrections are new entries.';
+    return L;
+  }
+  ['lg-a', 'lg-f', 'lg-s'].forEach(id => { $(id).oninput = renderLg; $(id).onchange = renderLg; });
+  renderLg();
+
+  window.__paySim = { simulate, ledger };
+})();
+</script>
+</body>
+</html>

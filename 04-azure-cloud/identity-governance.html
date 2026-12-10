@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Identity, RBAC and Governance on Azure (and AWS IAM)</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0369a1; --c-soft: #e0f2fe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #082f49; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .form .chk { flex-direction: row; align-items: center; gap: 6px; }
+  .tree { font: .84rem/1.7 Consolas, monospace; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 8px 14px; white-space: pre; overflow-x: auto; }
+  .assign { display: grid; gap: 4px; margin: 8px 0; }
+  .assign div { display: grid; grid-template-columns: 24px 1fr 1fr 1fr 30px; gap: 8px; align-items: center; padding: 4px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); font-size: .84rem; }
+  .assign div.off { opacity: .45; }
+  .assign div.hit { border-color: var(--ok); background: color-mix(in srgb, var(--ok) 10%, transparent); }
+  .assign button { border: 1px solid var(--border); background: var(--card); color: var(--text); border-radius: 6px; cursor: pointer; }
+  .addrow { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: .84rem; }
+  .addrow select, .addrow button { font: inherit; font-size: .84rem; padding: 4px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .verdict { border: 2px solid var(--border); border-radius: 10px; padding: 10px 12px; margin: 10px 0; font-size: .92rem; }
+  .verdict.good { border-color: var(--ok); } .verdict.bad { border-color: var(--bad); }
+  table.matrix td, table.matrix th { text-align: center; font-size: .82rem; }
+  table.matrix td:first-child { text-align: left; }
+  table.matrix td.y { color: var(--ok); font-weight: 700; } table.matrix td.n { color: var(--muted); } table.matrix td.x { color: var(--bad); font-weight: 700; }
+</style>
+</head>
+<body style="--accent:#0369a1">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure Cloud topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🪪 Identity, RBAC and governance</h1>
+    <p>Part 1 of the Azure &amp; AWS Cloud series. The resource hierarchy, Entra ID identities (users, app registrations, service principals, managed identities, workload identity federation), Azure RBAC with scopes and data-plane roles, Azure Policy and locks, PIM, and the same ideas in AWS IAM and Organizations. With an RBAC access evaluator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#hierarchy">1. The resource hierarchy</a>
+    <a href="#identities">2. Identities in Entra ID</a>
+    <a href="#rbac">3. Azure RBAC</a>
+    <a href="#sim">4. Access evaluator ▶</a>
+    <a href="#policy">5. Policy, locks, PIM</a>
+    <a href="#aws">6. The AWS side: IAM</a>
+    <a href="#practices">7. Least privilege in practice</a>
+    <a href="#qa">8. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="hierarchy">
+    <h2>1. The resource hierarchy</h2>
+<pre class="tree">Entra ID tenant (contoso.onmicrosoft.com)      <span class="kw">identities live here</span>
+└─ Root management group
+   ├─ MG Platform      → subscriptions: connectivity, identity, management
+   └─ MG Landing zones
+      ├─ MG Corp       → subscriptions: orders-prod, orders-dev …
+      └─ MG Online
+         Subscription orders-prod       <span class="kw">billing + quota + RBAC boundary</span>
+         └─ Resource group rg-orders    <span class="kw">lifecycle unit: deploy / delete together</span>
+            ├─ stordersprod (Storage)
+            └─ kv-orders (Key Vault)</pre>
+    <ul>
+      <li><b>RBAC assignments and policies inherit downwards</b>: assign at the highest scope that is still correct, never wider.</li>
+      <li>A <b>subscription</b> is the unit of billing, quotas and isolation; landing zones give each workload/environment its own (landing zones lesson).</li>
+      <li>A <b>resource group</b> holds resources that share a lifecycle; its region only stores metadata.</li>
+      <li>AWS equivalent: <b>Organizations</b> → organizational units → <b>accounts</b> (the isolation boundary, like subscriptions); no resource-group layer, tags and stacks group resources instead.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="identities">
+    <h2>2. Identities in Entra ID</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Identity</th><th>What it is</th><th>Use</th></tr>
+      <tr><td>User / group</td><td>People; assign roles to groups, not individuals</td><td>Portal, CLI, admin access (with MFA, Conditional Access)</td></tr>
+      <tr><td>App registration</td><td>The global definition of an app (client ID, redirect URIs, API scopes, app roles)</td><td>Your APIs and clients doing OAuth2/OIDC</td></tr>
+      <tr><td>Service principal</td><td>The app’s identity in one tenant; gets role assignments</td><td>CI/CD, daemons; avoid client secrets if possible</td></tr>
+      <tr><td><b>Managed identity</b></td><td>A service principal Azure creates and rotates for you; no secret exists</td><td>App Service, Functions, Container Apps, VMs, AKS pods calling Azure services</td></tr>
+      <tr><td>Workload identity federation</td><td>Trust an external token (GitHub Actions OIDC, Kubernetes service account) in exchange for an Entra token</td><td>Pipelines and AKS pods without stored secrets</td></tr>
+    </table></div>
+    <ul>
+      <li><b>System-assigned</b> managed identity lives and dies with its resource; <b>user-assigned</b> is a standalone resource shared by several apps and survives redeployments (easier to pre-grant roles).</li>
+      <li>In code, <code>new DefaultAzureCredential()</code> (or <code>ManagedIdentityCredential</code> in production) gets tokens: developer login locally, managed identity in Azure. No connection strings with keys.</li>
+      <li>For user sign-in and API tokens (OAuth2 / OIDC flows, scopes, app roles) see the ASP.NET Core authentication lesson.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="rbac">
+    <h2>3. Azure RBAC</h2>
+    <p>A <b>role assignment</b> = security principal + <b>role definition</b> + <b>scope</b>. Permissions are the union of all assignments at that scope or above; there is no "deny" in normal roles (deny assignments exist only for managed apps / Blueprints-style protection).</p>
+<pre>az role assignment create --assignee &lt;managed-identity-principal-id&gt; \
+   --role "Storage Blob Data Reader" \
+   --scope /subscriptions/…/resourceGroups/rg-orders/providers/Microsoft.Storage/storageAccounts/stordersprod</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Role</th><th>Control plane (manage resources)</th><th>Data plane (the data inside)</th></tr>
+      <tr><td>Owner</td><td>Everything, including role assignments</td><td>No (but can grant itself data roles)</td></tr>
+      <tr><td>Contributor</td><td>Everything except role assignments</td><td>No… but can <b>list storage keys</b>, which give full data access</td></tr>
+      <tr><td>Reader</td><td>Read configuration</td><td>No</td></tr>
+      <tr><td>User Access Administrator</td><td>Only role assignments</td><td>No</td></tr>
+      <tr><td>Storage Blob Data Reader / Contributor</td><td>No</td><td>Read / read-write-delete blobs</td></tr>
+      <tr><td>Key Vault Secrets User / Officer</td><td>No</td><td>Read secrets / manage secrets</td></tr>
+    </table></div>
+    <p><b>Control plane vs data plane</b> is the classic interview point: managing a storage account (<code>actions</code>) is separate from reading its blobs (<code>dataActions</code>). Applications need data-plane roles only.</p>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="sim">
+    <h2>4. Access evaluator ▶</h2>
+    <p class="lead">Toggle or add role assignments, then ask whether a principal can perform an action. The evaluator walks the scopes, applies locks and policy, and shows which assignment granted access.</p>
+<pre class="tree" id="ia-tree"></pre>
+    <div class="assign" id="ia-list"></div>
+    <div class="addrow">Add: <select id="ia-ap"></select><select id="ia-ar"></select><span>at</span><select id="ia-as"></select><button id="ia-add">Add assignment</button></div>
+    <div class="form">
+      <label class="chk"><input type="checkbox" id="ia-lock"> CanNotDelete lock on rg-orders</label>
+      <label class="chk"><input type="checkbox" id="ia-pol" checked> Policy (subscription): deny storage public network access</label>
+      <label class="chk"><input type="checkbox" id="ia-sk"> Storage: shared key access disabled</label>
+    </div>
+    <div class="form">
+      <label>Principal<select id="ia-p"></select></label>
+      <label>Action<select id="ia-a"></select></label>
+      <label>Resource<select id="ia-r"><option value="st">stordersprod (Storage)</option><option value="kv">kv-orders (Key Vault)</option></select></label>
+    </div>
+    <div class="verdict" id="ia-v"></div>
+    <div class="tablewrap"><table class="matrix" id="ia-m"></table></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="policy">
+    <h2>5. Policy, locks, PIM</h2>
+    <ul>
+      <li><b>RBAC</b> controls <i>who</i> can act; <b>Azure Policy</b> controls <i>what</i> may exist, whoever deploys it. Effects: <code>deny</code>, <code>audit</code>, <code>modify</code> (add tags), <code>deployIfNotExists</code> (e.g. diagnostic settings), <code>append</code>. Group policies into <b>initiatives</b> (e.g. "allowed regions", "no public IPs", "storage without public access", Microsoft cloud security benchmark).</li>
+      <li><b>Resource locks</b> (<code>CanNotDelete</code>, <code>ReadOnly</code>) stop even Owners until the lock is removed. ReadOnly can break things: it blocks <code>listKeys</code> (a POST) too.</li>
+      <li><b>PIM</b> (Privileged Identity Management): roles are <i>eligible</i>, activated just in time with approval, justification and expiry. No standing Owner access in production.</li>
+      <li><b>Conditional Access</b>: MFA, compliant devices, location rules for human sign-ins; break-glass accounts excluded and monitored.</li>
+      <li>Audit trail: the <b>Activity Log</b> records control-plane operations (who changed what); data-plane access is in resource diagnostic logs.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="aws">
+    <h2>6. The AWS side: IAM</h2>
+<pre>{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:GetObject"],
+    "Resource": "arn:aws:s3:::orders-prod/*",
+    "Condition": { "StringEquals": { "aws:PrincipalTag/team": "orders" } }
+  }]
+}</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Azure</th><th>AWS</th><th>Difference</th></tr>
+      <tr><td>Role definition + assignment at a scope</td><td>Identity-based policy attached to user / group / role</td><td>AWS policies name resources by ARN and support rich conditions; scope is in the policy</td></tr>
+      <tr><td>(resource-level RBAC)</td><td>Resource-based policies (S3 bucket policy, KMS key policy, SQS policy)</td><td>Grant cross-account access on the resource itself</td></tr>
+      <tr><td>Azure Policy deny / management groups</td><td>Service Control Policies (SCPs) on OUs</td><td>SCPs cap what accounts can do; they never grant</td></tr>
+      <tr><td>Managed identity</td><td>IAM role assumed by EC2 / Lambda / ECS task</td><td>Short-lived credentials from STS</td></tr>
+      <tr><td>AKS workload identity</td><td>EKS Pod Identity / IRSA</td><td>Pod-level roles via OIDC federation</td></tr>
+      <tr><td>PIM</td><td>IAM Identity Center permission sets, temporary elevated access</td><td>Similar just-in-time model</td></tr>
+    </table></div>
+    <p>AWS evaluation: default deny → an <b>explicit Deny anywhere wins</b> → otherwise allowed only if an identity or resource policy allows and no SCP / permissions boundary / session policy blocks it. Azure RBAC is additive; restrictions come from Policy, locks and deny assignments.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="practices">
+    <h2>7. Least privilege in practice</h2>
+    <ol>
+      <li>Apps use <b>managed identities</b> with data-plane roles on the specific resource (not the resource group, not Contributor).</li>
+      <li><b>Disable keys</b>: storage shared key access off, Cosmos DB local auth off, SQL Entra-only authentication. Otherwise Contributor-level access silently means data access.</li>
+      <li>Pipelines use <b>workload identity federation</b>, scoped to the resource groups they deploy; separate identities per environment.</li>
+      <li>Humans: groups, PIM for privileged roles, Reader by default in production.</li>
+      <li>Guardrails as code: Policy initiatives at management groups, reviewed role assignments (access reviews), alerts on new Owner assignments.</li>
+    </ol>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Interview Q&amp;A</h2>
+    <details><summary>Service principal vs managed identity?</summary>Both are identities of applications in Entra ID. A service principal you create yourself needs a secret or certificate that you must store and rotate. A managed identity is a service principal that Azure manages for an Azure resource: no credential is ever exposed, tokens come from the platform endpoint. Prefer managed identity inside Azure, and workload identity federation for external workloads like GitHub Actions.</details>
+    <details><summary>Why can a Contributor read data in a storage account?</summary>Contributor can’t read blobs through Entra data-plane permissions, but it can call listKeys and use the account key, which grants full data access. Disable shared key access (and use RBAC data roles) so control-plane access no longer implies data access.</details>
+    <details><summary>RBAC vs Azure Policy?</summary>RBAC decides who can perform operations at which scope. Policy evaluates the resources themselves on create/update (and continuously for compliance) and can deny, audit, modify or deploy missing settings regardless of who deploys. You need both: RBAC for access, Policy for guardrails like allowed regions and no public endpoints.</details>
+    <details><summary>How is AWS IAM evaluation different from Azure RBAC?</summary>AWS starts from deny; an explicit Deny in any applicable policy (identity, resource, SCP, boundary) always wins; an Allow is needed from identity or resource policies. Azure RBAC is additive: the union of role assignments at the scope or above grants access, with restrictions coming from deny assignments, Policy and locks.</details>
+    <details><summary>How do you give a pipeline access to deploy without secrets?</summary>Use workload identity federation: create a federated credential on an app registration or user-assigned managed identity trusting the GitHub (or Azure DevOps) OIDC issuer for a specific repo/branch/environment, grant it roles on the target resource groups, and log in with azure/login using OIDC. In AWS, the same with an IAM OIDC provider and a role trust policy.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  // scopes: path from top to resource
+  const SCOPES = { mg: 'MG Landing zones', sub: 'Sub orders-prod', rg: 'RG rg-orders', st: 'stordersprod', kv: 'kv-orders' };
+  const PATH = { st: ['mg', 'sub', 'rg', 'st'], kv: ['mg', 'sub', 'rg', 'kv'] };
+  const PRINCIPALS = { alice: 'Alice (developer)', bob: 'Bob (ops)', ci: 'ci-pipeline (federated)', api: 'orders-api (managed identity)' };
+  const ROLES = {
+    'Owner': { c: ['read', 'write', 'delete', 'listkeys', 'assign'], d: [] },
+    'Contributor': { c: ['read', 'write', 'delete', 'listkeys'], d: [] },
+    'Reader': { c: ['read'], d: [] },
+    'User Access Administrator': { c: ['read', 'assign'], d: [] },
+    'Storage Blob Data Reader': { c: [], d: ['blobread'], only: 'st' },
+    'Storage Blob Data Contributor': { c: [], d: ['blobread', 'blobwrite'], only: 'st' },
+    'Key Vault Secrets User': { c: [], d: ['secretread'], only: 'kv' }
+  };
+  const ACTIONS = {
+    read: 'Read resource configuration', write: 'Change configuration', publicnet: 'Enable public network access', delete: 'Delete the resource',
+    listkeys: 'List storage account keys', blobread: 'Read blob data (Entra token)', blobwrite: 'Write blob data (Entra token)', keyblob: 'Read blob data with account key',
+    secretread: 'Read a Key Vault secret', assign: 'Create role assignments'
+  };
+  const APPLIES = { st: ['read', 'write', 'publicnet', 'delete', 'listkeys', 'blobread', 'blobwrite', 'keyblob', 'assign'], kv: ['read', 'write', 'publicnet', 'delete', 'secretread', 'assign'] };
+  let assigns = [
+    { p: 'alice', r: 'Reader', s: 'sub', on: true },
+    { p: 'bob', r: 'Contributor', s: 'rg', on: true },
+    { p: 'ci', r: 'Contributor', s: 'sub', on: true },
+    { p: 'api', r: 'Storage Blob Data Reader', s: 'st', on: true },
+    { p: 'api', r: 'Key Vault Secrets User', s: 'kv', on: true },
+    { p: 'alice', r: 'Storage Blob Data Contributor', s: 'rg', on: false }
+  ];
+  function evaluate(state, p, a, res) {
+    const path = PATH[res];
+    const grants = state.assigns.map((x, i) => Object.assign({ i }, x)).filter(x => x.on && x.p === p && path.includes(x.s) && (!ROLES[x.r].only || ROLES[x.r].only === res));
+    if (!APPLIES[res].includes(a)) return { ok: false, na: true, why: 'Not applicable to this resource type.' };
+    let via = null;
+    if (a === 'keyblob') {
+      const g = grants.find(x => ROLES[x.r].c.includes('listkeys'));
+      if (!g) return { ok: false, why: 'Needs listKeys permission to get the account key; no assignment gives it.' };
+      if (state.sharedKeyOff) return { ok: false, why: 'Shared key access is disabled on the account: keys no longer work, only Entra data roles.', via: g };
+      return { ok: true, via: g, why: 'Granted indirectly: ' + g.r + ' at ' + SCOPES[g.s] + ' can list keys, and the key gives full data access. This is why you disable shared key access.' };
+    }
+    const need = a === 'publicnet' ? 'write' : a;
+    via = grants.find(x => ROLES[x.r].c.includes(need) || ROLES[x.r].d.includes(need));
+    if (!via) {
+      const ctrl = grants.find(x => ROLES[x.r].c.length);
+      return { ok: false, why: (['blobread', 'blobwrite', 'secretread'].includes(a) && ctrl ? ctrl.r + ' is a control-plane role: it doesn’t include data actions. ' : '') + 'No role assignment at ' + path.map(s => SCOPES[s]).join(' › ') + ' grants this.' };
+    }
+    if (a === 'delete' && state.lock) return { ok: false, via, why: 'RBAC allows it (' + via.r + '), but the CanNotDelete lock on rg-orders blocks deletion for everyone, Owners included.' };
+    if (a === 'publicnet' && state.policy && res === 'st') return { ok: false, via, why: 'RBAC allows the change (' + via.r + '), but Azure Policy denies storage accounts with public network access: the deployment fails with RequestDisallowedByPolicy.' };
+    return { ok: true, via, why: 'Granted by ' + via.r + ' assigned at ' + SCOPES[via.s] + (via.s !== res ? ' (inherited down to ' + SCOPES[res] + ')' : '') + '.' };
+  }
+  const state = () => ({ assigns, lock: $('ia-lock').checked, policy: $('ia-pol').checked, sharedKeyOff: $('ia-sk').checked });
+  function fill(id, obj, keys) { $(id).innerHTML = (keys || Object.keys(obj)).map(k => '<option value="' + k + '">' + obj[k] + '</option>').join(''); }
+  fill('ia-p', PRINCIPALS); fill('ia-ap', PRINCIPALS); fill('ia-a', ACTIONS);
+  $('ia-ar').innerHTML = Object.keys(ROLES).map(r => '<option>' + r + '</option>').join(''); fill('ia-as', SCOPES);
+  $('ia-p').value = 'bob'; $('ia-a').value = 'blobread';
+  function render() {
+    const st = state(), p = $('ia-p').value, a = $('ia-a').value, res = $('ia-r').value;
+    $('ia-tree').textContent = 'MG Landing zones\n└─ Sub orders-prod' + (st.policy ? '      [policy: deny storage public access]' : '') + '\n   └─ RG rg-orders' + (st.lock ? '      [lock: CanNotDelete]' : '') + '\n      ├─ stordersprod' + (st.sharedKeyOff ? '   [shared key access: off]' : '') + '\n      └─ kv-orders     [RBAC permission model]';
+    const r = evaluate(st, p, a, res);
+    $('ia-list').innerHTML = assigns.map((x, i) => '<div class="' + (x.on ? '' : 'off') + (r.via && r.via.i === i ? ' hit' : '') + '"><input type="checkbox" data-t="' + i + '"' + (x.on ? ' checked' : '') + '><span>' + PRINCIPALS[x.p] + '</span><span>' + x.r + '</span><span>@ ' + SCOPES[x.s] + '</span><button data-x="' + i + '" title="remove">✕</button></div>').join('');
+    $('ia-v').className = 'verdict ' + (r.ok ? 'good' : 'bad');
+    $('ia-v').innerHTML = '<b>' + (r.na ? 'N/A' : r.ok ? '✔ Allowed' : '✘ Denied') + '</b>: ' + PRINCIPALS[p] + ' → ' + ACTIONS[a] + ' on ' + SCOPES[res] + '<br>' + r.why;
+    const cols = ['st', 'kv'];
+    $('ia-m').innerHTML = '<tr><th>' + PRINCIPALS[p] + ' can…</th><th>stordersprod</th><th>kv-orders</th></tr>' + Object.keys(ACTIONS).map(k => '<tr><td>' + ACTIONS[k] + '</td>' + cols.map(c => { const e = evaluate(st, p, k, c); return e.na ? '<td class="n">—</td>' : '<td class="' + (e.ok ? 'y' : e.via ? 'x' : 'n') + '">' + (e.ok ? '✔' : e.via ? 'blocked' : '✘') + '</td>'; }).join('') + '</tr>').join('');
+    return r;
+  }
+  $('ia-list').addEventListener('click', e => {
+    if (e.target.dataset.t != null) { assigns[+e.target.dataset.t].on = e.target.checked; render(); }
+    if (e.target.dataset.x != null) { assigns.splice(+e.target.dataset.x, 1); render(); }
+  });
+  $('ia-add').onclick = () => { assigns.push({ p: $('ia-ap').value, r: $('ia-ar').value, s: $('ia-as').value, on: true }); render(); };
+  ['ia-p', 'ia-a', 'ia-r', 'ia-lock', 'ia-pol', 'ia-sk'].forEach(id => { $(id).onchange = render; });
+  render();
+
+  window.__iamSim = { evaluate, assigns };
+})();
+</script>
+</body>
+</html>

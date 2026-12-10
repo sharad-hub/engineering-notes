@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CLR, JIT and the Type System</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #6d28d9; --c-soft: #ede9fe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #2e1065; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .path { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; font-size: .84rem; }
+  .path span { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); text-align: center; }
+  .path span small { display: block; color: var(--muted); font-size: .72rem; }
+  .path i { color: var(--muted); font-style: normal; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#6d28d9">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← .NET / C# topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🏛️ CLR, JIT and the type system</h1>
+    <p>Part 1 of the .NET / C# series. What actually runs your C#: IL and the CLR, tiered JIT compilation, dynamic PGO and ReadyToRun, managed vs unmanaged code, value types vs reference types, the stack and the heap, boxing and its hidden cost, and the copy semantics that cause real bugs. With a value-vs-reference semantics playground and a boxing cost calculator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#pipeline">1. From C# to machine code</a>
+    <a href="#jit">2. Tiered JIT, PGO &amp; ReadyToRun</a>
+    <a href="#managed">3. Managed vs unmanaged code</a>
+    <a href="#types">4. Value types vs reference types</a>
+    <a href="#memory">5. Stack, heap and object layout</a>
+    <a href="#semantics">6. Copy semantics playground ▶</a>
+    <a href="#boxing">7. Boxing</a>
+    <a href="#boxcalc">8. Boxing cost calculator ▶</a>
+    <a href="#choose">9. Struct or class?</a>
+    <a href="#qa">10. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="pipeline">
+    <h2>1. From C# to machine code</h2>
+    <div class="path">
+      <span>C# source</span><i>→ Roslyn →</i>
+      <span>IL + metadata<small>assembly (.dll)</small></span><i>→ CLR loads →</i>
+      <span>JIT<small>per method, on first call</small></span><i>→</i>
+      <span>Native code<small>x64 / Arm64</small></span>
+    </div>
+    <ul>
+      <li><b>Roslyn</b> compiles C# to <b>IL</b> (intermediate language) plus <b>metadata</b> describing every type and member. Assemblies are CPU-independent.</li>
+      <li>The <b>CLR</b> (CoreCLR in .NET 5+) loads assemblies, verifies types, JIT-compiles methods on first call, manages memory with the GC, handles exceptions, threads and security boundaries.</li>
+      <li>The <b>BCL</b> (base class library: <code>System.*</code>) sits on top; <b>.NET</b> today is one cross-platform runtime (the old .NET Framework is Windows-only and in maintenance).</li>
+      <li>Every type has a <b>method table</b> (type handle) used for virtual dispatch, casting and GC; every object on the heap starts with a pointer to it.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="jit">
+    <h2>2. Tiered JIT, PGO &amp; ReadyToRun</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Mechanism</th><th>What it does</th><th>Why it matters</th></tr>
+      <tr><td>Tier 0</td><td>Fast, unoptimised JIT on first call</td><td>Quick startup</td></tr>
+      <tr><td>Tier 1</td><td>Re-JIT with full optimisations after ~30 calls (in the background)</td><td>Steady-state speed</td></tr>
+      <tr><td>On-stack replacement (OSR)</td><td>Switches a long-running loop in a Tier-0 method to optimised code mid-execution</td><td>Hot loops in methods called once (e.g. Main) get optimised</td></tr>
+      <tr><td>Dynamic PGO (on by default since .NET 8)</td><td>Tier 0 instruments code; Tier 1 uses the profile: devirtualises hot interface calls, inlines, reorders branches</td><td>10–30% wins on real apps without code changes</td></tr>
+      <tr><td>ReadyToRun (R2R)</td><td>Precompiled native code shipped in the assembly; still re-JITted at Tier 1 when hot</td><td>Faster startup, larger files</td></tr>
+      <tr><td>Native AOT</td><td>Whole app compiled ahead of time, no JIT at runtime</td><td>Fastest startup, small memory; limits on reflection / dynamic code (see the AOT lesson)</td></tr>
+    </table></div>
+    <div class="callout info">Benchmarks must warm up: the first calls run Tier-0 code. BenchmarkDotNet handles this; a hand-written <code>Stopwatch</code> loop usually measures the JIT.</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="managed">
+    <h2>3. Managed vs unmanaged code</h2>
+    <div class="two">
+      <div>
+        <h3>Managed</h3>
+        <ul>
+          <li>Runs under the CLR: type safety, bounds checks, GC-managed memory, exceptions.</li>
+          <li>Objects can move during GC (compaction); references are updated automatically.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Unmanaged</h3>
+        <ul>
+          <li>Native code and resources the GC knows nothing about: OS handles, sockets, file handles, native memory, COM objects.</li>
+          <li>Reached via P/Invoke (<code>[LibraryImport]</code> source-generated in modern .NET) and must be released explicitly: <code>IDisposable</code>, <code>SafeHandle</code>.</li>
+          <li>Passing managed buffers to native code requires pinning (<code>fixed</code>, <code>GCHandle</code>, pinned object heap) so the GC doesn’t move them.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="types">
+    <h2>4. Value types vs reference types</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Value types</th><th>Reference types</th></tr>
+      <tr><td>Examples</td><td><code>int</code>, <code>double</code>, <code>bool</code>, <code>DateTime</code>, <code>Guid</code>, enums, <code>struct</code>, <code>record struct</code>, tuples (<code>ValueTuple</code>)</td><td><code>class</code>, <code>record</code>, <code>string</code>, arrays, delegates, interfaces (as variables)</td></tr>
+      <tr><td>Variable holds</td><td>The data itself</td><td>A reference (pointer) to an object on the heap</td></tr>
+      <tr><td>Assignment / argument</td><td>Copies the whole value</td><td>Copies the reference: both point to the same object</td></tr>
+      <tr><td>Default</td><td>All fields zero</td><td><code>null</code></td></tr>
+      <tr><td>Equality (default)</td><td>Field-by-field (<code>ValueType.Equals</code>, slow via reflection unless overridden; records generate it)</td><td>Reference identity (records and <code>string</code> override to value equality)</td></tr>
+      <tr><td>Lives</td><td>Inline where declared: on the stack for locals, inside the containing object or array</td><td>Always on the GC heap</td></tr>
+    </table></div>
+    <div class="callout warn">"Value types live on the stack" is a common interview half-truth. A value type lives <i>where its container lives</i>: an <code>int</code> field of a class is on the heap inside that object; a local captured by a lambda or used in an async method is hoisted into a heap-allocated closure / state machine.</div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="memory">
+    <h2>5. Stack, heap and object layout</h2>
+<pre><span class="kw">// 64-bit: every heap object = object header (8 bytes) + method table pointer (8) + fields</span>
+class Point  { public int X, Y; }   <span class="kw">// heap: 8 + 8 + 8 (two ints) = 24 bytes, plus a reference to it (8)</span>
+struct PointS { public int X, Y; }  <span class="kw">// inline: 8 bytes, no header, no GC tracking</span>
+
+Point[]  a = new Point[1000];      <span class="kw">// 1000 references (8 KB) + up to 1000 separate 24-byte objects</span>
+PointS[] b = new PointS[1000];     <span class="kw">// one contiguous 8 KB block: cache-friendly, one allocation</span></pre>
+    <ul>
+      <li>The <b>stack</b> holds frames for each method call: locals, arguments, return addresses. Allocation is a pointer bump, freed when the method returns. Default size ~1 MB per thread (main thread 8 MB on Linux).</li>
+      <li>The <b>managed heap</b> is GC-managed: allocation is also a pointer bump (per-thread allocation context), but objects cost GC work later. Objects ≥ 85,000 bytes go to the <b>large object heap</b> (GC lesson).</li>
+      <li><b>Arrays of structs</b> are contiguous: great locality for numeric work. Arrays of classes are arrays of pointers to scattered objects.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="semantics">
+    <h2>6. Copy semantics playground ▶</h2>
+    <p class="lead">The same few lines of code behave differently for classes and structs. Pick a situation and a type kind, and predict the output before reading it.</p>
+    <div class="form">
+      <label><span>Situation</span><select id="cs-s">
+        <option value="assign">var b = a; b.X = 5;</option>
+        <option value="method" selected>Pass to a method that sets p.X = 5</option>
+        <option value="list">list[0].X = 5 (element of List&lt;T&gt;)</option>
+        <option value="readonly">readonly field: _p.Move() mutates X</option>
+        <option value="dict">Use as Dictionary key, then mutate X</option>
+        <option value="equals">a.Equals(b) with same X</option>
+      </select></label>
+      <label><span>Type kind</span><select id="cs-k"><option value="class">class</option><option value="struct" selected>struct (mutable)</option><option value="rstruct">readonly record struct</option><option value="record">record (class)</option></select></label>
+    </div>
+<pre id="cs-code"></pre>
+    <div class="kpis" id="cs-kpis"></div>
+    <div class="callout info" id="cs-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="boxing">
+    <h2>7. Boxing</h2>
+    <p><b>Boxing</b> wraps a value type in a heap object so it can be treated as <code>object</code> or an interface; <b>unboxing</b> copies it back out (with a type check). Each box is an allocation (at least 24 bytes on 64-bit) and future GC work.</p>
+<pre><span class="kw">// hidden boxing, then the fix</span>
+ArrayList list = new(); list.Add(42);                 <span class="kw">// box   → List&lt;int&gt;</span>
+object o = 42; int n = (int)o;                       <span class="kw">// box + unbox</span>
+IComparable c = 42;                                  <span class="kw">// box   → generic constraint where T : IComparable&lt;T&gt;</span>
+string s = string.Format("{0} items", count);       <span class="kw">// box   → interpolation: $"{count} items" (handlers avoid boxing)</span>
+Console.WriteLine(myStruct.GetHashCode());           <span class="kw">// may box if GetHashCode/Equals not overridden</span>
+foreach (var x in (IEnumerable&lt;int&gt;)list) { }       <span class="kw">// boxes the struct enumerator → foreach over List&lt;T&gt; directly</span>
+enumValue.HasFlag(Flags.A);                          <span class="kw">// boxed in old runtimes; JIT intrinsic now</span></pre>
+    <ul>
+      <li>Generics (<code>List&lt;int&gt;</code>, <code>Dictionary&lt;Guid, T&gt;</code>) are specialised per value type by the JIT: no boxing.</li>
+      <li>A struct used through an interface variable is boxed; a generic method constrained to the interface (<code>void M&lt;T&gt;(T x) where T : IThing</code>) is not.</li>
+      <li>Find boxing with allocation profilers (Visual Studio, dotTrace / dotMemory, <code>dotnet-trace</code>) or IL viewers (look for <code>box</code>).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="boxcalc">
+    <h2>8. Boxing cost calculator ▶</h2>
+    <p class="lead">A hot path that boxes once per item looks harmless in a code review. Scale it to production throughput.</p>
+    <div class="form">
+      <label><span>Requests per second <b id="bx-rv"></b></span><input type="range" id="bx-r" min="1" max="5" step="0.1" value="3.3"></label>
+      <label><span>Items processed per request <b id="bx-iv"></b></span><input type="range" id="bx-i" min="0" max="4" step="0.1" value="2"></label>
+      <label><span>Boxes per item <b id="bx-bv"></b></span><input type="range" id="bx-b" min="0" max="5" step="1" value="2"></label>
+      <label><span>Gen0 budget (allocations between GCs) <b id="bx-gv"></b></span><input type="range" id="bx-g" min="1" max="64" step="1" value="8"></label>
+    </div>
+    <div class="kpis" id="bx-kpis"></div>
+    <div class="callout info" id="bx-note"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="choose">
+    <h2>9. Struct or class?</h2>
+    <div class="two">
+      <div>
+        <h3>Prefer a struct when</h3>
+        <ul>
+          <li>It is small (≤ 16–24 bytes), logically a single value (coordinates, money, ids, ranges).</li>
+          <li>It is immutable: <code>readonly struct</code> / <code>readonly record struct</code>.</li>
+          <li>You create millions of them, or store them in large arrays.</li>
+          <li>It won’t be boxed often (not used as <code>object</code> or via non-generic interfaces).</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Prefer a class when</h3>
+        <ul>
+          <li>It has identity or lifecycle (an entity, a service, a connection).</li>
+          <li>It is large, or mutable shared state.</li>
+          <li>It participates in inheritance or polymorphism.</li>
+          <li>You need <code>null</code> as "no value" without <code>Nullable&lt;T&gt;</code>.</li>
+        </ul>
+      </div>
+    </div>
+    <ul>
+      <li>Large structs are copied on every assignment and argument: pass by <code>in</code> / <code>ref readonly</code> for read-only access, or make them classes.</li>
+      <li><code>ref struct</code> (e.g. <code>Span&lt;T&gt;</code>) can never go to the heap: no boxing, no fields in classes, no capture in lambdas or async methods (performance lesson).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="qa">
+    <h2>10. Interview Q&amp;A</h2>
+    <details><summary>What happens between writing C# and running it?</summary>Roslyn compiles C# to IL and metadata in an assembly. At runtime the CLR loads the assembly, and the JIT compiles each method to native code on its first call: first a quick Tier-0 version, then, for hot methods, an optimised Tier-1 version using dynamic PGO data. ReadyToRun ships precompiled code to speed up startup; Native AOT compiles everything ahead of time and removes the JIT.</details>
+    <details><summary>Value type vs reference type?</summary>A value type variable holds the data and is copied on assignment; a reference type variable holds a reference to a heap object, so copies share the object. Value types live inline in their container (stack frame, object, array), have no header and are not individually GC-tracked; reference types always live on the heap with an object header and method table pointer.</details>
+    <details><summary>What is boxing and why care?</summary>Converting a value type to object or a non-generic interface allocates a heap copy; unboxing copies it back after a type check. In hot paths it causes allocations, GC pressure and cache misses. Avoid it with generics, generic constraints instead of interface parameters, overridden Equals / GetHashCode on structs, and string interpolation instead of string.Format with value types.</details>
+    <details><summary>Why is mutating a struct in a List&lt;T&gt; a problem?</summary>The indexer returns a copy, so list[0].X = 5 would modify a temporary; the compiler rejects it (CS1612). Code that copies the element, mutates it and forgets to write it back silently loses the change. This is one reason to make structs immutable (readonly struct) or to use CollectionsMarshal.AsSpan / ref returns deliberately.</details>
+    <details><summary>What is tiered compilation and dynamic PGO?</summary>Methods start with a cheap Tier-0 JIT for fast startup; after they are called enough (or loop long enough, via OSR), they are recompiled at Tier 1 with full optimisations. Dynamic PGO instruments Tier-0 code to learn actual types and branches, so Tier 1 can devirtualise and inline hot calls. It is on by default in modern .NET.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 6. Copy semantics ---------- */
+  const DECL = { class: 'class P { public int X; public void Move() => X++; }', struct: 'struct P { public int X; public void Move() => X++; }', rstruct: 'readonly record struct P(int X);', record: 'record P { public int X { get; set; } }' };
+  function semantics(sit, kind) {
+    const isRef = kind === 'class' || kind === 'record', ro = kind === 'rstruct';
+    if (sit === 'assign') {
+      if (ro) return { code: 'var a = new P(1);\nvar b = a with { X = 5 };   // readonly: mutation not allowed\nConsole.WriteLine($"{a.X} {b.X}");', out: '1 5', cls: 'good', note: 'Immutable values force you to create a new value with <code>with</code>; the original is untouched. No aliasing surprises.' };
+      return { code: 'var a = new P { X = 1 };\nvar b = a;\nb.X = 5;\nConsole.WriteLine($"{a.X} {b.X}");', out: isRef ? '5 5' : '1 5', cls: isRef ? 'meh' : 'good', note: isRef ? 'Both variables reference the same object: changing it through <code>b</code> is visible through <code>a</code>. Aliasing is the point of reference types, and a source of bugs in shared state.' : 'Assignment copied the struct: <code>a</code> and <code>b</code> are independent values.' };
+    }
+    if (sit === 'method') {
+      if (ro) return { code: 'void Set(P p) => p = p with { X = 5 };   // local copy only\nvar a = new P(1); Set(a);\nConsole.WriteLine(a.X);', out: '1', cls: 'good', note: 'Immutable struct: the method can only build a new value; to return it, return it.' };
+      return { code: 'void Set(P p) { p.X = 5; }\nvar a = new P { X = 1 };\nSet(a);\nConsole.WriteLine(a.X);', out: isRef ? '5' : '1', cls: isRef ? 'meh' : 'bad', note: isRef ? 'The method received a copy of the <i>reference</i>, so it mutated the caller’s object. (Reassigning <code>p = new P()</code> inside would not affect the caller; that needs <code>ref</code>.)' : 'The method mutated its own copy; the caller sees 1. Classic bug when a struct is “updated” in a helper. Use <code>ref P p</code>, return the new value, or make it immutable.' };
+    }
+    if (sit === 'list') {
+      if (isRef) return { code: 'var list = new List<P> { new P { X = 1 } };\nlist[0].X = 5;\nConsole.WriteLine(list[0].X);', out: '5', cls: 'good', note: 'The list holds references; the indexer returns the reference and you mutate the shared object.' };
+      return { code: 'var list = new List<P> { new P { X = 1 } };\nlist[0].X = 5;          // error CS1612: not a variable\nvar tmp = list[0]; tmp.X = 5;   // compiles, changes the copy\nConsole.WriteLine(list[0].X);', out: ro ? 'compile error' : '1', cls: 'bad', note: 'The indexer returns a <i>copy</i> of the struct. The compiler blocks the direct assignment; the workaround silently mutates a temporary. Write back (<code>list[0] = tmp</code>), use an array (<code>arr[0].X = 5</code> works: arrays return a reference to the element) or <code>CollectionsMarshal.AsSpan(list)[0].X = 5</code>.' };
+    }
+    if (sit === 'readonly') {
+      if (isRef) return { code: 'private readonly P _p = new P { X = 1 };\n_p.Move();\nConsole.WriteLine(_p.X);', out: '2', cls: 'good', note: '<code>readonly</code> on a reference field only freezes the reference, not the object it points to.' };
+      if (ro) return { code: 'private readonly P _p = new P(1);\n// _p.Move();   // no mutating methods exist\nConsole.WriteLine(_p.X);', out: '1', cls: 'good', note: 'A readonly struct has no mutating members, so there is nothing to surprise you, and the compiler can avoid defensive copies.' };
+      return { code: 'private readonly P _p = new P { X = 1 };\n_p.Move();      // runs on a defensive copy!\nConsole.WriteLine(_p.X);', out: '1', cls: 'bad', note: 'Calling a method on a <code>readonly</code> struct field makes the compiler copy the struct first (it can’t know <code>Move</code> doesn’t mutate), so the mutation is lost. Mark structs <code>readonly</code> and methods <code>readonly</code> where possible.' };
+    }
+    if (sit === 'dict') {
+      if (kind === 'class') return { code: 'var d = new Dictionary<P, string>();\nvar a = new P { X = 1 }; d[a] = "one";\na.X = 5;\nConsole.WriteLine(d.ContainsKey(a));', out: 'True', cls: 'meh', note: 'A plain class uses reference identity for hashing, so mutating fields doesn’t change its hash. It works, but equality by identity is rarely what you want for keys.' };
+      if (kind === 'record') return { code: 'var d = new Dictionary<P, string>();\nvar a = new P { X = 1 }; d[a] = "one";\na.X = 5;\nConsole.WriteLine(d.ContainsKey(a));', out: 'False', cls: 'bad', note: 'Records hash by value. After mutating <code>X</code>, the hash changed: the entry sits in the wrong bucket and can’t be found (or removed). Never mutate keys; make key types immutable.' };
+      if (ro) return { code: 'var d = new Dictionary<P, string>();\nvar a = new P(1); d[a] = "one";\nConsole.WriteLine(d.ContainsKey(new P(1)));', out: 'True', cls: 'good', note: 'Ideal key: immutable, value equality, generated fast <code>Equals</code> / <code>GetHashCode</code>, no boxing.' };
+      return { code: 'var d = new Dictionary<P, string>();\nvar a = new P { X = 1 }; d[a] = "one";\na.X = 5;   // changes the local copy only\nConsole.WriteLine(d.ContainsKey(new P { X = 1 }));', out: 'True', cls: 'meh', note: 'The dictionary stored a copy, so mutating <code>a</code> doesn’t affect it. But a struct without overridden <code>Equals</code> / <code>GetHashCode</code> uses slow reflection-based equality and may box: implement <code>IEquatable&lt;P&gt;</code> or use a record struct.' };
+    }
+    // equals
+    const out = kind === 'class' ? 'False' : 'True';
+    return { code: 'var a = new P { X = 1 }; var b = new P { X = 1 };\nConsole.WriteLine(a.Equals(b));\nConsole.WriteLine(a == b);', out: kind === 'class' ? 'False / False' : kind === 'struct' ? 'True / compile error' : 'True / True', cls: kind === 'struct' ? 'meh' : 'good', note: kind === 'class' ? 'Classes compare references by default: two objects with equal fields are not equal unless you override Equals.' : kind === 'struct' ? 'Structs compare field by field via <code>ValueType.Equals</code> (reflection, boxing: slow), and <code>==</code> isn’t defined unless you implement it. Records generate both.' : 'Records (class and struct) generate value-based <code>Equals</code>, <code>GetHashCode</code>, <code>==</code> and <code>ToString</code>.', dummy: out };
+  }
+  function renderCs() {
+    const sit = $('cs-s').value, kind = $('cs-k').value, r = semantics(sit, kind);
+    $('cs-code').textContent = DECL[kind] + '\n\n' + r.code;
+    $('cs-kpis').innerHTML = [['Output', r.out, r.cls, kind + ' · ' + sit], ['Copied on assignment?', kind === 'class' || kind === 'record' ? 'reference' : 'whole value', '', kind === 'class' || kind === 'record' ? 'shared object' : 'independent copy'], ['Equality', kind === 'class' ? 'identity' : 'value', '', kind === 'struct' ? 'reflection-based unless overridden' : kind === 'class' ? 'unless overridden' : 'generated'], ['Lives', kind === 'class' || kind === 'record' ? 'heap' : 'inline', '', kind === 'class' || kind === 'record' ? 'GC-tracked object' : 'in its container']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('cs-note').innerHTML = r.note;
+    return r;
+  }
+  ['cs-s', 'cs-k'].forEach(id => { $(id).onchange = renderCs; });
+  renderCs();
+
+  /* ---------- 8. Boxing cost ---------- */
+  const big = v => v >= 1e9 ? (v / 1e9).toFixed(1) + 'B' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(1) + 'k' : v.toFixed(0);
+  function boxing(o) {
+    const boxesPerSec = o.rps * o.items * o.boxes;
+    const bytesPerSec = boxesPerSec * 24;
+    const gcPerSec = bytesPerSec / (o.gen0MB * 1024 * 1024);
+    const cpuNsPerBox = 15;                                   // allocation + copy + later gen0 sweep share (rough)
+    const cpuShare = boxesPerSec * cpuNsPerBox / 1e9;         // cores consumed
+    return { boxesPerSec, bytesPerSec, gcPerSec, cpuShare, perDayGB: bytesPerSec * 86400 / 1e9 };
+  }
+  function renderBx() {
+    const o = { rps: Math.round(Math.pow(10, +$('bx-r').value)), items: Math.round(Math.pow(10, +$('bx-i').value)), boxes: +$('bx-b').value, gen0MB: +$('bx-g').value };
+    $('bx-rv').textContent = big(o.rps); $('bx-iv').textContent = big(o.items); $('bx-bv').textContent = o.boxes; $('bx-gv').textContent = o.gen0MB + ' MB';
+    const r = boxing(o);
+    $('bx-kpis').innerHTML = [
+      ['Boxes per second', big(r.boxesPerSec), r.boxesPerSec > 1e7 ? 'bad' : r.boxesPerSec > 1e6 ? 'meh' : 'good', '24 bytes each on 64-bit'],
+      ['Allocation rate', (r.bytesPerSec / 1048576).toFixed(1) + ' MB/s', r.bytesPerSec > 2e8 ? 'bad' : r.bytesPerSec > 5e7 ? 'meh' : 'good', big(r.perDayGB) + ' GB per day of garbage'],
+      ['Gen0 collections', r.gcPerSec.toFixed(1) + '/s', r.gcPerSec > 20 ? 'bad' : r.gcPerSec > 5 ? 'meh' : 'good', 'each a short pause'],
+      ['CPU spent', (r.cpuShare * 100).toFixed(1) + '% of a core', r.cpuShare > 0.5 ? 'bad' : r.cpuShare > 0.1 ? 'meh' : 'good', 'allocation + GC work, roughly']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('bx-note').innerHTML = o.boxes === 0 ? 'No boxing: the hot path allocates nothing for these values. This is what generic collections and constrained generics buy you.' : 'Gen0 collections are cheap individually, but ' + r.gcPerSec.toFixed(1) + ' per second add up, increase tail latency, and promote unlucky short-lived objects to Gen1 / Gen2. Each removed box is free throughput: use <code>List&lt;int&gt;</code> not <code>ArrayList</code>, constrained generics instead of interface parameters, and <code>IEquatable&lt;T&gt;</code> on structs.';
+    return r;
+  }
+  ['bx-r', 'bx-i', 'bx-b', 'bx-g'].forEach(id => { $(id).oninput = renderBx; });
+  renderBx();
+
+  window.__rtSim = { semantics, boxing };
+})();
+</script>
+</body>
+</html>

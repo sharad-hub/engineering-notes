@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Apache Iceberg Internals: Metadata Tree, Snapshots, Hidden Partitioning, Partition Evolution, Copy-on-Write vs Merge-on-Read, Catalogs</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0284c7; --c-soft: #e0f2fe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #082f49; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .stepname { font: 600 .92rem Consolas, monospace; background: var(--c-soft); border-left: 4px solid var(--c); padding: 6px 10px; border-radius: 6px; margin: 8px 0; }
+  .grid2 { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .tree { font: .76rem/1.55 Consolas, monospace; background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 8px 10px; white-space: pre; overflow: auto; max-height: 420px; }
+  .tree .m { color: #fdba74; } .tree .s { color: #93c5fd; } .tree .ml { color: #c4b5fd; } .tree .mf { color: #fcd34d; } .tree .d { color: #86efac; } .tree .x { color: #fca5a5; } .tree .del { color: #f472b6; } .tree .dim { color: #64748b; }
+  .files { display: flex; flex-wrap: wrap; gap: 5px; align-content: flex-start; }
+  .f { border: 1px solid var(--border); border-radius: 7px; padding: 3px 6px; font: .72rem Consolas, monospace; background: var(--bg); }
+  .f.live { border-color: var(--ok); background: var(--ok-soft); }
+  .f.old { border-style: dashed; color: var(--muted); }
+  .f.gone { text-decoration: line-through; color: var(--bad); border-color: var(--bad); opacity: .7; }
+  .f.pd { border-color: #db2777; }
+  .f.read { outline: 3px solid var(--c); }
+  .legend { font-size: .76rem; color: var(--muted); margin: 4px 0; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#0284c7">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Dremio / Iceberg topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🧊 Iceberg internals</h1>
+    <p>Part 11 of the Data Engineering series. Table formats vs file formats, Iceberg’s metadata tree (metadata files, manifest lists, manifests), snapshots, time travel, branches and tags, schema evolution by column id, hidden partitioning and partition evolution, copy-on-write vs merge-on-read with position and equality deletes, maintenance procedures, catalogs and optimistic commits, and how Iceberg compares with Delta and Hudi. With a metadata tree simulator that plans queries</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#format">1. Table format vs file format</a>
+    <a href="#tree">2. The metadata tree</a>
+    <a href="#snap">3. Snapshots, branches &amp; tags</a>
+    <a href="#schema">4. Schema &amp; partition evolution</a>
+    <a href="#rows">5. Copy-on-write vs merge-on-read</a>
+    <a href="#maint">6. Maintenance</a>
+    <a href="#catalog">7. Catalogs &amp; concurrency</a>
+    <a href="#compare">8. Iceberg vs Delta vs Hudi</a>
+    <a href="#sim">9. Metadata tree simulator ▶</a>
+    <a href="#qa">10. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="format">
+    <h2>1. Table format vs file format</h2>
+    <ul>
+      <li>A <b>file format</b> (Parquet, ORC, Avro) defines how rows are stored inside one file.</li>
+      <li>A <b>table format</b> (Iceberg, Delta Lake, Hudi) defines <b>which files make up a table</b> at a point in time, plus schema, partitioning, statistics and history, so many engines can read and write the same table safely.</li>
+      <li>Hive-style tables tracked folders in a metastore: listing directories was slow, there was no atomic multi-file commit, and renaming a partition column meant rewriting everything. Iceberg tracks <b>individual files</b> in metadata instead.</li>
+      <li>Iceberg is an open specification with implementations for Spark, Trino, Flink, Dremio, Snowflake, BigQuery, Athena, Redshift, Databricks (via UniForm and managed Iceberg), DuckDB and more: the main reason teams choose it.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="tree">
+    <h2>2. The metadata tree</h2>
+<pre>catalog:  db.orders  ──►  s3://lake/orders/metadata/00005-…metadata.json   <span class="kw"># the only mutable pointer</span>
+metadata.json   schemas, partition specs, sort orders, properties, list of snapshots, current-snapshot-id
+  └─ snapshot 7341…  ──►  snap-7341-…avro             <span class="kw"># manifest list: one row per manifest, with partition ranges</span>
+        ├─ manifest  a1…avro                           <span class="kw"># one row per data file: path, partition, record count, column stats</span>
+        │     ├─ data/day=2026-12-01/00000-…parquet
+        │     └─ data/day=2026-12-01/00001-…parquet
+        └─ manifest  b7…avro  (deletes)
+              └─ data/day=2026-12-02/delete-00003-…parquet   <span class="kw"># position delete file</span></pre>
+    <ul>
+      <li><b>Query planning is metadata-only</b>: the engine reads the metadata file, the snapshot’s manifest list, skips manifests whose partition ranges don’t match the filter, then skips data files using per-file column min/max statistics. No directory listing.</li>
+      <li>Manifests are <b>reused</b> across snapshots: an append writes one new manifest and a new manifest list that points to the old manifests plus the new one.</li>
+      <li>Every commit writes a new <code>metadata.json</code>; the catalog atomically swaps its pointer from the old file to the new one. That swap is the commit.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="snap">
+    <h2>3. Snapshots, branches &amp; tags</h2>
+<pre>SELECT * FROM db.orders FOR VERSION AS OF 7341259381;          -- snapshot id
+SELECT * FROM db.orders FOR TIMESTAMP AS OF '2026-12-01 08:00';
+SELECT * FROM db.orders.snapshots;                               -- metadata tables: history, files, manifests, partitions
+ALTER TABLE db.orders CREATE TAG `eoy_2026` RETAIN 365 DAYS;     -- named, kept snapshot
+ALTER TABLE db.orders CREATE BRANCH `audit`;                     -- write-audit-publish
+CALL system.rollback_to_snapshot('db.orders', 7341259381);</pre>
+    <ul>
+      <li>A <b>snapshot</b> is the complete set of files at a commit. Time travel simply plans the query against an older snapshot.</li>
+      <li><b>Tags</b> keep specific snapshots beyond normal expiry (month-end, audits). <b>Branches</b> let a job write to <code>audit</code>, validate, then fast-forward <code>main</code>: the write-audit-publish (WAP) pattern.</li>
+      <li>Snapshot summaries record operation (append, overwrite, delete, replace), added/removed files and rows: useful for incremental reads (<code>start-snapshot-id</code> to <code>end-snapshot-id</code>).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="schema">
+    <h2>4. Schema &amp; partition evolution</h2>
+    <ul>
+      <li>Columns are tracked by <b>unique field ids</b>, not names or positions. Add, drop, rename, reorder and widen types (int → long, float → double, decimal precision) are metadata-only changes and never resurrect old data by mistake.</li>
+      <li><b>Hidden partitioning</b>: the partition spec is a transform of a column, such as <code>days(ts)</code>, <code>hours(ts)</code>, <code>bucket(16, customer_id)</code>, <code>truncate(4, zip)</code>. Users filter on <code>ts</code> and Iceberg prunes automatically; no separate partition column to get wrong.</li>
+      <li><b>Partition evolution</b>: change the spec (daily → hourly) without rewriting data. Old files keep the old spec, new files use the new one; planning handles both. Each file records its spec id.</li>
+      <li>Sort orders (<code>WRITE ORDERED BY</code>) improve min/max statistics, which matter as much as partitioning for skipping.</li>
+    </ul>
+<pre>ALTER TABLE db.orders ADD PARTITION FIELD bucket(16, customer_id);
+ALTER TABLE db.orders REPLACE PARTITION FIELD days(ts) WITH hours(ts);
+ALTER TABLE db.orders RENAME COLUMN amount TO gross_amount;          -- metadata only</pre>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="rows">
+    <h2>5. Copy-on-write vs merge-on-read</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Copy-on-write (CoW)</th><th>Merge-on-read (MoR)</th></tr>
+      <tr><td>DELETE / UPDATE / MERGE</td><td>Rewrites every data file containing an affected row</td><td>Writes small delete files; updated rows go to new data files</td></tr>
+      <tr><td>Write cost</td><td>High for scattered changes</td><td>Low</td></tr>
+      <tr><td>Read cost</td><td>None extra</td><td>Readers merge delete files on the fly until compaction</td></tr>
+      <tr><td>Best for</td><td>Read-heavy tables, batch updates touching few files</td><td>Frequent updates, CDC, streaming upserts</td></tr>
+    </table></div>
+    <ul>
+      <li><b>Position deletes</b>: “file X, row 1,234 is deleted”. Cheap to read; the writer must know positions (Spark MERGE does).</li>
+      <li><b>Equality deletes</b>: “rows where id = 42 are deleted”. Cheap to write (Flink CDC), expensive to read until compacted.</li>
+      <li><b>Deletion vectors</b> (format v3): compact bitmaps per data file in Puffin files, the same idea as Delta’s, replacing position delete files.</li>
+      <li>Configure per operation: <code>write.delete.mode</code>, <code>write.update.mode</code>, <code>write.merge.mode</code> = <code>copy-on-write</code> | <code>merge-on-read</code>.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="maint">
+    <h2>6. Maintenance</h2>
+<pre>CALL system.rewrite_data_files(table =&gt; 'db.orders', strategy =&gt; 'sort', sort_order =&gt; 'customer_id');  -- compaction
+CALL system.rewrite_position_delete_files('db.orders');
+CALL system.rewrite_manifests('db.orders');                       -- regroup manifests by partition
+CALL system.expire_snapshots('db.orders', TIMESTAMP '2026-12-02 00:00:00', 10);   -- keep at least 10
+CALL system.remove_orphan_files(table =&gt; 'db.orders', older_than =&gt; TIMESTAMP '2026-12-06 00:00:00');</pre>
+    <ul>
+      <li><b>rewrite_data_files</b> compacts small files and applies delete files (bin-pack, sort or z-order strategies).</li>
+      <li><b>expire_snapshots</b> removes old snapshots from metadata and deletes files only they reference. Time travel to expired snapshots is no longer possible.</li>
+      <li><b>remove_orphan_files</b> deletes files in the table location that no snapshot references (left by failed writes). Use a safe age threshold so in-flight writes aren’t deleted.</li>
+      <li>Managed services (AWS Glue / S3 Tables, Dremio, Snowflake, Tabular-style catalogs) can run these automatically.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="catalog">
+    <h2>7. Catalogs &amp; concurrency</h2>
+    <ul>
+      <li>The <b>catalog</b> maps a table name to its current metadata file and performs the atomic swap: Hive Metastore, AWS Glue Data Catalog, JDBC, <b>Nessie</b> (git-like, multi-table commits), and the <b>REST catalog</b> spec implemented by Apache Polaris, Unity Catalog, Snowflake Open Catalog, S3 Tables, Lakekeeper and others.</li>
+      <li>The REST catalog is becoming the standard: engines talk one protocol, the catalog can vend short-lived storage credentials and enforce access control centrally.</li>
+      <li><b>Optimistic concurrency</b>: a writer bases its commit on snapshot N; if another writer committed first, it re-reads, checks whether its changes still apply (for example, no conflicting deletes in the same files), re-applies them on top and retries the swap. Appends rarely conflict; overlapping MERGEs or compaction during heavy updates can.</li>
+      <li>Set isolation per operation (<code>write.merge.isolation-level</code>: serializable or snapshot) and tune <code>commit.retry.num-retries</code>.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="compare">
+    <h2>8. Iceberg vs Delta vs Hudi</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Apache Iceberg</th><th>Delta Lake</th><th>Apache Hudi</th></tr>
+      <tr><td>Metadata</td><td>Tree of metadata file, manifest lists, manifests</td><td>Ordered JSON log plus Parquet checkpoints</td><td>Timeline of instants plus metadata table</td></tr>
+      <tr><td>Partitioning</td><td>Hidden, transforms, evolution without rewrite</td><td>Explicit columns, generated columns, liquid clustering</td><td>Explicit, with record-level indexes</td></tr>
+      <tr><td>Row-level changes</td><td>CoW, MoR (position/equality deletes, DVs in v3)</td><td>CoW, deletion vectors</td><td>CoW and MoR tables, designed for upserts</td></tr>
+      <tr><td>Engine support</td><td>Broadest multi-engine support</td><td>Deepest in Databricks; growing elsewhere</td><td>Spark, Flink, Presto/Trino</td></tr>
+      <tr><td>Catalog</td><td>Pluggable; REST spec</td><td>Unity Catalog (also serves Iceberg REST)</td><td>Hive / Glue</td></tr>
+      <tr><td>Typical choice</td><td>Multi-engine open lakehouse, Snowflake/AWS/Dremio</td><td>Databricks-centric platforms</td><td>Heavy CDC upsert pipelines</td></tr>
+    </table></div>
+    <p>Interoperability is narrowing the gap: Delta UniForm writes Iceberg metadata alongside Delta, and Apache XTable translates between all three.</p>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="sim">
+    <h2>9. Metadata tree simulator ▶</h2>
+    <p class="lead">Step through the life of an <code>orders</code> table partitioned by <code>days(ts)</code>. Watch metadata files, snapshots, manifest lists and manifests appear, then plan a query against any snapshot to see which manifests and files are read.</p>
+    <div class="form">
+      <label><span>Step <b id="ic-sv"></b></span><input type="range" id="ic-s" min="0" max="7" step="1" value="3"></label>
+      <label><span>Row-level operations</span><select id="ic-m"><option value="cow">copy-on-write</option><option value="mor" selected>merge-on-read</option></select></label>
+      <label><span>Query</span><select id="ic-q"><option value="d1">WHERE ts on 2026-12-01</option><option value="d2" selected>WHERE ts on 2026-12-02</option><option value="d3">WHERE ts between 2026-12-03 09:00 and 09:59</option><option value="all">no filter</option></select></label>
+      <label><span>Snapshot</span><select id="ic-snap"></select></label>
+    </div>
+    <div class="stepname" id="ic-step"></div>
+    <div class="kpis" id="ic-kpis"></div>
+    <div class="grid2">
+      <div><b>Metadata tree (current snapshot)</b><div class="tree" id="ic-tree"></div></div>
+      <div><b>Files in the table location</b>
+        <div class="legend">green: in the current snapshot · dashed: only in older snapshots · red: deleted by expire_snapshots · pink: delete file · blue ring: read by the query</div>
+        <div class="files" id="ic-files"></div>
+        <div class="callout info" id="ic-note" style="margin-top:10px"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="qa">
+    <h2>10. Interview Q&amp;A</h2>
+    <details><summary>Walk me through Iceberg’s metadata layers.</summary>The catalog points to the current metadata.json, which holds schemas, partition specs, properties and the list of snapshots. Each snapshot points to a manifest list (Avro) with one entry per manifest and its partition value ranges. Each manifest lists data or delete files with partition values, record counts and column statistics. Planning walks this tree top-down, pruning manifests by partition ranges and files by column stats, so no directory listing is needed.</details>
+    <details><summary>What is hidden partitioning, and why does it matter?</summary>The partition spec is a transform of a source column (days(ts), bucket(16, id)). Writers compute partition values automatically and readers filter on the source column; Iceberg converts the predicate into partition filters. Users can’t forget the partition column or filter on the wrong derived value, and the spec can evolve later without breaking queries.</details>
+    <details><summary>How does partition evolution work without rewriting data?</summary>Each data file records the partition spec id it was written with. When the spec changes, new files use the new spec and old files keep theirs. The planner evaluates the filter against each spec separately, so both old daily files and new hourly files are pruned correctly. Rewriting old data to the new spec is optional, for example during compaction.</details>
+    <details><summary>Copy-on-write or merge-on-read?</summary>Copy-on-write when reads dominate and updates are batched or touch few files: readers pay nothing extra. Merge-on-read for frequent or scattered updates and CDC, where rewriting files would be too expensive; schedule compaction to merge delete files so read performance doesn’t decay.</details>
+    <details><summary>How do two writers commit to the same Iceberg table safely?</summary>Optimistic concurrency through the catalog: each writer prepares new metadata based on the snapshot it read and asks the catalog to swap the pointer only if it still points to that base. The loser refreshes, validates that its changes don’t conflict with what was committed (for example, it didn’t read files that were deleted), re-applies its manifests and retries.</details>
+    <details><summary>What maintenance does an Iceberg table need?</summary>Compaction (rewrite_data_files, also merges deletes), manifest rewriting for tables with many small commits, expire_snapshots to bound metadata and storage, and remove_orphan_files for leftovers from failed writes. Streaming writers make all of these more urgent because they create many small files and snapshots.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const STEPS = [
+    'CREATE TABLE db.orders (id, customer_id, amount, ts) PARTITIONED BY (days(ts))',
+    'INSERT INTO db.orders … (rows for 2026-12-01)',
+    'INSERT INTO db.orders … (rows for 2026-12-02)',
+    'DELETE FROM db.orders WHERE id = 42   -- one row, on 2026-12-02',
+    'ALTER TABLE db.orders REPLACE PARTITION FIELD days(ts) WITH hours(ts)',
+    'INSERT INTO db.orders … (rows for 2026-12-03, now partitioned by hour)',
+    'CALL system.rewrite_data_files(\'db.orders\')   -- compaction',
+    'CALL system.expire_snapshots(\'db.orders\', retain_last =&gt; 1)'
+  ];
+
+  function build(mode, upto) {
+    const S = { metaV: 0, specs: ['days(ts)'], snapshots: [], manifests: {}, files: {}, expired: false, removed: [] };
+    const file = (id, kind, day, hour, spec, rows, ref) => { S.files[id] = { id, kind, day, hour, spec, rows, ref }; return id; };
+    const manifest = (id, kind, entries) => { S.manifests[id] = { id, kind, entries }; return id; };
+    const snap = (op, ml, summary) => { const prev = S.snapshots[S.snapshots.length - 1]; S.snapshots.push({ id: 's' + (S.snapshots.length + 1), parent: prev ? prev.id : null, op, ml, summary, metaV: S.metaV }); };
+    const cur = () => S.snapshots[S.snapshots.length - 1];
+    for (let step = 0; step <= upto; step++) {
+      S.metaV++;
+      if (step === 0) { /* create: metadata only */ }
+      if (step === 1) { file('d1', 'data', '12-01', null, 0, 5e5); file('d2', 'data', '12-01', null, 0, 5e5); manifest('m1', 'data', [['d1', 'ADDED'], ['d2', 'ADDED']]); snap('append', ['m1'], '+2 data files, +1,000,000 rows'); }
+      if (step === 2) { file('d3', 'data', '12-02', null, 0, 5e5); file('d4', 'data', '12-02', null, 0, 5e5); manifest('m2', 'data', [['d3', 'ADDED'], ['d4', 'ADDED']]); snap('append', ['m1', 'm2'], '+2 data files; m1 reused'); }
+      if (step === 3) {
+        if (mode === 'cow') { file('d5', 'data', '12-02', null, 0, 5e5 - 1); manifest('m3', 'data', [['d3', 'DELETED'], ['d4', 'EXISTING'], ['d5', 'ADDED']]); snap('overwrite', ['m1', 'm3'], 'd3 rewritten as d5 (500,000 rows copied to remove 1)'); }
+        else { file('p1', 'pos-delete', '12-02', null, 0, 1, 'd3'); manifest('dm1', 'delete', [['p1', 'ADDED']]); snap('delete', ['m1', 'm2', 'dm1'], '+1 position delete file (d3, row 81,522)'); }
+      }
+      if (step === 4) { S.specs.push('hours(ts)'); }
+      if (step === 5) { file('d6', 'data', '12-03', '08', 1, 2e5); file('d7', 'data', '12-03', '09', 1, 2e5); file('d8', 'data', '12-03', '10', 1, 2e5); manifest('m4', 'data', [['d6', 'ADDED'], ['d7', 'ADDED'], ['d8', 'ADDED']]); snap('append', cur().ml.concat(['m4']), '+3 data files with spec 1 (hourly)'); }
+      if (step === 6) {
+        file('d9', 'data', '12-01', null, 0, 1e6); file('d10', 'data', '12-02', null, 0, 1e6 - 1);
+        const old = mode === 'cow' ? ['d1', 'd2', 'd4', 'd5'] : ['d1', 'd2', 'd3', 'd4'];
+        manifest('m5', 'data', [['d9', 'ADDED'], ['d10', 'ADDED']].concat(old.map(f => [f, 'DELETED'])));
+        snap('replace', ['m5', 'm4'], '4 small files → 2' + (mode === 'mor' ? '; delete file p1 applied and dropped' : ''));
+      }
+      if (step === 7) {
+        const keep = cur();
+        const reach = new Set();
+        keep.ml.forEach(m => S.manifests[m].entries.forEach(([f, st]) => { if (st !== 'DELETED') reach.add(f); }));
+        S.removed = Object.keys(S.files).filter(f => !reach.has(f));
+        S.removedManifests = Object.keys(S.manifests).filter(m => !keep.ml.includes(m));
+        S.expiredSnaps = S.snapshots.filter(s => s !== keep).map(s => s.id);
+        S.snapshots = [keep]; keep.parent = null; S.expired = true;
+      }
+    }
+    return S;
+  }
+
+  function liveFiles(S, snap) {
+    const out = [];
+    snap.ml.forEach(m => S.manifests[m].entries.forEach(([f, st]) => { if (st !== 'DELETED') out.push(f); }));
+    return out;
+  }
+  const match = (q, f) => q === 'all' || (q === 'd1' && f.day === '12-01') || (q === 'd2' && f.day === '12-02') || (q === 'd3' && f.day === '12-03' && (f.hour === null || f.hour === '09'));
+  function plan(S, snapId, q) {
+    const snap = S.snapshots.find(s => s.id === snapId);
+    if (!snap) return { error: 'Snapshot ' + snapId + ' was expired: time travel to it fails.' };
+    let manifestsRead = 0, manifestsSkipped = 0;
+    const dataRead = [], deletesApplied = [];
+    snap.ml.forEach(m => {
+      const man = S.manifests[m];
+      const live = man.entries.filter(([, st]) => st !== 'DELETED').map(([f]) => S.files[f]);
+      if (!live.some(f => match(q, f))) { manifestsSkipped++; return; }
+      manifestsRead++;
+      live.forEach(f => { if (!match(q, f)) return; if (f.kind === 'data') dataRead.push(f.id); else deletesApplied.push(f.id); });
+    });
+    const deletes = deletesApplied.filter(d => dataRead.includes(S.files[d].ref));
+    const rows = dataRead.reduce((n, f) => n + S.files[f].rows, 0) - deletes.length;
+    const total = liveFiles(S, snap).filter(f => S.files[f].kind === 'data').length;
+    return { manifestsRead, manifestsSkipped, dataRead, deletes, rows, total };
+  }
+
+  function render() {
+    const step = +$('ic-s').value, mode = $('ic-m').value, q = $('ic-q').value;
+    const S = build(mode, step);
+    $('ic-sv').textContent = step + ' of 7';
+    $('ic-step').innerHTML = STEPS[step];
+    // snapshot selector: all snapshots ever created up to this step (expired ones still listed to show the failure)
+    const all = build(mode, Math.min(step, 6)).snapshots.map(s => s.id);
+    const sel = $('ic-snap'), prev = sel.value;
+    sel.innerHTML = all.length ? all.map(id => '<option value="' + id + '">' + id + (id === all[all.length - 1] || (S.expired && S.snapshots[0].id === id) ? ' (current)' : '') + '</option>').join('') : '<option value="">no snapshots yet</option>';
+    if (all.includes(prev) && prev !== '') sel.value = prev; else sel.value = all[all.length - 1] || '';
+    const cur = S.snapshots[S.snapshots.length - 1];
+    // tree
+    let t = '<span class="m">metadata/v' + S.metaV + '.metadata.json</span>  (catalog points here)\n';
+    t += '  specs: ' + S.specs.map((s, i) => i + ': ' + s).join(', ') + (S.specs.length > 1 ? '   default spec 1' : '') + '\n';
+    t += '  snapshots: ' + (S.snapshots.length ? S.snapshots.map(s => s.id).join(', ') : 'none') + (S.expired ? '   (expired: ' + S.expiredSnaps.join(', ') + ')' : '') + '\n';
+    if (cur) {
+      t += '  └─ <span class="s">current-snapshot ' + cur.id + '</span>  ' + cur.op + '  parent ' + (cur.parent || '–') + '\n';
+      t += '       └─ <span class="ml">snap-' + cur.id + '.avro</span>  (manifest list)\n';
+      cur.ml.forEach((m, i) => {
+        const man = S.manifests[m], last = i === cur.ml.length - 1;
+        const parts = [...new Set(man.entries.filter(e => e[1] !== 'DELETED').map(([f]) => S.files[f].day + (S.files[f].hour ? ' h' + S.files[f].hour : '')))];
+        t += '            ' + (last ? '└─ ' : '├─ ') + '<span class="mf">' + m + '.avro</span>  ' + man.kind + ' manifest  partitions [' + parts.join(', ') + ']\n';
+        man.entries.forEach(([f, st], j) => {
+          const fl = S.files[f], lastE = j === man.entries.length - 1;
+          t += '            ' + (last ? '   ' : '│  ') + (lastE ? '└─ ' : '├─ ') + '<span class="' + (st === 'DELETED' ? 'x' : fl.kind === 'data' ? 'd' : 'del') + '">' + f + '.parquet</span> <span class="dim">' + st + ' · ' + (fl.kind === 'data' ? 'day=' + fl.day + (fl.hour ? '/hour=' + fl.hour : '') + ' spec ' + fl.spec + ' · ' + fl.rows.toLocaleString() + ' rows' : 'deletes 1 row of ' + fl.ref) + '</span>\n';
+        });
+      });
+    } else t += '  (no snapshot yet: the table is empty)\n';
+    $('ic-tree').innerHTML = t;
+    // plan
+    const snapId = sel.value;
+    const r = snapId ? plan(S, snapId, q) : null;
+    const liveNow = cur ? liveFiles(S, cur) : [];
+    $('ic-files').innerHTML = Object.values(S.files).map(f => '<span class="f ' + (S.removed.includes(f.id) ? 'gone' : liveNow.includes(f.id) ? 'live' : 'old') + (f.kind !== 'data' ? ' pd' : '') + (r && !r.error && (r.dataRead.includes(f.id) || r.deletes.includes(f.id)) ? ' read' : '') + '">' + f.id + '</span>').join('') || '<span class="legend">no data files yet</span>';
+    $('ic-kpis').innerHTML = r && !r.error ? [
+      ['Manifests read / skipped', r.manifestsRead + ' / ' + r.manifestsSkipped, 'good', 'pruned by partition ranges in the manifest list'],
+      ['Data files read', r.dataRead.length + ' of ' + r.total, r.dataRead.length < r.total ? 'good' : '', r.dataRead.join(', ') || 'none'],
+      ['Delete files applied', r.deletes.length, r.deletes.length ? 'meh' : 'good', r.deletes.length ? 'merged at read time' : ''],
+      ['Rows returned', r.rows.toLocaleString(), '', 'snapshot ' + snapId]].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('')
+      : '<div class="kpi bad"><small>Query</small><b>' + (r ? 'fails' : 'empty table') + '</b><i>' + (r ? r.error : 'insert data first') + '</i></div>';
+    const n = [];
+    if (step === 2) n.push('The second append wrote only manifest m2; the new manifest list reuses m1 unchanged.');
+    if (step === 3) n.push(mode === 'cow' ? 'Copy-on-write rewrote all of d3 (500,000 rows) to remove one row; readers pay nothing extra.' : 'Merge-on-read wrote a tiny position delete file instead; every query on 2026-12-02 must now merge it with d3 until compaction.');
+    if (step === 4) n.push('Partition evolution changed only metadata (a new spec id); no data was rewritten and no snapshot was created.');
+    if (step >= 5 && q === 'd3') n.push('Files written under the hourly spec are pruned to the 09:00 hour; filtering on ts works across both specs.');
+    if (step >= 5 && q !== 'd3' && q !== 'all') n.push('Old daily files keep spec 0; the planner evaluates the filter against each spec.');
+    if (step === 6) n.push('Compaction replaced small files with larger ones' + (mode === 'mor' ? ' and applied the delete file, so reads no longer merge deletes' : '') + '. Old files stay on storage for time travel.');
+    if (step === 7) n.push('expire_snapshots removed ' + S.expiredSnaps.length + ' snapshots and deleted ' + S.removed.length + ' files and ' + S.removedManifests.length + ' manifests that only they referenced.');
+    if (r && r.error) n.push(r.error);
+    $('ic-note').innerHTML = n.join(' ') || 'Choose a step, query and snapshot.';
+    return { S, r };
+  }
+  ['ic-s'].forEach(id => { $(id).oninput = render; });
+  ['ic-m', 'ic-q', 'ic-snap'].forEach(id => { $(id).onchange = render; });
+  render();
+
+  window.__iceSim = { build, plan, liveFiles };
+})();
+</script>
+</body>
+</html>

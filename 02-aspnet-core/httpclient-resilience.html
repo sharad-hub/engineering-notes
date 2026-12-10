@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HttpClientFactory, Resilience, gRPC and SignalR</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #c026d3; --c-soft: #fae8ff; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #4a044e; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .form .chk { flex-direction: row; align-items: center; gap: 6px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .chain { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 10px 0; font-size: .82rem; }
+  .chain div { border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; background: var(--bg); text-align: center; min-width: 90px; }
+  .chain div b { display: block; font: 700 .95rem Consolas, monospace; }
+  .chain div.hot { border-color: var(--bad); }
+  .chain span { color: var(--muted); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#c026d3">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← ASP.NET Core topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔌 HttpClientFactory, resilience, gRPC and SignalR</h1>
+    <p>Part 7 of the ASP.NET Core series. Calling other services correctly: why new HttpClient() exhausts sockets and a singleton misses DNS changes, IHttpClientFactory and typed clients, resilience pipelines (timeouts, retries with jitter, circuit breakers, hedging) and retry storms, then gRPC and SignalR in production. With a socket exhaustion calculator and a retry storm simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#problem">1. The HttpClient trap</a>
+    <a href="#sockets">2. Socket exhaustion calculator ▶</a>
+    <a href="#factory">3. IHttpClientFactory &amp; typed clients</a>
+    <a href="#resilience">4. Resilience pipelines</a>
+    <a href="#storm">5. Retry storm simulator ▶</a>
+    <a href="#grpc">6. gRPC</a>
+    <a href="#signalr">7. SignalR</a>
+    <a href="#qa">8. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="problem">
+    <h2>1. The HttpClient trap</h2>
+<pre>using var client = new HttpClient();            <span class="kw">// ✘ per request: socket left in TIME_WAIT after dispose</span>
+var res = await client.GetAsync(url);
+
+private static readonly HttpClient Client = new(); <span class="kw">// ✘ (alone) forever-open connections never see DNS changes</span>
+
+private static readonly HttpClient Client = new(new SocketsHttpHandler
+{
+    PooledConnectionLifetime = TimeSpan.FromMinutes(2)   <span class="kw">// ✔ shared, and connections are recycled</span>
+});</pre>
+    <ul>
+      <li><code>HttpClient</code> is thread-safe and meant to be reused. Each instance owns a connection pool. Disposing it closes its connections, and the closing side keeps each socket in <b>TIME_WAIT</b> for a while (Windows 240 s by default, Linux 60 s). At high rates the ephemeral ports run out: <code>SocketException</code>, "Only one usage of each socket address".</li>
+      <li>A long-lived singleton keeps connections open forever, so a <b>DNS change</b> (blue/green swap, failover, scaled-out backend) is never noticed. <code>PooledConnectionLifetime</code> fixes that.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="sockets">
+    <h2>2. Socket exhaustion calculator ▶</h2>
+    <div class="form">
+      <label><span>Outgoing requests per second <b id="sk-rv"></b></span><input type="range" id="sk-r" min="1" max="1000" step="1" value="150"></label>
+      <label><span>OS</span><select id="sk-os"><option value="win">Windows (TIME_WAIT 240 s, 16,384 ports)</option><option value="linux" selected>Linux (TIME_WAIT 60 s, 28,232 ports)</option></select></label>
+      <label><span>Pattern</span><select id="sk-p"><option value="new" selected>new HttpClient() per request, disposed</option><option value="static">static HttpClient (no lifetime)</option><option value="factory">IHttpClientFactory / PooledConnectionLifetime 2 min</option></select></label>
+      <label><span>Concurrent requests in flight <b id="sk-cv"></b></span><input type="range" id="sk-c" min="1" max="200" step="1" value="20"></label>
+    </div>
+    <div class="kpis" id="sk-kpis"></div>
+    <div class="callout info" id="sk-note"></div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="factory">
+    <h2>3. IHttpClientFactory &amp; typed clients</h2>
+<pre>builder.Services.AddHttpClient&lt;CatalogClient&gt;(c =&gt;
+{
+    c.BaseAddress = new Uri("https://catalog.internal/");
+    c.Timeout = Timeout.InfiniteTimeSpan;              <span class="kw">// let the resilience pipeline own timeouts</span>
+})
+.AddHttpMessageHandler&lt;CorrelationIdHandler&gt;()          <span class="kw">// DelegatingHandler: headers, auth tokens, logging</span>
+.AddStandardResilienceHandler();                        <span class="kw">// Microsoft.Extensions.Http.Resilience (Polly v8)</span>
+
+public class CatalogClient(HttpClient http)              <span class="kw">// typed client: transient, gets a configured HttpClient</span>
+{
+    public Task&lt;Product?&gt; GetAsync(int id, CancellationToken ct) =&gt; http.GetFromJsonAsync&lt;Product&gt;($"products/{id}", ct);
+}</pre>
+    <ul>
+      <li>The factory pools and reuses <b>handlers</b> (connection pools) and rotates them every 2 minutes by default (<code>SetHandlerLifetime</code>), so you get both reuse and DNS freshness.</li>
+      <li><b>Typed clients</b> are transient: don’t inject them into singletons (the captured handler never rotates). In singletons use <code>IHttpClientFactory.CreateClient</code> per operation, or a static client with <code>PooledConnectionLifetime</code>.</li>
+      <li>Outgoing calls automatically get tracing (<code>traceparent</code>) and metrics.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="resilience">
+    <h2>4. Resilience pipelines</h2>
+    <p><code>AddStandardResilienceHandler()</code> chains, from outer to inner: <b>rate limiter</b> → <b>total request timeout</b> (30 s) → <b>retry</b> (3 attempts, exponential backoff with jitter, on 408/429/5xx and network errors, honoring <code>Retry-After</code>) → <b>circuit breaker</b> (opens when ≥ 10% of requests fail in a 30 s sampling window, with at least 100 requests) → <b>attempt timeout</b> (10 s).</p>
+<pre>.AddResilienceHandler("catalog", b =&gt;
+{
+    b.AddTimeout(TimeSpan.FromSeconds(5));                                       <span class="kw">// total</span>
+    b.AddRetry(new HttpRetryStrategyOptions { MaxRetryAttempts = 2, BackoffType = DelayBackoffType.Exponential, UseJitter = true });
+    b.AddCircuitBreaker(new HttpCircuitBreakerStrategyOptions { FailureRatio = 0.5, MinimumThroughput = 20, BreakDuration = TimeSpan.FromSeconds(15) });
+    b.AddTimeout(TimeSpan.FromSeconds(1));                                       <span class="kw">// per attempt</span>
+});</pre>
+    <ul>
+      <li><b>Retry only idempotent operations</b> (GET, PUT, DELETE) or POSTs with an idempotency key; a retried payment must not charge twice.</li>
+      <li><b>Jitter</b> prevents all clients retrying in lockstep. <b>Retry budgets</b>: retry at one layer only (usually the edge), not at every hop.</li>
+      <li><b>Circuit breaker</b>: stop calling a failing dependency, fail fast, and give it room to recover; half-open probes test recovery.</li>
+      <li><b>Hedging</b> (<code>AddStandardHedgingHandler</code>): send a second request if the first is slow, for latency-critical idempotent reads.</li>
+      <li>Have a <b>fallback</b>: cached data, default values, degraded feature. Pass the <code>CancellationToken</code> so abandoned requests stop.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="storm">
+    <h2>5. Retry storm simulator ▶</h2>
+    <p class="lead">A chain of services, where the deepest one (D) fails. Each layer retries its callee. Estimate the load reaching D and what the user experiences.</p>
+    <div class="form">
+      <label><span>Incoming requests <b id="st-iv"></b></span><input type="range" id="st-i" min="10" max="2000" step="10" value="200"></label>
+      <label><span>D failure rate <b id="st-pv"></b></span><input type="range" id="st-p" min="0" max="100" step="1" value="20"></label>
+      <label><span>Retries per layer <b id="st-rv"></b></span><input type="range" id="st-r" min="0" max="5" step="1" value="3"></label>
+      <label><span>Layers that retry <b id="st-lv"></b></span><input type="range" id="st-l" min="1" max="4" step="1" value="1"></label>
+      <label><span>Failure mode</span><select id="st-m"><option value="fast">fast 503 (20 ms)</option><option value="slow" selected>hangs until timeout</option></select></label>
+      <label><span>Attempt timeout <b id="st-tv"></b></span><input type="range" id="st-t" min="200" max="10000" step="100" value="2000"></label>
+      <label class="chk"><input type="checkbox" id="st-cb"> Circuit breaker in front of D (opens at 50% failures)</label>
+    </div>
+    <div class="chain" id="st-chain"></div>
+    <div class="kpis" id="st-kpis"></div>
+    <div class="callout info" id="st-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="grpc">
+    <h2>6. gRPC</h2>
+<pre>builder.Services.AddGrpc();
+app.MapGrpcService&lt;InventoryService&gt;();
+
+builder.Services.AddGrpcClient&lt;Inventory.InventoryClient&gt;(o =&gt; o.Address = new("https://inventory"))
+    .AddStandardResilienceHandler();
+var reply = await client.ReserveAsync(req, deadline: DateTime.UtcNow.AddSeconds(2), cancellationToken: ct);</pre>
+    <ul>
+      <li>Contract-first with <code>.proto</code> files, Protobuf binary payloads over <b>HTTP/2</b>: compact, fast, strongly typed clients; unary, server, client and bidirectional streaming.</li>
+      <li><b>Deadlines</b> propagate across calls (<code>EnableCallContextPropagation</code>); always set one.</li>
+      <li>Load balancing gotcha: HTTP/2 multiplexes everything over one long-lived connection, so an L4 Kubernetes Service sends all calls from a client pod to one server pod. Use an L7 proxy / service mesh, or client-side balancing (<code>dns:///</code> with a headless Service).</li>
+      <li>Browsers can’t call gRPC directly: gRPC-Web or JSON transcoding (<code>AddJsonTranscoding</code>) exposes REST alongside.</li>
+      <li>Best for internal service-to-service calls; keep REST/JSON for public APIs.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="signalr">
+    <h2>7. SignalR</h2>
+    <ul>
+      <li>Real-time server-to-client push (notifications, dashboards, chat) over <b>WebSockets</b>, falling back to Server-Sent Events / long polling. Hubs with groups and per-user messaging.</li>
+      <li><b>Scale-out</b>: connections live on one server, so a message from another instance must be relayed: Redis backplane, or the managed <b>Azure SignalR Service</b> (recommended: it holds the connections, your app stays stateless).</li>
+      <li>Without WebSockets (or with negotiate + long polling) across several instances you need <b>sticky sessions</b>; with Azure SignalR Service you don’t.</li>
+      <li>Authenticate with JWT in the <code>access_token</code> query string for WebSockets (browsers can’t set headers); keep tokens out of logs.</li>
+      <li>Clients must reconnect (<code>withAutomaticReconnect</code>) and resync state; messages are not guaranteed to be delivered while disconnected.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Interview Q&amp;A</h2>
+    <details><summary>Why not new HttpClient() per request, and why not a plain singleton?</summary>Per request: each disposed client leaves its sockets in TIME_WAIT, and at high rates you exhaust ephemeral ports and get SocketExceptions. Plain singleton: connections stay open forever and never pick up DNS changes. IHttpClientFactory (pooled, rotated handlers) or a shared client with SocketsHttpHandler.PooledConnectionLifetime solves both.</details>
+    <details><summary>What is a retry storm and how do you prevent it?</summary>When each layer of a call chain retries a failing dependency, attempts multiply: 3 retries at 3 layers is up to 4 × 4 × 4 = 64 calls per user request, hammering a service that is already struggling. Prevent with retries at one layer only, small retry counts with exponential backoff and jitter, retry budgets, circuit breakers, timeouts shorter than the caller’s, and honoring Retry-After.</details>
+    <details><summary>Timeout ordering in a resilience pipeline?</summary>A total timeout outside the retry (bounds the whole operation including retries and delays) and a per-attempt timeout inside it (so one hung attempt doesn’t eat the whole budget). Each service’s total timeout should be shorter than its caller’s, otherwise the caller has given up while you keep working.</details>
+    <details><summary>When gRPC instead of REST?</summary>Internal service-to-service calls where performance, strong contracts and streaming matter. REST/JSON for public and browser-facing APIs, broad tooling and caching via HTTP. Watch HTTP/2 load balancing in Kubernetes.</details>
+    <details><summary>How do you scale SignalR to multiple instances?</summary>Use Azure SignalR Service (it manages client connections and fan-out, the app servers stay stateless) or a Redis backplane so messages reach clients connected to other instances; with the backplane, configure sticky sessions unless clients use WebSockets only.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 2. Sockets ---------- */
+  const OS = { win: { tw: 240, ports: 16384 }, linux: { tw: 60, ports: 28232 } };
+  function sockets(o) {
+    const os = OS[o.os];
+    let timeWait, open, exhaustSec = null, dns;
+    if (o.p === 'new') { timeWait = Math.min(os.ports, o.rate * os.tw); open = o.conc; if (o.rate * os.tw + o.conc >= os.ports) exhaustSec = os.ports / o.rate; dns = 'every request (new connection)'; }
+    else if (o.p === 'static') { timeWait = 0; open = o.conc; dns = 'never (until restart)'; }
+    else { timeWait = Math.ceil(o.conc / 120 * os.tw); open = o.conc; dns = 'within ~2 min'; }   // pooled connections recycled every 120 s
+    const handshakes = o.p === 'new' ? o.rate : o.p === 'factory' ? o.conc / 120 : 0;
+    return { timeWait, open, exhaustSec, dns, handshakes, usage: (timeWait + open) / os.ports };
+  }
+  function renderSk() {
+    const o = { rate: +$('sk-r').value, os: $('sk-os').value, p: $('sk-p').value, conc: +$('sk-c').value };
+    $('sk-rv').textContent = o.rate; $('sk-cv').textContent = o.conc;
+    const r = sockets(o);
+    $('sk-kpis').innerHTML = [['Sockets in TIME_WAIT', r.timeWait.toLocaleString(), r.usage > 0.9 ? 'bad' : r.usage > 0.3 ? 'meh' : 'good', 'steady state'], ['Ephemeral ports used', Math.round(r.usage * 100) + '%', r.usage > 0.9 ? 'bad' : r.usage > 0.3 ? 'meh' : 'good', 'of ' + OS[o.os].ports.toLocaleString()], ['Exhausted after', r.exhaustSec == null ? 'never' : Math.round(r.exhaustSec) + ' s', r.exhaustSec == null ? 'good' : 'bad', 'then SocketException'], ['DNS changes seen', r.dns, o.p === 'static' ? 'bad' : 'good', Math.round(r.handshakes * 10) / 10 + ' TCP+TLS handshakes/s']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('sk-note').innerHTML = o.p === 'new' ? (r.exhaustSec != null ? 'At ' + o.rate + ' requests/s, ' + o.rate + ' sockets per second enter TIME_WAIT for ' + OS[o.os].tw + ' s: the port range is gone after about ' + Math.round(r.exhaustSec) + ' s and outgoing calls start failing, often only under production load.' : 'Not exhausted yet at this rate, but every request pays a new TCP and TLS handshake (tens of ms) and the margin disappears with traffic growth.') :
+      o.p === 'static' ? 'Connections are reused (no TIME_WAIT pile-up), but they never close: after a DNS failover or blue/green switch this client keeps talking to the old endpoint.' :
+      'Connections are pooled and reused, and recycled every 2 minutes so DNS changes are picked up, with negligible TIME_WAIT.';
+    return r;
+  }
+  ['sk-r', 'sk-c'].forEach(id => { $(id).oninput = renderSk; });
+  ['sk-os', 'sk-p'].forEach(id => { $(id).onchange = renderSk; });
+  renderSk();
+
+  /* ---------- 5. Retry storm ---------- */
+  function storm(o) {
+    const p = o.p, R = o.retries, L = o.layers;
+    const attemptMs = o.mode === 'fast' ? 20 : o.timeout;
+    const backoff = k => 200 * Math.pow(2, k);           // base 200 ms, exponential (jitter averages out)
+    let cbOpen = o.cb && p >= 0.5;
+    const pEff = cbOpen ? 1 : p;                          // open breaker: every call fails fast
+    // calls reaching D per incoming request, layer by layer from the bottom
+    let q = pEff, callsD = 1;
+    const perLayer = [];
+    for (let l = 0; l < L; l++) {
+      let e = 0; for (let k = 0; k <= R; k++) e += Math.pow(q, k);
+      callsD *= e; perLayer.push(e);
+      q = Math.pow(q, R + 1);
+    }
+    const success = 1 - q;
+    const realD = cbOpen ? o.rate * 0.02 : o.rate * callsD;          // open breaker: only probes reach D
+    // worst-case time for a request that fails at every attempt (one layer view)
+    let failMs = 0; for (let k = 0; k <= R; k++) failMs += (cbOpen ? 1 : attemptMs) + (k < R ? backoff(k) : 0);
+    let failMsAll = failMs; for (let l = 1; l < L; l++) failMsAll = failMsAll * (R + 1) + (R > 0 ? 200 * (Math.pow(2, R) - 1) : 0);
+    if (cbOpen) failMsAll = 1;                            // BrokenCircuitException is not retried: fail fast
+    return { callsD, realD, success, failMs: failMsAll, perLayer, cbOpen };
+  }
+  const fmtMs = v => v >= 60000 ? (v / 60000).toFixed(1) + ' min' : v >= 1000 ? (v / 1000).toFixed(1) + ' s' : Math.round(v) + ' ms';
+  function renderSt() {
+    const o = { rate: +$('st-i').value, p: +$('st-p').value / 100, retries: +$('st-r').value, layers: +$('st-l').value, mode: $('st-m').value, timeout: +$('st-t').value, cb: $('st-cb').checked };
+    $('st-iv').textContent = o.rate + '/s'; $('st-pv').textContent = Math.round(o.p * 100) + '%'; $('st-rv').textContent = o.retries; $('st-lv').textContent = o.layers; $('st-tv').textContent = fmtMs(o.timeout);
+    const r = storm(o);
+    const names = ['Gateway', 'A', 'B', 'C'].slice(0, o.layers);
+    let calls = o.rate, html = '<div><small>users</small><b>' + o.rate + '/s</b></div>';
+    for (let l = o.layers - 1, idx = 0; l >= 0; l--, idx++) { calls = calls * r.perLayer[l]; html += '<span>→</span><div class="' + (idx === o.layers - 1 ? 'hot' : '') + '"><small>' + names[idx] + ' → ' + (idx === o.layers - 1 ? 'D' : names[idx + 1]) + '</small><b>' + Math.round(r.cbOpen && idx === o.layers - 1 ? r.realD : calls) + '/s</b></div>'; }
+    $('st-chain').innerHTML = html;
+    const amp = r.realD / o.rate;
+    $('st-kpis').innerHTML = [['Calls reaching D', Math.round(r.realD).toLocaleString() + '/s', amp > 3 ? 'bad' : amp > 1.3 ? 'meh' : 'good', amp.toFixed(1) + '× the user traffic'], ['User success rate', (r.success * 100).toFixed(r.success > 0.999 ? 2 : 1) + '%', r.success > 0.99 ? 'good' : r.success > 0.9 ? 'meh' : 'bad', o.retries ? 'thanks to retries' : 'no retries'], ['Time to fail a request', fmtMs(r.failMs), r.failMs > 10000 ? 'bad' : r.failMs > 2000 ? 'meh' : 'good', r.failMs > 30000 ? 'a 30 s total timeout would cut it' : 'all attempts + backoff'], ['Breaker', r.cbOpen ? 'OPEN' : o.cb ? 'closed' : 'none', r.cbOpen ? 'meh' : '', r.cbOpen ? 'failing fast, probing' : '']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('st-note').innerHTML = r.cbOpen ? 'The breaker is open: callers fail in about a millisecond and D receives only a trickle of probe requests, so it can recover. Users get a fast error or a fallback instead of waiting ' + fmtMs(storm(Object.assign({}, o, { cb: false })).failMs) + '.' :
+      o.layers > 1 && o.p >= 0.5 ? 'Retries at ' + o.layers + ' layers multiply: (' + (o.retries + 1) + ')^' + o.layers + ' = ' + Math.pow(o.retries + 1, o.layers) + ' attempts per user request at worst. D receives ' + amp.toFixed(0) + '× its normal load while it is already failing: a retry storm. Retry at one layer only and add a breaker.' :
+      o.p > 0 && o.p < 0.5 && o.retries ? 'For transient failures retries work well: ' + (o.p * 100).toFixed(0) + '% failures become ' + ((1 - r.success) * 100).toFixed(2) + '% at a cost of ' + ((amp - 1) * 100).toFixed(0) + '% extra load on D.' :
+      o.p >= 0.5 && o.mode === 'slow' ? 'A hanging dependency is the worst case: every attempt waits for the timeout, threads and connections pile up, and users wait ' + fmtMs(r.failMs) + ' for an error. Short attempt timeouts and a circuit breaker are essential.' :
+      'Adjust the failure rate, retries and layers to see how attempts multiply.';
+    return r;
+  }
+  ['st-i', 'st-p', 'st-r', 'st-l', 'st-t'].forEach(id => { $(id).oninput = renderSt; });
+  ['st-m', 'st-cb'].forEach(id => { $(id).onchange = renderSt; });
+  renderSt();
+
+  window.__httpSim = { sockets, storm };
+})();
+</script>
+</body>
+</html>

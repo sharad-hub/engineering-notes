@@ -1,0 +1,641 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kubernetes Deployments: Helm, Kustomize, GitOps, Canary</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0891b2; --c-soft: #cffafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #083344; } }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .opts { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 8px 0; font-size: .86rem; }
+  .opts label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+  .acts { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  .acts button { font-size: .82rem; }
+  .gs { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin: 10px 0; }
+  .gs .card { border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; background: var(--card); font-size: .86rem; }
+  .gs .card h3 { margin: 0 0 6px; font-size: .92rem; }
+  .gs .card table { width: 100%; font-size: .84rem; }
+  .gs .card td { padding: 2px 4px; border: 0; }
+  .gs .card td:last-child { font-family: Consolas, monospace; text-align: right; }
+  .diff { color: var(--bad); font-weight: 700; }
+  .badge { display: inline-block; border-radius: 99px; padding: 2px 10px; font-size: .8rem; font-weight: 700; margin: 2px 4px 2px 0; }
+  .badge.ok { background: var(--ok-soft); color: var(--ok); } .badge.bad { background: var(--bad-soft); color: var(--bad); } .badge.warn { background: var(--warn-soft); color: var(--warn); }
+  .log { max-height: 290px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--card); padding: 4px 0; font-size: .84rem; }
+  .log div { padding: 5px 12px; border-bottom: 1px solid var(--border); }
+  .log div:last-child { border-bottom: 0; }
+  .log .t { font-family: Consolas, monospace; color: var(--muted); margin-right: 8px; }
+  .log .lesson { display: block; margin-top: 2px; color: var(--muted); font-size: .8rem; }
+  .log .who-you { border-left: 3px solid var(--c); } .log .who-argo { border-left: 3px solid #f97316; } .log .who-hpa { border-left: 3px solid #a855f7; }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; }
+  .form label span { display: flex; justify-content: space-between; color: var(--muted); }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  td.pass { color: var(--ok); font-weight: 700; } td.fail { color: var(--bad); font-weight: 700; } td.inc { color: var(--warn); font-weight: 700; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } .gs { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#0891b2">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Kubernetes &amp; Docker topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🚀 Deployments: Helm, Kustomize, GitOps, canary</h1>
+    <p>Part 10 of the Kubernetes &amp; Docker series. How manifests get from a pull request into the cluster: Helm charts and values, Kustomize overlays, GitOps with Argo CD and Flux, repository layout and promotion, and automated canaries with Argo Rollouts / Flagger. With a GitOps reconciliation simulator (drift, self-heal, prune, rollbacks, HPA fights) and a canary-analysis simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#flow">1. From commit to running pods</a>
+    <a href="#helm">2. Helm</a>
+    <a href="#kustomize">3. Kustomize</a>
+    <a href="#versus">4. Helm vs Kustomize</a>
+    <a href="#gitops">5. GitOps: Argo CD &amp; Flux</a>
+    <a href="#layout">6. Repo layout &amp; promotion</a>
+    <a href="#gsim">7. GitOps simulator ▶</a>
+    <a href="#progressive">8. Progressive delivery</a>
+    <a href="#csim">9. Canary analysis simulator ▶</a>
+    <a href="#ordering">10. Secrets, migrations &amp; ordering</a>
+    <a href="#incidents">11. Real-world incidents</a>
+    <a href="#qa">12. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="flow">
+    <h2>1. From commit to running pods</h2>
+    <p class="lead">Split the pipeline in two. <b>CI</b> builds, tests, scans, signs and pushes an immutable image. <b>CD</b> changes the desired state (a tag in a manifest) and something applies it to the cluster. The question is <b>who applies it</b>: the pipeline (push) or an agent in the cluster (pull / GitOps).</p>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Push (pipeline runs <code>kubectl</code> / <code>helm upgrade</code>)</th><th>Pull (GitOps: Argo CD / Flux in the cluster)</th></tr>
+      <tr><td>Credentials</td><td>Pipeline needs cluster-admin-ish credentials and network access to the API server</td><td>Cluster pulls from Git; no inbound access or cluster credentials in CI</td></tr>
+      <tr><td>Drift</td><td>Manual <code>kubectl edit</code> stays until the next deploy</td><td>Detected continuously, optionally reverted (self-heal)</td></tr>
+      <tr><td>Audit / rollback</td><td>Pipeline logs; rollback = rerun an old pipeline or <code>helm rollback</code></td><td>Git history is the audit log; rollback = <code>git revert</code></td></tr>
+      <tr><td>Many clusters</td><td>Pipeline loops over clusters</td><td>Each cluster (or a hub) reconciles itself; ApplicationSets generate apps per cluster</td></tr>
+      <tr><td>Simplicity</td><td>Easy to start, one tool</td><td>Another system to run; feedback to the pipeline is asynchronous</td></tr>
+    </table></div>
+    <p>Strategies themselves (rolling, blue-green, canary, DB migrations, feature flags) are covered in the <a href="../04-azure-cloud/zero-downtime-deployments.html">zero-downtime deployments deep dive</a>, and pod-level rollout safety (probes, preStop) in <a href="pod-lifecycle.html">part 3</a>. This page is about the tooling.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="helm">
+    <h2>2. Helm</h2>
+    <p class="lead">Helm is a <b>package manager and template engine</b>: a chart is a set of Go-templated manifests plus default values; a <b>release</b> is an installed instance with a revision history stored as Secrets in the namespace.</p>
+    <div class="two">
+      <div>
+        <pre class="sh">orders-api/                # chart
+  Chart.yaml               # name, version (chart), appVersion
+  values.yaml              # defaults
+  values.schema.json       # validate values (catch typos!)
+  templates/
+    deployment.yaml
+    service.yaml
+    hpa.yaml
+    _helpers.tpl           # named templates: labels, names
+    NOTES.txt
+  charts/                  # dependencies (subcharts)</pre>
+        <pre class="yml"># templates/deployment.yaml (excerpt)
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}      # omit when HPA owns replicas
+  {{- end }}
+  template:
+    metadata:
+      annotations:
+        # roll pods when the config changes
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      containers:
+        - name: api
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          resources: {{- toYaml .Values.resources | nindent 12 }}</pre>
+      </div>
+      <div>
+        <h3>Values precedence (lowest → highest)</h3>
+        <ol>
+          <li>Chart's <code>values.yaml</code> (and subchart defaults)</li>
+          <li>Parent chart values for subcharts</li>
+          <li><code>-f values-prod.yaml</code> files, left to right</li>
+          <li><code>--set</code> / <code>--set-string</code> on the command line</li>
+        </ol>
+        <pre class="sh"># install or upgrade, wait for readiness, roll back on failure
+$ helm upgrade --install orders-api ./orders-api -n shop \
+    -f values.yaml -f values-prod.yaml --set image.tag=1.8.3 \
+    --atomic --wait --timeout 10m
+
+$ helm history orders-api -n shop
+$ helm rollback orders-api 41 -n shop      # back to revision 41
+$ helm template ./orders-api -f values-prod.yaml | kubeconform -strict
+$ helm diff upgrade orders-api ./orders-api -f values-prod.yaml   # plugin</pre>
+        <div class="callout warn"><b>Helm gotchas</b>: CRDs in <code>crds/</code> are installed once and <b>never upgraded</b>; a failed upgrade can leave a release <code>pending-upgrade</code> (fix with rollback); hooks (pre-upgrade jobs) run outside the normal resource tracking; secrets in values files end up in Git and in the release Secret; <code>--reuse-values</code> silently keeps old values. Pin chart versions and keep values small.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="kustomize">
+    <h2>3. Kustomize</h2>
+    <p class="lead">Kustomize is <b>template-free</b>: plain YAML bases plus overlays that patch them. Built into <code>kubectl apply -k</code>. Every file stays valid Kubernetes YAML, so diffs are easy to review.</p>
+    <div class="two">
+      <div>
+        <pre class="sh">orders-api/
+  base/
+    kustomization.yaml
+    deployment.yaml
+    service.yaml
+  overlays/
+    dev/kustomization.yaml
+    staging/kustomization.yaml
+    prod/
+      kustomization.yaml
+      replicas-resources.yaml   # patch
+      appsettings.json</pre>
+      </div>
+      <div>
+        <pre class="yml"># overlays/prod/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: shop
+resources: [ ../../base ]
+images:
+  - name: acrshop.azurecr.io/orders-api
+    newTag: 1.8.3              # CI bumps this line
+patches:
+  - path: replicas-resources.yaml
+configMapGenerator:
+  - name: orders-api-config
+    files: [ appsettings.json ]  # name gets a hash suffix
+labels:
+  - pairs: { env: prod }</pre>
+      </div>
+    </div>
+    <div class="callout info"><b>Interview favourite</b>: why does changing a ConfigMap not restart pods? Kubernetes doesn't roll a Deployment when a referenced ConfigMap changes. Kustomize's <code>configMapGenerator</code> appends a content hash to the name (<code>orders-api-config-7g2k9c</code>) and rewrites references, so a config change changes the pod template and triggers a rolling update, and the old ConfigMap remains for rollback. Helm's equivalent is the <code>checksum/config</code> annotation; operators use Reloader.</div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="versus">
+    <h2>4. Helm vs Kustomize</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Helm</th><th>Kustomize</th></tr>
+      <tr><td>Model</td><td>Templates + values</td><td>Base YAML + patches</td></tr>
+      <tr><td>Best for</td><td>Distributing software to others (third-party charts: ingress, cert-manager, Prometheus); many configurable knobs</td><td>Your own apps with a few environment differences</td></tr>
+      <tr><td>Release concept</td><td>Yes: revisions, history, rollback, hooks</td><td>No: just renders YAML</td></tr>
+      <tr><td>Readability</td><td>Templates can get hard to read (<code>nindent</code>, conditionals everywhere)</td><td>Plain YAML; patches can be hard to trace when many layers stack</td></tr>
+      <tr><td>Packaging</td><td>Versioned charts in OCI registries (ACR / ECR)</td><td>Git references to bases</td></tr>
+      <tr><td>With GitOps</td><td>Argo CD / Flux render charts (Argo with <code>helm template</code>, so no Helm release history; Flux helm-controller does real releases)</td><td>Native in both</td></tr>
+    </table></div>
+    <p><b>Common combination</b>: Helm for third-party software, a simple internal "app" chart or Kustomize bases for your services, and Kustomize overlays (or Helm values files) per environment. Kustomize can inflate Helm charts (<code>helmCharts:</code>), and Helm can post-render with Kustomize, but keep layering shallow.</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="gitops">
+    <h2>5. GitOps: Argo CD &amp; Flux</h2>
+    <p class="lead">GitOps principles (OpenGitOps): desired state is <b>declarative</b>, <b>versioned and immutable</b> in Git, <b>pulled automatically</b> by agents, and <b>continuously reconciled</b>. The cluster converges to Git; Git is the only way to change it.</p>
+    <div class="two">
+      <pre class="yml"># Argo CD Application
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: { name: orders-api-prod, namespace: argocd }
+spec:
+  project: shop
+  source:
+    repoURL: https://github.com/contoso/shop-config
+    path: apps/orders-api/overlays/prod
+    targetRevision: main
+  destination: { name: aks-prod-weu, namespace: shop }
+  syncPolicy:
+    automated:
+      prune: true        # delete what was removed from Git
+      selfHeal: true     # revert manual changes
+    syncOptions: [ CreateNamespace=false, ServerSideApply=true ]
+  ignoreDifferences:     # let the HPA own replicas
+    - group: apps
+      kind: Deployment
+      jsonPointers: [ /spec/replicas ]</pre>
+      <pre class="yml"># Flux: source + Kustomization
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata: { name: shop-config, namespace: flux-system }
+spec:
+  url: https://github.com/contoso/shop-config
+  ref: { branch: main }
+  interval: 1m
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata: { name: orders-api, namespace: flux-system }
+spec:
+  sourceRef: { kind: GitRepository, name: shop-config }
+  path: ./apps/orders-api/overlays/prod
+  interval: 10m          # also corrects drift
+  prune: true
+  wait: true             # health-check what it applied
+  dependsOn: [ { name: platform } ]</pre>
+    </div>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Argo CD</th><th>Flux</th></tr>
+      <tr><td>Shape</td><td>Application-centric server with a rich UI, SSO, RBAC per project</td><td>Set of controllers (source, kustomize, helm, notification, image automation); CLI-first, UI optional</td></tr>
+      <tr><td>Multi-cluster</td><td>Hub manages many clusters; ApplicationSets generate apps from cluster lists, Git directories, PRs</td><td>Usually one Flux per cluster (fleet repo); can target remote clusters</td></tr>
+      <tr><td>Helm</td><td>Renders with <code>helm template</code> (no release objects)</td><td>Real Helm releases through helm-controller (hooks, rollback, tests)</td></tr>
+      <tr><td>Ordering</td><td>Sync waves and hooks (PreSync, PostSync)</td><td><code>dependsOn</code> between Kustomizations / HelmReleases</td></tr>
+      <tr><td>Managed offerings</td><td>Available as managed / add-on offerings from several vendors</td><td>AKS GitOps extension (<code>microsoft.flux</code>), Azure Arc for any cluster</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="layout">
+    <h2>6. Repo layout &amp; promotion</h2>
+    <div class="two">
+      <div>
+        <pre class="sh">shop-config/                     # separate from app source repos
+  platform/                       # ingress, cert-manager, policies…
+    base/  overlays/{dev,prod}/
+  apps/
+    orders-api/
+      base/
+      overlays/
+        dev/kustomization.yaml    # newTag: 1.9.0-rc.2
+        staging/kustomization.yaml# newTag: 1.8.3
+        prod/kustomization.yaml   # newTag: 1.8.2
+  clusters/
+    aks-prod-weu/  eks-prod-euw1/ # which apps each cluster runs</pre>
+      </div>
+      <div>
+        <ul>
+          <li><b>Folders per environment, not branches</b>. Branch-per-env drifts (cherry-picks, merge conflicts), and you can't diff environments in one view.</li>
+          <li><b>Separate config repo</b> from app code: CI writes to it without triggering app builds, access can differ, and history shows only deploys.</li>
+          <li><b>Promotion = a PR</b> that copies a tag from staging to prod, reviewed and auto-merged when checks pass. Automate with Argo CD Image Updater, Flux image automation, or a CI step (<code>kustomize edit set image</code>).</li>
+          <li><b>Immutable tags</b> (or digests). <code>:latest</code> breaks GitOps: Git doesn't change, so nothing reconciles.</li>
+          <li><b>Policy in CI</b> on the rendered output: kubeconform, Kyverno / Conftest checks, <code>helm diff</code> / <code>argocd app diff</code> posted on the PR.</li>
+        </ul>
+      </div>
+    </div>
+    <pre class="yml"># CI (GitHub Actions excerpt): build, push, then promote to dev by PR
+- name: Build and push
+  run: |
+    docker build -t $REG/orders-api:${{ github.sha }} .
+    docker push $REG/orders-api:${{ github.sha }}
+- name: Bump dev overlay
+  run: |
+    git clone https://x-access-token:${{ secrets.CONFIG_TOKEN }}@github.com/contoso/shop-config
+    cd shop-config/apps/orders-api/overlays/dev
+    kustomize edit set image $REG/orders-api=$REG/orders-api:${{ github.sha }}
+    git commit -am "orders-api dev → ${{ github.sha }}" &amp;&amp; git push</pre>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="gsim">
+    <h2>7. GitOps simulator ▶</h2>
+    <p class="lead">An Argo CD Application for <code>orders-api</code> in prod. Change the sync settings, then do things the way people really do during a busy week: merge PRs, scale by hand during an incident, roll back with <code>kubectl</code>, delete a file, let an HPA scale. Each <b>⏱ 3 min</b> click runs one reconcile loop.</p>
+    <div class="opts" id="g-opts">
+      <label><input type="checkbox" data-k="auto" checked> Automated sync</label>
+      <label><input type="checkbox" data-k="heal"> Self-heal</label>
+      <label><input type="checkbox" data-k="prune"> Prune</label>
+      <label><input type="checkbox" data-k="ignore"> ignoreDifferences on /spec/replicas</label>
+    </div>
+    <div class="acts" id="g-acts">
+      <button class="btn" data-a="commit">Merge PR: new version</button>
+      <button class="btn" data-a="bad">Merge PR: broken version</button>
+      <button class="btn" data-a="revert">git revert last change</button>
+      <button class="btn sec" data-a="scale">kubectl scale --replicas=6</button>
+      <button class="btn sec" data-a="undo">kubectl rollout undo</button>
+      <button class="btn" data-a="rmcm">Delete legacy ConfigMap from Git</button>
+      <button class="btn sec" data-a="hpa">Enable HPA (wants 8 pods)</button>
+      <button class="btn sec" data-a="sync">Manual "Sync"</button>
+      <button class="btn ok" data-a="tick">⏱ 3 min</button>
+      <button class="btn sec" data-a="reset">Reset</button>
+    </div>
+    <div class="gs" id="g-state"></div>
+    <div class="log" id="g-log"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="progressive">
+    <h2>8. Progressive delivery: Argo Rollouts &amp; Flagger</h2>
+    <p class="lead">A plain Deployment can't do weighted canaries or automatic analysis. <b>Argo Rollouts</b> (a Rollout resource replacing the Deployment) and <b>Flagger</b> (wraps an existing Deployment) shift traffic in steps through the ingress / Gateway API / service mesh, query metrics at each step, and roll back automatically when the canary is worse.</p>
+    <div class="two">
+      <pre class="yml">apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata: { name: orders-api }
+spec:
+  replicas: 10
+  selector: { matchLabels: { app: orders-api } }
+  template: { ... }                # same as a Deployment pod template
+  strategy:
+    canary:
+      canaryService: orders-api-canary
+      stableService: orders-api-stable
+      trafficRouting:
+        plugins:
+          argoproj-labs/gatewayAPI: { httpRoute: orders-api, namespace: shop }
+      analysis:                     # background analysis from step 1
+        templates: [ { templateName: error-rate } ]
+        startingStep: 1
+      steps:
+        - setWeight: 5
+        - pause: { duration: 5m }
+        - setWeight: 25
+        - pause: { duration: 5m }
+        - setWeight: 50
+        - pause: { duration: 5m }   # then 100%</pre>
+      <pre class="yml">apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata: { name: error-rate }
+spec:
+  metrics:
+    - name: canary-error-rate
+      interval: 1m
+      failureLimit: 1               # 2nd failure aborts
+      inconclusiveLimit: 1
+      successCondition: result[0] &lt; 0.01
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring:9090
+          query: |
+            sum(rate(http_server_request_duration_seconds_count{
+                  service="orders-api-canary",http_response_status_code=~"5.."}[1m]))
+            / sum(rate(http_server_request_duration_seconds_count{
+                  service="orders-api-canary"}[1m]))
+# Better: compare canary with stable, add p99 latency,
+# and require a minimum request count per measurement.</pre>
+    </div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="csim">
+    <h2>9. Canary analysis simulator ▶</h2>
+    <p class="lead">Steps 5% → 25% → 50% → 100%, 5 minutes each, one analysis measurement per minute, abort on the second failure. Stable runs at 0.2% errors and 300 ms p99. Pick what's wrong with the new version and how the analysis judges it. Compare the damage with a plain rolling update that's caught by an alert after ~15 minutes.</p>
+    <div class="form">
+      <label>What's wrong with the new version <select id="cs-bug">
+        <option value="errors" selected>Throws on 6% of requests</option>
+        <option value="latency">p99 latency 900 ms</option>
+        <option value="load">Fails only under load (from 50% traffic)</option>
+        <option value="rare">One rare endpoint broken (+0.5% errors)</option>
+        <option value="none">Nothing: a good release</option>
+      </select></label>
+      <label><span>Traffic to the service <b id="cs-rv"></b></span><input type="range" id="cs-r" min="1" max="400" value="200"></label>
+      <label>Error check <select id="cs-mode">
+        <option value="abs" selected>Absolute: canary errors &lt; 1%</option>
+        <option value="rel">Relative: canary &lt; 2 × stable</option>
+      </select></label>
+      <label>Minimum requests per measurement <select id="cs-min">
+        <option value="0">None</option>
+        <option value="100" selected>100 (else inconclusive)</option>
+      </select></label>
+    </div>
+    <div class="kpis" id="cs-kpis"></div>
+    <div class="tablewrap"><table id="cs-table"></table></div>
+    <div class="callout info" id="cs-story"></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="ordering">
+    <h2>10. Secrets, migrations &amp; ordering</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Problem</th><th>GitOps answer</th></tr>
+      <tr><td>Secrets can't go in Git in plain text</td><td>External Secrets Operator / CSI driver referencing Key Vault or Secrets Manager (preferred: Git holds only references); Sealed Secrets or SOPS-encrypted files if you must keep values in Git. See <a href="secrets-management.html">part 5</a></td></tr>
+      <tr><td>Database migration must run before new pods</td><td>Argo CD <code>PreSync</code> hook Job (or sync wave -1), Flux <code>dependsOn</code>, Helm <code>pre-upgrade</code> hook; migrations must be backward compatible (expand / contract) because old pods still run during the rollout</td></tr>
+      <tr><td>CRDs and operators before their custom resources</td><td>Sync waves (<code>argocd.argoproj.io/sync-wave: "-5"</code>) or a separate platform Application / Kustomization that apps depend on</td></tr>
+      <tr><td>Namespace, quotas, RBAC before apps</td><td>Platform layer applied first; app teams can't create namespaces (AppProject restrictions)</td></tr>
+      <tr><td>Knowing the deploy finished</td><td>Health checks (Argo health status, Flux <code>wait</code>), notifications (Argo CD Notifications, Flux notification-controller) to chat and back to the PR / pipeline</td></tr>
+      <tr><td>Emergency change</td><td>Still through Git (fast-track PR), or pause auto-sync on that app explicitly, fix, then re-enable: never silent <code>kubectl edit</code> with self-heal on</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="incidents">
+    <h2>11. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>On-call rolled back with <code>kubectl rollout undo</code>; 3 minutes later the broken version was back</td><td>Argo CD self-heal restored the Git state</td><td>Roll back with <code>git revert</code> (fast-track), or disable auto-sync for the app first; put this in the runbook</td></tr>
+      <tr><td>Pods scaled 3 → 12 → 3 → 12 every few minutes</td><td>Manifest had <code>replicas: 3</code> and an HPA owned replicas too</td><td>Remove <code>replicas</code> from the manifest when an HPA exists, or ignoreDifferences on <code>/spec/replicas</code></td></tr>
+      <tr><td>Production namespace emptied</td><td>A refactor moved files; prune deleted everything not found at the new path</td><td>Review rendered diffs on PRs, <code>Prune=confirm</code> / prune protection annotations on critical resources, AppProject limits</td></tr>
+      <tr><td>Config change deployed, app kept old settings</td><td>ConfigMap updated in place; Deployment template unchanged so no rollout</td><td>configMapGenerator hash or checksum annotation; or Reloader</td></tr>
+      <tr><td>Helm release stuck in <code>pending-upgrade</code>, pipeline blocked</td><td>Pipeline killed mid-upgrade</td><td><code>helm rollback</code>, <code>--atomic</code> and timeouts, one deployer per release</td></tr>
+      <tr><td>Canary passed, then a full outage at 100%</td><td>Connection pool too small: failed only with full traffic; analysis passed at 5–25%</td><td>Analysis at every step including a 100% bake period, saturation metrics in analysis, load tests</td></tr>
+      <tr><td>Image tag <code>:latest</code>; "deployed" fix never reached prod</td><td>Git unchanged → no sync; nodes cached the old image</td><td>Immutable tags or digests; admission policy rejecting <code>:latest</code></td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="qa">
+    <h2>12. Interview Q&amp;A</h2>
+    <details><summary>Helm or Kustomize?</summary>Helm when you package software for others or need many configuration knobs and release semantics (history, rollback, hooks); it's the standard for third-party components. Kustomize for your own services where environments differ in a few fields: plain YAML, easy reviews, no templating. Many teams use both: Helm for platform components, Kustomize overlays (or a thin internal chart with values per environment) for apps, all rendered by Argo CD or Flux.</details>
+    <details><summary>What is GitOps, and why use it over a pipeline running kubectl?</summary>Git is the single source of truth for desired state; an agent in the cluster pulls and continuously reconciles. Benefits: no cluster credentials in CI, drift detection and correction, audit trail and rollback through Git history, easy multi-cluster, and disaster recovery by pointing a new cluster at the repo. Costs: another system to operate, asynchronous feedback, and you must discipline emergency changes.</details>
+    <details><summary>How do you roll back in a GitOps setup?</summary><code>git revert</code> the change (or move the image tag back) and let it sync, through a fast-track PR. <code>kubectl rollout undo</code> or <code>helm rollback</code> get overwritten by self-heal or the next sync. If seconds matter, pause auto-sync for the application, roll back in the cluster, then fix Git and re-enable. For progressive delivery, Argo Rollouts / Flagger abort automatically to the stable version.</details>
+    <details><summary>How do you promote between environments?</summary>Folders per environment in a config repo. CI builds once and updates the dev overlay with the immutable tag; promotion to staging and prod is a PR changing the tag (automated by Image Updater / Flux image automation / a pipeline step), gated by tests, approvals and policy checks. The same image digest moves through environments; only configuration differs.</details>
+    <details><summary>How does Argo CD handle HPA-managed replicas?</summary>If the manifest sets <code>replicas</code> and the HPA changes it, Argo sees drift and self-heal fights the HPA. Remove <code>replicas</code> from the manifest (set only on first creation), or add <code>ignoreDifferences</code> for <code>/spec/replicas</code> (with <code>RespectIgnoreDifferences=true</code> for sync).</details>
+    <details><summary>How would you set up automated canary releases?</summary>Argo Rollouts or Flagger with a traffic router (Gateway API, ingress or mesh) for precise weights. Steps like 5 / 25 / 50 / 100 with pauses; analysis per step querying Prometheus for canary error rate and latency, compared to stable, with a minimum request count; failure limits that abort automatically; a bake period at 100%. Add pre-promotion smoke tests and post-promotion analysis. Low-traffic services need longer steps or synthetic traffic.</details>
+    <details><summary>How do you manage hundreds of apps across many clusters?</summary>Argo CD ApplicationSets (generators from cluster list, Git directories, or matrix) or a Flux fleet repo with per-cluster Kustomizations; App-of-Apps for bootstrap; AppProjects to restrict which repos, namespaces and resource kinds each team can deploy; a platform layer applied first; standard chart or base for services; notifications to teams. Keep the hub highly available, or use a Flux instance per cluster for isolation.</details>
+    <details><summary>Where do secrets go in GitOps?</summary>Not in Git as plain text. Preferably Git holds references (ExternalSecret, SecretProviderClass) and the operator fetches values from Key Vault / Secrets Manager using workload identity. If values must be in Git, encrypt them with Sealed Secrets (cluster-held key) or SOPS (KMS / Key Vault key), with rotation and key backup planned.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 7. GitOps simulator ---------- */
+  const init = () => ({
+    t: 0, rev: 1, synced: 1, versions: ['1.8.2'], hpa: false, fights: 0,
+    git: { image: '1.8.2', replicas: 3, cm: true },
+    live: { image: '1.8.2', replicas: 3, cm: true },
+    log: []
+  });
+  let S = init(), O = { auto: true, heal: false, prune: false, ignore: false };
+  const say = (s, who, txt, lesson) => s.log.unshift({ t: s.t, who, txt, lesson });
+  function diffs(s, o) {
+    const d = [];
+    if (s.git.image !== s.live.image) d.push('image');
+    if (!o.ignore && s.git.replicas !== s.live.replicas) d.push('replicas');
+    if (!s.git.cm && s.live.cm) d.push('configmap: requires pruning');
+    return d;
+  }
+  function apply(s, o, why) {
+    const before = JSON.stringify(s.live), ch = [];
+    if (s.live.image !== s.git.image) { ch.push('image → ' + s.git.image); s.live.image = s.git.image; }
+    if (!o.ignore && s.live.replicas !== s.git.replicas) { ch.push('replicas ' + s.live.replicas + ' → ' + s.git.replicas); s.live.replicas = s.git.replicas; }
+    if (!s.git.cm && s.live.cm && o.prune) { ch.push('deleted ConfigMap (prune)'); s.live.cm = false; }
+    if (s.git.cm && !s.live.cm) { ch.push('created ConfigMap'); s.live.cm = true; }
+    s.synced = s.rev;
+    return { changed: JSON.stringify(s.live) !== before, ch, why };
+  }
+  const healthy = s => !s.live.image.includes('broken');
+  function act(s, a, o) {
+    const prev = s.versions[s.versions.length - 1];
+    switch (a) {
+      case 'commit': {
+        const p = prev.replace('-broken', '').split('.'); const v = p[0] + '.' + p[1] + '.' + (+p[2] + 1);
+        s.versions.push(v); s.git.image = v; s.rev++;
+        say(s, 'you', 'Merged PR: orders-api ' + v + ' (Git rev ' + s.rev + ')', o.auto ? 'Auto-sync will deploy it on the next reconcile.' : 'Auto-sync is off: Argo shows OutOfSync until someone clicks Sync.');
+        break;
+      }
+      case 'bad': {
+        const q = prev.replace('-broken', '').split('.'), v = q[0] + '.' + q[1] + '.' + (+q[2] + 1) + '-broken';
+        s.versions.push(v); s.git.image = v; s.rev++;
+        say(s, 'you', 'Merged PR: ' + v + ' (passes CI, crashes at startup with prod config)', 'Health will go Degraded after it syncs. Fix it the GitOps way: git revert.');
+        break;
+      }
+      case 'revert': {
+        if (s.versions.length < 2) { say(s, 'you', 'Nothing to revert.'); break; }
+        const gone = s.versions.pop(); s.git.image = s.versions[s.versions.length - 1]; s.rev++;
+        say(s, 'you', 'git revert: Git back to ' + s.git.image + ' (was ' + gone + ')', o.auto ? 'Correct rollback: Git changes, Argo deploys it, history shows what happened.' : 'Git is right again, but with auto-sync off the cluster changes only after a Sync.');
+        break;
+      }
+      case 'scale':
+        s.live.replicas = 6;
+        say(s, 'you', 'kubectl scale deployment orders-api --replicas=6 (incident: more capacity, now)',
+          o.ignore ? 'Replicas are ignored by Argo, so this sticks (but it\'s not in Git: next person won\'t know why there are 6).' : o.heal ? 'Self-heal is on: Argo will put it back to 3 on the next reconcile. Change Git instead.' : 'Cluster now drifts from Git (OutOfSync). It stays until the next sync, which silently sets 3 again.');
+        break;
+      case 'undo': {
+        const back = s.versions.length > 1 ? s.versions[s.versions.length - 2] : s.live.image;
+        s.live.image = back;
+        say(s, 'you', 'kubectl rollout undo: cluster back to ' + back + ' (Git still says ' + s.git.image + ')',
+          o.auto && o.heal ? 'Self-heal will re-deploy ' + s.git.image + ' within minutes. Roll back in Git.' : 'Works for now, but Git and cluster disagree; the next sync re-deploys ' + s.git.image + '.');
+        break;
+      }
+      case 'rmcm':
+        if (!s.git.cm) { say(s, 'you', 'ConfigMap already removed from Git.'); break; }
+        s.git.cm = false; s.rev++;
+        say(s, 'you', 'Deleted legacy ConfigMap manifest from Git (rev ' + s.rev + ')', o.prune ? 'Prune is on: Argo will delete it from the cluster.' : 'Prune is off: the ConfigMap stays in the cluster as an orphan; Argo reports "requires pruning".');
+        break;
+      case 'hpa':
+        s.hpa = !s.hpa;
+        say(s, 'you', s.hpa ? 'HPA enabled: traffic is high, it wants 8 replicas' : 'HPA disabled');
+        break;
+      case 'sync': {
+        const r = apply(s, o, 'manual');
+        say(s, 'argo', 'Manual sync: ' + (r.ch.length ? r.ch.join(', ') : 'nothing to change'),
+          !s.git.cm && s.live.cm ? 'ConfigMap not pruned: prune is off.' : null);
+        break;
+      }
+      case 'tick': tick(s, o); break;
+    }
+    return s;
+  }
+  function tick(s, o) {
+    s.t += 3;
+    if (s.hpa && s.live.replicas !== 8) { const from = s.live.replicas; s.live.replicas = 8; say(s, 'hpa', 'HPA scaled ' + from + ' → 8 replicas (CPU 85%)'); }
+    if (!o.auto) {
+      const d = diffs(s, o);
+      say(s, 'argo', 'Reconcile: ' + (d.length ? 'OutOfSync (' + d.join(', ') + '). Auto-sync off, waiting for a manual Sync' : 'Synced'));
+      return;
+    }
+    const d = diffs(s, o);
+    let r = null, why = null;
+    if (s.synced !== s.rev) { r = apply(s, o, 'new Git revision'); why = 'new Git revision ' + s.rev; }
+    else if (o.heal && d.length && !(d.length === 1 && d[0].startsWith('configmap') && !o.prune)) { r = apply(s, o, 'self-heal'); why = 'self-heal (drift: ' + d.join(', ') + ')'; }
+    if (r && r.ch.length) {
+      let lesson = null;
+      if (s.hpa && r.ch.some(c => c.startsWith('replicas'))) { s.fights++; lesson = 'Argo and the HPA are fighting over replicas (' + s.fights + ' times so far): pods churn, capacity drops at peak. Use ignoreDifferences or drop replicas from the manifest.'; }
+      say(s, 'argo', 'Auto-sync (' + why + '): ' + r.ch.join(', '), lesson);
+    } else {
+      const left = diffs(s, o);
+      say(s, 'argo', 'Reconcile: ' + (left.length ? 'OutOfSync (' + left.join(', ') + ')' + (o.heal ? '' : ', self-heal off, left as is') : 'Synced, nothing to do'));
+    }
+    if (!healthy(s)) say(s, 'argo', 'Health: Degraded (pods in CrashLoopBackOff on ' + s.live.image + ')', 'Revert in Git. Argo Rollouts with analysis would have stopped this at 5% traffic.');
+  }
+  function renderG() {
+    const d = diffs(S, O), syncSt = d.length || S.synced !== S.rev ? 'OutOfSync' : 'Synced';
+    const row = (k, g, l, mark) => '<tr><td>' + k + '</td><td' + (mark ? ' class="diff"' : '') + '>' + l + '</td></tr>';
+    const gitRow = (k, v) => '<tr><td>' + k + '</td><td>' + v + '</td></tr>';
+    $('g-state').innerHTML =
+      '<div class="card"><h3>📁 Git (desired) · rev ' + S.rev + '</h3><table>' + gitRow('image', S.git.image) + gitRow('replicas', S.git.replicas) + gitRow('legacy ConfigMap', S.git.cm ? 'present' : 'deleted') + '</table></div>' +
+      '<div class="card"><h3>☸️ Cluster (live) · t = ' + S.t + ' min</h3><table>' +
+        row('image', S.git.image, S.live.image, S.live.image !== S.git.image) +
+        row('replicas', S.git.replicas, S.live.replicas + (S.hpa ? ' (HPA)' : ''), S.live.replicas !== S.git.replicas && !O.ignore) +
+        row('legacy ConfigMap', '', S.live.cm ? 'present' : 'deleted', S.live.cm !== S.git.cm) + '</table></div>' +
+      '<div class="card"><h3>🐙 Argo CD status</h3>' +
+        '<span class="badge ' + (syncSt === 'Synced' ? 'ok' : 'warn') + '">' + syncSt + '</span>' +
+        '<span class="badge ' + (healthy(S) ? 'ok' : 'bad') + '">' + (healthy(S) ? 'Healthy' : 'Degraded') + '</span>' +
+        (S.fights ? '<span class="badge bad">HPA fights: ' + S.fights + '</span>' : '') +
+        '<p class="simnote">Auto-sync ' + (O.auto ? 'on' : 'off') + ' · self-heal ' + (O.heal ? 'on' : 'off') + ' · prune ' + (O.prune ? 'on' : 'off') + (O.ignore ? ' · replicas ignored' : '') + '</p></div>';
+    const icon = { you: '🧑‍💻', argo: '🐙', hpa: '📈' };
+    $('g-log').innerHTML = S.log.length ? S.log.map(e => '<div class="who-' + e.who + '"><span class="t">t=' + e.t + 'm</span>' + icon[e.who] + ' ' + e.txt + (e.lesson ? '<span class="lesson">💡 ' + e.lesson + '</span>' : '') + '</div>').join('') : '<div>Try: turn on self-heal, click "kubectl rollout undo", then "⏱ 3 min".</div>';
+  }
+  document.querySelectorAll('#g-opts input').forEach(i => i.onchange = () => { O[i.dataset.k] = i.checked; renderG(); });
+  document.querySelectorAll('#g-acts button').forEach(b => b.onclick = () => { if (b.dataset.a === 'reset') S = init(); else act(S, b.dataset.a, O); renderG(); });
+  renderG();
+  function runScript(opts, actions) { const s = init(); actions.forEach(a => act(s, a, opts)); return s; }
+
+  /* ---------- 9. Canary analysis ---------- */
+  const STEPS = [5, 25, 50, 100], PAUSE = 5, SE = 0.2, SP99 = 300;
+  const BUG = {
+    none: () => ({ err: SE, p99: SP99 }),
+    errors: () => ({ err: 6, p99: SP99 }),
+    latency: () => ({ err: SE, p99: 900 }),
+    load: w => ({ err: w >= 50 ? 8 : SE, p99: w >= 50 ? 1200 : SP99 }),
+    rare: () => ({ err: SE + 0.5, p99: SP99 })
+  };
+  function canary(o) {
+    const { bug, rps, mode, minReq } = o, rows = [];
+    let fails = 0, bad = 0, outcome = 'promoted', minute = 0;
+    outer:
+    for (const w of STEPS) {
+      for (let m = 1; m <= PAUSE; m++) {
+        minute++;
+        const c = BUG[bug](w), req = Math.round(rps * 60 * w / 100);
+        const errors = Math.round(req * c.err / 100), measured = req ? errors / req * 100 : 0;
+        const slow = c.p99 > 500;
+        bad += Math.max(0, req * (c.err - SE) / 100) + (slow ? req * 0.01 : 0);  // excess errors + requests beyond 1 s
+        let verdict;
+        if (minReq && req < minReq) verdict = 'inconclusive';
+        else if ((mode === 'abs' ? measured >= 1 : measured > 2 * SE) || slow) verdict = 'fail';
+        else verdict = 'pass';
+        rows.push({ minute, w, req, errors, measured, p99: c.p99, verdict });
+        if (verdict === 'fail' && ++fails > 1) { outcome = 'aborted'; break outer; }
+        if (verdict === 'inconclusive') { outcome = 'paused'; break outer; }
+      }
+    }
+    const c100 = BUG[bug](100), excess = Math.max(0, c100.err - SE) / 100 + (c100.p99 > 500 ? 0.01 : 0);
+    const visible = c100.err >= 1 || c100.p99 > 1000;            // would a symptom alert (part 7) fire?
+    const rollMin = visible ? 15 : 240;                           // alert + rollback, or found by customers hours later
+    const rolling = Math.round(rps * 60 * rollMin * excess);
+    const shipped = outcome === 'promoted' && bug !== 'none';
+    if (shipped) bad += rps * 60 * (visible ? 15 : 240) * excess;  // after promotion, same as rolling
+    return { rows, outcome, minutes: minute, bad: Math.round(bad), rolling, shipped, rollMin };
+  }
+  const STORY = {
+    errors: 'A loud bug: any reasonable analysis catches it at 5% traffic within two measurements. A rolling update would serve the bug to everyone until an alert fires.',
+    latency: 'Latency regressions are invisible to error-rate-only analysis. Include p99 (or a latency SLI) in the AnalysisTemplate, as this one does.',
+    load: 'Passes at 5% and 25%, fails at 50%: problems that depend on load (connection pools, locks, caches) only show at higher weights. Keep analysing at every step, including a bake period at 100%.',
+    rare: 'A broken rare endpoint adds only 0.5% errors. An absolute 1% threshold lets it through; comparing canary with stable (2× baseline) catches it. Per-route metrics are better still.',
+    none: 'A good release is promoted in 20 minutes. Note how much time canaries add: worth it for risky services, maybe not for every internal tool.'
+  };
+  function renderC() {
+    const o = { bug: $('cs-bug').value, rps: +$('cs-r').value, mode: $('cs-mode').value, minReq: +$('cs-min').value };
+    $('cs-rv').textContent = o.rps + ' req/s';
+    const r = canary(o);
+    const out = r.outcome === 'aborted' ? ['Aborted at minute ' + r.minutes, 'good'] : r.outcome === 'paused' ? ['Paused: inconclusive', 'meh'] : r.shipped ? ['Promoted WITH the bug', 'bad'] : ['Promoted', 'good'];
+    $('cs-kpis').innerHTML = [
+      ['Outcome', out[0], out[1]],
+      ['Bad requests (canary)', r.bad.toLocaleString(), r.bad === 0 ? 'good' : r.shipped ? 'bad' : 'meh'],
+      ['Bad requests (rolling update)', r.rolling.toLocaleString(), r.rolling ? 'bad' : 'good'],
+      ['Rollout time', r.outcome === 'promoted' ? r.minutes + ' min' : '—', 'good']
+    ].map(([l, v, c]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+    $('cs-table').innerHTML = '<tr><th>Minute</th><th>Canary weight</th><th>Requests</th><th>Errors</th><th>Error rate</th><th>p99</th><th>Analysis</th></tr>' +
+      r.rows.map(x => '<tr><td>' + x.minute + '</td><td>' + x.w + '%</td><td>' + x.req.toLocaleString() + '</td><td>' + x.errors + '</td><td>' + x.measured.toFixed(2) + '%</td><td>' + x.p99 + ' ms</td><td class="' + (x.verdict === 'pass' ? 'pass">✓ pass' : x.verdict === 'fail' ? 'fail">✗ fail' : 'inc">? too few requests') + '</td></tr>').join('');
+    let story = STORY[o.bug];
+    if (r.outcome === 'paused') story = 'Only ' + r.rows[r.rows.length - 1].req + ' requests reached the canary in a minute: not enough to judge, so the analysis is inconclusive and the rollout waits for a human. Low-traffic services need longer steps, a larger first step, or synthetic traffic. Without the minimum, the analysis may pass on almost no data.';
+    else if (r.shipped) story += ' Here the bug was promoted to 100%: ' + (r.rollMin >= 240 ? 'no symptom alert fires either, so it is found by customers hours later.' : 'the alert catches it later, like a rolling update.');
+    $('cs-story').innerHTML = story;
+    return r;
+  }
+  ['cs-bug', 'cs-r', 'cs-mode', 'cs-min'].forEach(id => { $(id).oninput = renderC; $(id).onchange = renderC; });
+  renderC();
+
+  window.__deploySim = { act, runScript, diffs, canary, init };
+})();
+</script>
+</body>
+</html>

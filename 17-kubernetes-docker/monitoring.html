@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kubernetes Monitoring &amp; Logging</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #ea580c; --c-soft: #ffedd5; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #431407; } }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .pol { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 6px; margin: 10px 0; }
+  .pol label { display: grid; grid-template-columns: 1fr 92px; gap: 8px; align-items: center; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; background: var(--card); font-size: .85rem; }
+  .pol label small { display: block; color: var(--muted); font-size: .74rem; }
+  .pol select { font-size: .8rem; padding: 2px 4px; }
+  .pol label.page { border-left: 4px solid var(--bad); } .pol label.ticket { border-left: 4px solid var(--warn); } .pol label.off { opacity: .65; }
+  .vd { font-weight: 700; white-space: nowrap; }
+  .vd.ok { color: var(--ok); } .vd.bad { color: var(--bad); } .vd.meh { color: var(--warn); }
+  tr.sel td { background: var(--c-soft); }
+  #mon-table tr[data-s] { cursor: pointer; }
+  .lane-svg { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .res-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+  .res-grid .card { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--card); }
+  .res-grid label { display: flex; justify-content: space-between; gap: 8px; font-size: .85rem; margin: 4px 0; }
+  .res-grid label input[type=range] { width: 55%; }
+  .mrow { display: grid; grid-template-columns: 190px 1fr 70px; gap: 8px; align-items: center; font-size: .82rem; margin: 3px 0; }
+  .mrow .bar { height: 14px; background: var(--bg); border-radius: 4px; position: relative; overflow: hidden; border: 1px solid var(--border); }
+  .mrow .bar i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--c); opacity: .75; }
+  .mrow .bar i.warn { background: var(--warn); } .mrow .bar i.bad { background: var(--bad); }
+  .mrow b { font-family: Consolas, monospace; text-align: right; }
+  @media (max-width: 860px) { .kpis, .res-grid { grid-template-columns: 1fr 1fr; } .mrow { grid-template-columns: 130px 1fr 60px; } }
+</style>
+</head>
+<body style="--accent:#ea580c">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Kubernetes &amp; Docker topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>📈 Kubernetes monitoring &amp; logging</h1>
+    <p>Part 7 of the Kubernetes &amp; Docker series. What to watch in a cluster and where the numbers come from: cAdvisor, kube-state-metrics and node-exporter, Prometheus and Grafana (self-hosted or managed on AKS / EKS), Container Insights and CloudWatch, the CPU-throttling and memory-working-set traps, log pipelines, and an alert-policy simulator showing which Kubernetes alerts should wake someone up</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#layers">1. What to monitor</a>
+    <a href="#sources">2. Where metrics come from</a>
+    <a href="#stack">3. Prometheus &amp; Grafana stack</a>
+    <a href="#managed">4. Managed options: AKS vs EKS</a>
+    <a href="#resources">5. CPU &amp; memory metrics that lie ▶</a>
+    <a href="#promql">6. PromQL you should know</a>
+    <a href="#logs">7. Logs: pipeline, queries, cost</a>
+    <a href="#alerts">8. Alert policy simulator ▶</a>
+    <a href="#debug">9. Debugging from the terminal</a>
+    <a href="#incidents">10. Real-world incidents</a>
+    <a href="#qa">11. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="layers">
+    <h2>1. What to monitor</h2>
+    <p class="lead">Monitor in layers, and alert on the <b>top</b> one. Users feel symptoms (errors, latency), not causes (CPU at 85%). Lower layers are for diagnosis and capacity planning. Signals, RED/USE and SLOs in general are covered in the <a href="../05-microservices/observability.html">observability deep dive</a>; this page is about what Kubernetes adds.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Layer</th><th>Key signals</th><th>Source</th><th>Typical question</th></tr>
+      <tr><td><b>User / service</b></td><td>Request rate, error rate, latency (RED), SLO burn</td><td>App metrics (OpenTelemetry / Prometheus client), ingress controller, App Insights / X-Ray</td><td>Are users affected right now?</td></tr>
+      <tr><td><b>Workload</b></td><td>Ready vs desired replicas, restarts, OOMKilled, CrashLoopBackOff, CPU throttling, memory working set vs limit, HPA current vs max</td><td>kube-state-metrics, cAdvisor (kubelet)</td><td>Is the deployment healthy, and is it sized right?</td></tr>
+      <tr><td><b>Node</b></td><td>CPU / memory / disk / inode use, pressure conditions, NotReady, network errors, allocatable vs requested</td><td>node-exporter, kubelet, cloud VM metrics</td><td>Is a node sick, full or about to evict pods?</td></tr>
+      <tr><td><b>Cluster / control plane</b></td><td>API server latency and 5xx, etcd size, scheduler pending pods, cluster autoscaler events, certificate expiry</td><td>API server <code>/metrics</code>, control plane logs (managed in AKS / EKS)</td><td>Can the cluster still schedule and serve <code>kubectl</code>?</td></tr>
+      <tr><td><b>Platform add-ons</b></td><td>Ingress 5xx and latency, CoreDNS errors and latency, CSI / secrets driver errors, cert-manager renewals</td><td>Add-on metrics endpoints</td><td>Is a shared component failing every app at once?</td></tr>
+      <tr><td><b>Cost</b></td><td>Requested vs used CPU / memory per namespace, idle nodes</td><td>Kubecost / OpenCost, AKS cost analysis, AWS split cost allocation</td><td>Who's paying for empty requests?</td></tr>
+    </table></div>
+    <div class="callout warn"><b>Kubernetes Events are a signal too</b>: <code>FailedScheduling</code>, <code>BackOff</code>, <code>Unhealthy</code> (probe failures), <code>Evicted</code>, <code>FailedMount</code>. They expire after about 1 hour, so ship them somewhere (Container Insights <code>KubeEvents</code>, an event exporter, or the CloudWatch agent), or you'll find nothing during the post-incident review.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="sources">
+    <h2>2. Where metrics come from</h2>
+    <p class="lead">Three exporters produce almost every cluster dashboard. Knowing which one owns which metric is a common senior-level question, because it explains gaps (e.g. "no restart alert because kube-state-metrics wasn't installed").</p>
+    <div class="tablewrap"><table>
+      <tr><th>Component</th><th>Runs as</th><th>Measures</th><th>Example metrics</th></tr>
+      <tr><td><b>cAdvisor</b> (inside the kubelet)</td><td>Part of every node's kubelet, scraped at <code>/metrics/cadvisor</code></td><td>Actual container resource <b>usage</b> from cgroups</td><td><code>container_cpu_usage_seconds_total</code>, <code>container_memory_working_set_bytes</code>, <code>container_cpu_cfs_throttled_periods_total</code>, <code>container_network_receive_bytes_total</code></td></tr>
+      <tr><td><b>kube-state-metrics</b></td><td>One Deployment</td><td>Desired and current <b>state</b> of Kubernetes objects from the API server (no usage)</td><td><code>kube_pod_container_status_restarts_total</code>, <code>kube_pod_container_status_last_terminated_reason</code>, <code>kube_deployment_status_replicas_available</code>, <code>kube_pod_container_resource_requests</code>, <code>kube_horizontalpodautoscaler_status_current_replicas</code></td></tr>
+      <tr><td><b>node-exporter</b></td><td>DaemonSet (host network / host PID)</td><td>The node's OS: CPU, memory, disk, filesystem, network</td><td><code>node_filesystem_avail_bytes</code>, <code>node_memory_MemAvailable_bytes</code>, <code>node_pressure_cpu_waiting_seconds_total</code></td></tr>
+      <tr><td><b>kubelet / API server</b></td><td>Built in</td><td>Volume stats, pod start latency; API request latency and errors</td><td><code>kubelet_volume_stats_available_bytes</code>, <code>apiserver_request_duration_seconds</code></td></tr>
+      <tr><td><b>metrics-server</b></td><td>Deployment (installed on AKS / EKS by default or as an add-on)</td><td>Short-lived CPU / memory snapshot for <code>kubectl top</code> and <b>HPA</b>. Not a monitoring system: no history</td><td>Metrics API <code>metrics.k8s.io</code></td></tr>
+      <tr><td><b>Your app</b></td><td>Your pods</td><td>Business and RED metrics</td><td><code>http_server_request_duration_seconds</code> (OpenTelemetry), queue depth, orders/s</td></tr>
+    </table></div>
+    <div class="callout info"><b>Join usage with state.</b> Most useful queries combine the two: cAdvisor usage ÷ kube-state-metrics limits gives "memory as % of limit"; restarts joined with the last-terminated reason tells OOMKilled from application crashes.</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="stack">
+    <h2>3. Prometheus &amp; Grafana stack</h2>
+    <p class="lead">The usual self-hosted setup is <b>kube-prometheus-stack</b> (Helm): Prometheus Operator, Prometheus, Alertmanager, Grafana, kube-state-metrics, node-exporter and a set of standard alert rules and dashboards. Apps opt in with a ServiceMonitor or PodMonitor.</p>
+    <div class="two">
+      <div>
+        <pre class="yml"># Tell Prometheus to scrape the orders API
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: orders-api
+  namespace: shop
+  labels: { release: kube-prometheus-stack }   # must match the Prometheus selector
+spec:
+  selector:
+    matchLabels: { app: orders-api }
+  endpoints:
+    - port: metrics          # named port on the Service
+      path: /metrics
+      interval: 30s
+      metricRelabelings:     # drop what you don't need before it costs money
+        - sourceLabels: [__name__]
+          regex: 'aspnetcore_.*_bucket'
+          action: drop</pre>
+      </div>
+      <div>
+        <pre class="yml"># Alert rule, evaluated by Prometheus, routed by Alertmanager
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata: { name: orders-api, namespace: shop }
+spec:
+  groups:
+    - name: orders-api
+      rules:
+        - alert: OrdersApiHighErrorRate
+          expr: |
+            sum(rate(http_server_request_duration_seconds_count{job="orders-api",http_response_status_code=~"5.."}[5m]))
+              / sum(rate(http_server_request_duration_seconds_count{job="orders-api"}[5m])) &gt; 0.02
+          for: 5m
+          labels: { severity: page, team: orders }
+          annotations:
+            summary: "orders-api 5xx above 2%"
+            runbook_url: https://wiki/runbooks/orders-api-errors</pre>
+      </div>
+    </div>
+    <div class="tablewrap"><table>
+      <tr><th>Concern</th><th>What goes wrong</th><th>What to do</th></tr>
+      <tr><td><b>Retention &amp; HA</b></td><td>A single Prometheus keeps local data for ~15 days and is a single point of failure</td><td>Run 2 replicas, and remote-write to long-term storage: Thanos, Mimir, Azure Monitor workspace or Amazon Managed Service for Prometheus</td></tr>
+      <tr><td><b>Cardinality</b></td><td>A label like <code>user_id</code> or full URL path creates millions of series → Prometheus OOM, huge bills</td><td>Bounded labels only, <code>metricRelabelings</code> to drop, recording rules to pre-aggregate. Details in the <a href="../05-microservices/observability.html">observability page</a></td></tr>
+      <tr><td><b>Monitoring the monitor</b></td><td>Prometheus in the cluster dies with the cluster, so the alert never arrives</td><td>Always-firing <b>Watchdog</b> alert sent to a dead-man's switch (e.g. healthchecks, PagerDuty heartbeat), or an external synthetic check</td></tr>
+      <tr><td><b>Alert routing</b></td><td>Every alert goes to one channel, nobody reads it</td><td>Alertmanager routes on labels (<code>team</code>, <code>severity</code>), groups related alerts, inhibits children (node down suppresses its pod alerts), and silences during maintenance</td></tr>
+      <tr><td><b>Dashboards</b></td><td>Dozens of copied dashboards, none trusted</td><td>A small set: cluster capacity (USE), per-namespace workload health, per-service RED, managed as code (Grafana provisioning / Terraform)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="managed">
+    <h2>4. Managed options: AKS vs EKS</h2>
+    <p class="lead">Both clouds now offer the same shape: <b>managed Prometheus</b> for metrics, <b>managed Grafana</b> for dashboards, and a cloud-native agent for logs and inventory. You keep PromQL and the community dashboards but stop operating Prometheus storage.</p>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>AKS (Azure)</th><th>EKS (AWS)</th></tr>
+      <tr><td>Metrics</td><td><b>Azure Monitor managed service for Prometheus</b>: <code>ama-metrics</code> agent scrapes, stores in an Azure Monitor workspace; supports PodMonitor / ServiceMonitor CRDs (<code>azmonitoring.coreos.com</code>)</td><td><b>Amazon Managed Service for Prometheus (AMP)</b>: agentless managed scraper, or ADOT / Prometheus agent with remote-write</td></tr>
+      <tr><td>Dashboards</td><td>Azure Managed Grafana (pre-built Kubernetes dashboards)</td><td>Amazon Managed Grafana</td></tr>
+      <tr><td>Logs &amp; inventory</td><td><b>Container Insights</b> (Azure Monitor Agent): <code>ContainerLogV2</code>, <code>KubePodInventory</code>, <code>KubeEvents</code>, <code>KubeNodeInventory</code> in Log Analytics</td><td><b>CloudWatch Container Insights</b> (with enhanced observability) via the <code>amazon-cloudwatch-observability</code> add-on: CloudWatch agent + Fluent Bit</td></tr>
+      <tr><td>Control plane logs</td><td>Diagnostic settings: <code>kube-apiserver</code>, <code>kube-audit-admin</code>, <code>cluster-autoscaler</code>, <code>guard</code> → Log Analytics</td><td>Control plane logging: <code>api</code>, <code>audit</code>, <code>authenticator</code>, <code>controllerManager</code>, <code>scheduler</code> → CloudWatch Logs</td></tr>
+      <tr><td>Alerts</td><td>Prometheus rule groups in Azure Monitor (recommended rules one click), log search alerts, action groups</td><td>AMP rules + Alertmanager, CloudWatch alarms, SNS</td></tr>
+      <tr><td>Tracing / APM</td><td>Application Insights (OpenTelemetry distro)</td><td>X-Ray / CloudWatch Application Signals (OpenTelemetry)</td></tr>
+      <tr><td>Cost levers</td><td>Basic Logs plan for <code>ContainerLogV2</code>, data collection rules to filter namespaces, ingestion caps</td><td>Log group retention, filter in Fluent Bit, Infrequent Access log class</td></tr>
+    </table></div>
+    <pre class="sh"># AKS: managed Prometheus + Grafana + Container Insights
+$ az aks update -g rg-shop -n aks-shop --enable-azure-monitor-metrics \
+    --azure-monitor-workspace-resource-id $AMW_ID --grafana-resource-id $GRAFANA_ID
+$ az aks enable-addons -g rg-shop -n aks-shop -a monitoring --workspace-resource-id $LAW_ID
+
+# EKS: CloudWatch Container Insights add-on + control plane logs
+$ aws eks create-addon --cluster-name eks-shop --addon-name amazon-cloudwatch-observability
+$ aws eks update-cluster-config --name eks-shop \
+    --logging '{"clusterLogging":[{"types":["api","audit","authenticator"],"enabled":true}]}'</pre>
+    <div class="callout info"><b>Self-hosted vs managed</b>: managed removes storage, HA, upgrades and retention work and integrates with cloud identity; you pay per sample ingested and per GB of logs, so cardinality and log volume become cost problems instead of capacity problems. Self-hosted gives full control and can be cheaper at very large scale, but someone has to own it. Many teams use managed for the platform and keep OpenTelemetry in apps so they can switch backends.</div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="resources">
+    <h2>5. CPU &amp; memory metrics that lie ▶</h2>
+    <p class="lead">Two classic traps. <b>CPU</b>: the average can sit well below the limit while the container is <b>throttled</b>, because the CFS quota is enforced in 100 ms periods and bursts hit the limit. <b>Memory</b>: <code>container_memory_usage_bytes</code> includes page cache the kernel can reclaim; the OOM killer and kubelet eviction care about the <b>working set</b> and RSS. Move the sliders.</p>
+    <div class="res-grid">
+      <div class="card">
+        <h3>CPU: average vs throttling</h3>
+        <label>Average usage <span><input type="range" id="c-u" min="100" max="1500" step="50" value="500"> <b id="c-uv"></b></span></label>
+        <label>Burstiness <span><input type="range" id="c-b" min="0" max="100" step="5" value="70"> <b id="c-bv"></b></span></label>
+        <label>CPU limit <span><input type="range" id="c-l" min="0" max="2000" step="100" value="1000"> <b id="c-lv"></b></span></label>
+        <svg id="c-svg" class="lane-svg" viewBox="0 0 420 150"></svg>
+        <div id="c-out"></div>
+      </div>
+      <div class="card">
+        <h3>Memory: usage vs working set vs RSS</h3>
+        <label>App memory (RSS: heap, stacks) <span><input type="range" id="m-r" min="100" max="1100" step="20" value="520"> <b id="m-rv"></b></span></label>
+        <label>Page cache (files read / written) <span><input type="range" id="m-c" min="0" max="1000" step="20" value="400"> <b id="m-cv"></b></span></label>
+        <label>Active share of cache <span><input type="range" id="m-a" min="0" max="100" step="5" value="30"> <b id="m-av"></b></span></label>
+        <label>Memory limit <span><input type="range" id="m-l" min="256" max="2048" step="64" value="1024"> <b id="m-lv"></b></span></label>
+        <div id="m-out"></div>
+      </div>
+    </div>
+    <div class="two">
+      <div class="callout info"><b>CPU in practice</b>: alert on throttling ratio (<code>throttled_periods / periods</code> &gt; 25%) for latency-sensitive services, not on average CPU. Many teams set CPU <b>requests</b> but no CPU <b>limit</b> for such services (CPU is compressible: they share spare capacity by weight), and keep limits on memory. Set .NET <code>DOTNET_GCHeapAffinitizeMask</code> / thread pool settings aware of the request, not the node size.</div>
+      <div class="callout warn"><b>Memory in practice</b>: dashboard and alert on <code>container_memory_working_set_bytes</code> ÷ limit (what <code>kubectl top</code> shows). <code>usage_bytes</code> at 100% is often fine (cache). The <b>OOMKilled</b> exit code 137 appears in <code>kube_pod_container_status_last_terminated_reason</code>. For .NET, set <code>GCHeapHardLimitPercent</code> or rely on container-aware defaults (75% of the limit) so GC runs before the cgroup kills you.</div>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="promql">
+    <h2>6. PromQL you should know</h2>
+    <p class="lead">Interviewers often ask you to "write the query". These cover most cluster dashboards and alerts.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Question</th><th>PromQL</th></tr>
+      <tr><td>CPU used per pod (cores)</td><td><code>sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{container!=""}[5m]))</code></td></tr>
+      <tr><td>CPU throttling ratio</td><td><code>sum by (pod) (rate(container_cpu_cfs_throttled_periods_total[5m])) / sum by (pod) (rate(container_cpu_cfs_periods_total[5m]))</code></td></tr>
+      <tr><td>Memory as % of limit</td><td><code>sum by (pod, container) (container_memory_working_set_bytes{container!=""}) / sum by (pod, container) (kube_pod_container_resource_limits{resource="memory"})</code></td></tr>
+      <tr><td>Containers OOMKilled recently</td><td><code>increase(kube_pod_container_status_restarts_total[15m]) &gt; 0 and on (namespace, pod, container) kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} == 1</code></td></tr>
+      <tr><td>Pods crash looping</td><td><code>max_over_time(kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"}[5m]) &gt;= 1</code></td></tr>
+      <tr><td>Deployments missing replicas</td><td><code>kube_deployment_spec_replicas != kube_deployment_status_replicas_available</code></td></tr>
+      <tr><td>HPA pinned at max</td><td><code>kube_horizontalpodautoscaler_status_current_replicas == kube_horizontalpodautoscaler_spec_max_replicas</code></td></tr>
+      <tr><td>Pending pods</td><td><code>sum by (namespace) (kube_pod_status_phase{phase="Pending"}) &gt; 0</code></td></tr>
+      <tr><td>Volume full within 4 hours</td><td><code>predict_linear(kubelet_volume_stats_available_bytes[6h], 4 * 3600) &lt; 0</code></td></tr>
+      <tr><td>Requested vs allocatable (over-commit of requests)</td><td><code>sum(kube_pod_container_resource_requests{resource="cpu"}) / sum(kube_node_status_allocatable{resource="cpu"})</code></td></tr>
+      <tr><td>p99 latency from a histogram</td><td><code>histogram_quantile(0.99, sum by (le) (rate(http_server_request_duration_seconds_bucket{job="orders-api"}[5m])))</code></td></tr>
+    </table></div>
+    <div class="callout info"><b>Recording rules</b> pre-compute expensive expressions (e.g. <code>namespace:container_cpu_usage:sum</code>) so dashboards and alerts are fast and cheap. kube-prometheus-stack ships many of these; managed Prometheus on Azure enables a recommended set too.</div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="logs">
+    <h2>7. Logs: pipeline, queries, cost</h2>
+    <p class="lead">Containers write to <b>stdout/stderr</b>; the container runtime stores them on the node (<code>/var/log/containers</code>), and a <b>DaemonSet agent</b> tails and ships them. Don't write log files inside the container, and don't ship logs from the app directly to a backend unless you have a reason.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Agent</th><th>Where</th><th>Notes</th></tr>
+      <tr><td>Azure Monitor Agent (Container Insights)</td><td>AKS → Log Analytics</td><td>Data collection rule picks namespaces and streams; <code>ContainerLogV2</code> schema with pod / container name; Basic Logs plan cuts cost for verbose logs</td></tr>
+      <tr><td>Fluent Bit (CloudWatch add-on)</td><td>EKS → CloudWatch Logs</td><td>Log groups <code>/aws/containerinsights/&lt;cluster&gt;/application</code>, <code>/host</code>, <code>/dataplane</code></td></tr>
+      <tr><td>Fluent Bit / Vector / OpenTelemetry Collector</td><td>Any → Loki, Elasticsearch, Splunk, Datadog…</td><td>Vendor-neutral; filter, parse and enrich with Kubernetes metadata before shipping</td></tr>
+    </table></div>
+    <div class="two">
+      <div>
+        <pre class="kql">// AKS: errors per container in the last hour (structured JSON logs)
+ContainerLogV2
+| where TimeGenerated &gt; ago(1h) and PodNamespace == "shop"
+| where LogLevel in ("error", "critical") or LogMessage has "Exception"
+| summarize errors = count() by ContainerName, bin(TimeGenerated, 5m)
+| render timechart
+
+// Why did pods restart? (OOMKilled vs crash)
+KubePodInventory
+| where TimeGenerated &gt; ago(6h) and Namespace == "shop"
+| where ContainerRestartCount &gt; 0
+| summarize restarts = max(ContainerRestartCount),
+            lastReason = arg_max(TimeGenerated, ContainerLastStatus) by Name
+| order by restarts desc
+
+// Scheduling and probe problems
+KubeEvents
+| where TimeGenerated &gt; ago(2h) and Reason in ("FailedScheduling","BackOff","Unhealthy","Evicted","FailedMount")
+| project TimeGenerated, Namespace, Name, Reason, Message</pre>
+      </div>
+      <div>
+        <pre class="kql"># EKS: CloudWatch Logs Insights on the application log group
+fields @timestamp, kubernetes.pod_name, log
+| filter kubernetes.namespace_name = "shop"
+| filter log like /(?i)error|exception/
+| stats count(*) as errors by kubernetes.container_name, bin(5m)
+
+# Who deleted the deployment? (control plane audit log)
+fields @timestamp, user.username, verb, objectRef.resource, objectRef.name
+| filter verb = "delete" and objectRef.resource = "deployments"
+| sort @timestamp desc</pre>
+        <div class="callout warn"><b>Log cost</b> is usually the biggest monitoring bill. Common causes: debug level left on, health-check access logs, stack traces on every retry, multiline logs split into many entries. Fix: structured JSON logs at Information, sample or drop noisy categories at the agent, cheaper tiers (Basic / Infrequent Access) for verbose data, short retention plus archive, and metrics (not log queries) for dashboards.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="alerts">
+    <h2>8. Alert policy simulator ▶</h2>
+    <p class="lead">Ten common Kubernetes alert rules and seven things that happened to a cluster. For each rule choose <b>page</b> (wake someone up), <b>ticket</b> (fix during working hours) or <b>off</b>. The simulator replays 150 minutes of metrics for each scenario and shows whether the right people were woken at the right time. Click a row to see its timeline.</p>
+    <div class="tabs" id="mon-pre">
+      <button data-p="cause">Cause-based (CPU / memory / nodes)</button>
+      <button data-p="all">Page on everything</button>
+      <button class="on" data-p="symptom">Symptom first</button>
+    </div>
+    <div class="pol" id="mon-pol"></div>
+    <div class="kpis" id="mon-kpis"></div>
+    <div class="tablewrap"><table id="mon-table"></table></div>
+    <svg id="mon-svg" class="lane-svg" viewBox="0 0 760 330"></svg>
+    <div class="callout info" id="mon-story"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="debug">
+    <h2>9. Debugging from the terminal</h2>
+    <p class="lead">When the dashboards say "something's wrong with orders-api", this is the usual path from symptom to cause.</p>
+    <div class="term">
+      <div class="bar"><i style="background:#ef4444"></i><i style="background:#f59e0b"></i><i style="background:#22c55e"></i><span>orders-api p99 doubled and pods keep restarting</span><button id="t-play">▶ Play</button></div>
+      <pre id="t-out"></pre>
+    </div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="incidents">
+    <h2>10. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Why monitoring didn't help</th><th>Fix</th></tr>
+      <tr><td>Cluster upgrade broke networking; nobody was paged for 40 minutes</td><td>Prometheus and Alertmanager ran in the same cluster and lost connectivity too</td><td>Watchdog alert to an external dead-man's switch, plus external synthetic checks of the public endpoints</td></tr>
+      <tr><td>Prometheus OOMKilled every few hours</td><td>A developer added <code>customer_id</code> and the raw URL path as labels: series grew from 400k to 9M</td><td>Cardinality limits (<code>sample_limit</code>, <code>label_limit</code>), metric relabel drops, review of new metrics in PRs, a "top series by metric" dashboard</td></tr>
+      <tr><td>Latency doubled after a traffic increase but CPU dashboards were "green at 60%"</td><td>Averages hid CFS throttling: bursts hit the 1-core limit</td><td>Throttling panels and alerts; raise or remove CPU limits for latency-critical services; scale on a better metric</td></tr>
+      <tr><td>Team ignored the alert channel; real outage missed</td><td>400 alerts a day: CPU &gt; 80%, single pod restarts, node pressure that self-healed</td><td>Page only on user-facing symptoms and imminent failure; everything else becomes tickets or dashboards; review alerts every sprint (each page must be actionable)</td></tr>
+      <tr><td>Log bill tripled in a month</td><td>A library upgrade logged every HTTP call at Information, plus probe access logs</td><td>Category-level filters, agent-side drops of health probes, budget alerts on ingestion, Basic Logs tier</td></tr>
+      <tr><td>Disk on the database PVC filled up at 3 a.m.</td><td>Only a "disk &gt; 90%" alert, which fired 12 minutes before it was full</td><td><code>predict_linear</code> alert hours ahead, volume expansion enabled on the storage class, retention jobs monitored</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="qa">
+    <h2>11. Interview Q&amp;A</h2>
+    <details><summary>How would you set up monitoring for a new AKS / EKS cluster?</summary>Metrics: managed Prometheus (Azure Monitor workspace / AMP) with kube-state-metrics, node-exporter and cAdvisor scraping, plus apps exposing OpenTelemetry metrics via PodMonitors / ServiceMonitors; managed Grafana with a small set of dashboards as code. Logs: Container Insights / CloudWatch Container Insights collecting stdout as structured JSON, Kubernetes events, and control plane and audit logs. Traces: OpenTelemetry to App Insights / X-Ray. Alerts: SLO-based symptom alerts that page, Kubernetes health alerts as tickets, a Watchdog to an external heartbeat. Cost controls on log ingestion and cardinality from day one.</details>
+    <details><summary>What's the difference between metrics-server and Prometheus?</summary>metrics-server keeps only the latest CPU and memory reading per pod and node in memory and serves the Metrics API for <code>kubectl top</code>, HPA and VPA. It has no history, no queries, no alerting. Prometheus scrapes many sources, stores time series, supports PromQL, recording rules and alerting. HPA on custom metrics uses prometheus-adapter or KEDA, not metrics-server.</details>
+    <details><summary>Which alerts should page, and which shouldn't?</summary>Page only when users are affected or about to be, and a human must act now: SLO burn (errors / latency), the service being unreachable, a disk or certificate about to run out. Things Kubernetes heals itself (a single restart, a node replaced, CPU high but latency fine) are tickets or dashboards. Every page needs an owner and a runbook, and noisy alerts get fixed or deleted.</details>
+    <details><summary>Pods show 60% CPU but latency is high. What do you check?</summary>CPU throttling: <code>container_cpu_cfs_throttled_periods_total / container_cpu_cfs_periods_total</code>. Averages over 1 minute hide 100 ms bursts that hit the limit. Also check GC pauses, thread pool starvation, downstream latency (traces), node CPU pressure (noisy neighbours), and whether requests are so low that pods are packed onto busy nodes. Fixes: raise or remove CPU limits, scale out earlier, tune the code.</details>
+    <details><summary>Why does memory usage look at 100% but the pod isn't killed?</summary><code>container_memory_usage_bytes</code> includes page cache, which the kernel reclaims under pressure. The OOM killer acts when non-reclaimable memory (RSS, mostly) hits the limit; the kubelet evicts based on working set (usage minus inactive file cache). Dashboard working set ÷ limit, and look at RSS for leaks.</details>
+    <details><summary>How do you find why a pod restarted?</summary><code>kubectl describe pod</code> shows Last State with reason and exit code: OOMKilled / 137 (memory limit), Error with the app's exit code, or liveness probe failures in Events. <code>kubectl logs --previous</code> shows the crashed container's output. In history: <code>kube_pod_container_status_last_terminated_reason</code>, <code>KubePodInventory</code> / <code>KubeEvents</code>, or CloudWatch.</details>
+    <details><summary>How do you control monitoring cost?</summary>Metrics: drop unused metrics and high-cardinality labels at scrape time, longer scrape intervals for low-value targets, recording rules, and watch active series. Logs: structured logs at the right level, drop health checks and noisy namespaces at the agent, cheaper tiers (Basic Logs / Infrequent Access), retention policies, ingestion budget alerts. Traces: sampling (tail-based for errors and slow requests).</details>
+    <details><summary>How do you monitor the control plane on managed Kubernetes?</summary>You don't run it, but you still observe it: API server metrics (request latency and 5xx, available in managed Prometheus or the API server endpoint), control plane and audit logs via diagnostic settings (AKS) or control plane logging (EKS), the cluster autoscaler log for scale-up failures, and the provider's service health. Alert on API server errors and on pending pods that persist, which is often the first sign of capacity or autoscaler trouble.</details>
+    <details><summary>How do you make sure alerts reach you when the cluster is down?</summary>Run alerting outside the failure domain: managed alerting (Azure Monitor, AMP, CloudWatch) is separate from the cluster; for self-hosted, send an always-firing Watchdog alert to an external dead-man's switch that pages when it stops, and run synthetic checks (Azure Monitor availability tests, CloudWatch Synthetics) from outside.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 5. CPU & memory ---------- */
+  const RAW = [1, 1, 1, 4, 1, 1, 1, 1, 6, 1, 1, 1, 1, 3, 1, 1, 7, 1, 1, 1];   // demand shape over 20 × 100 ms periods
+  const RAWM = RAW.reduce((a, b) => a + b, 0) / RAW.length;
+  function cpu(u, burst, limit) {
+    const d = RAW.map(r => Math.max(0, u * (1 + burst * (r / RAWM - 1))));
+    const lim = limit > 0 ? limit : Infinity;
+    const thr = d.filter(x => x > lim).length;
+    const used = d.map(x => Math.min(x, lim));
+    const avg = used.reduce((a, b) => a + b, 0) / d.length;
+    const peak = Math.max(...d);
+    const extraMs = lim === Infinity ? 0 : (Math.ceil(peak / lim) - 1) * 100;
+    return { d, thrPct: thr / d.length * 100, avg, avgPct: lim === Infinity ? null : avg / lim * 100, peak, extraMs };
+  }
+  function mem(rss, cache, active, limit) {
+    const status = rss >= limit ? 'oom' : null;
+    const cacheKept = status ? 0 : Math.max(0, Math.min(cache, limit - rss));
+    const usage = status ? limit : rss + cacheKept;
+    const activeKept = Math.min(cacheKept, cache * active / 100);
+    const ws = status ? limit : rss + activeKept;
+    return { usage, ws, rss: Math.min(rss, limit), reclaimed: cache - cacheKept, status: status || (ws / limit > 0.9 ? 'risk' : usage / limit > 0.95 ? 'cache' : 'ok') };
+  }
+  function renderCpu() {
+    const u = +$('c-u').value, b = +$('c-b').value / 100, l = +$('c-l').value;
+    $('c-uv').textContent = u + 'm'; $('c-bv').textContent = Math.round(b * 100) + '%'; $('c-lv').textContent = l ? l + 'm' : 'no limit';
+    const r = cpu(u, b, l), max = Math.max(r.peak, l || 0, 1) * 1.1, H = 120, W = 420, bw = W / 20;
+    let s = '';
+    r.d.forEach((x, i) => {
+      const over = l && x > l, h = x / max * H, hl = over ? l / max * H : h;
+      s += '<rect x="' + (i * bw + 2) + '" y="' + (H - hl + 10) + '" width="' + (bw - 4) + '" height="' + hl + '" fill="var(--c)" opacity=".7"/>';
+      if (over) s += '<rect x="' + (i * bw + 2) + '" y="' + (H - h + 10) + '" width="' + (bw - 4) + '" height="' + (h - hl) + '" fill="var(--bad)" opacity=".8"/>';
+    });
+    if (l) { const y = H - l / max * H + 10; s += '<line x1="0" x2="' + W + '" y1="' + y + '" y2="' + y + '" stroke="var(--bad)" stroke-dasharray="5 3"/><text x="4" y="' + (y - 3) + '" font-size="10" fill="var(--bad)">limit ' + l + 'm</text>'; }
+    const ya = H - r.avg / max * H + 10;
+    s += '<line x1="0" x2="' + W + '" y1="' + ya + '" y2="' + ya + '" stroke="var(--ok)" stroke-dasharray="2 2"/><text x="' + (W - 4) + '" y="' + (ya - 3) + '" font-size="10" text-anchor="end" fill="var(--ok)">average ' + Math.round(r.avg) + 'm</text>';
+    s += '<text x="4" y="146" font-size="10" fill="var(--muted)">20 CFS periods of 100 ms · red = demand above quota, pushed into the next period</text>';
+    $('c-svg').innerHTML = s;
+    const rows = [
+      ['Average usage (what dashboards show)', r.avgPct === null ? 0 : r.avgPct, r.avgPct === null ? Math.round(r.avg) + 'm' : Math.round(r.avgPct) + '%', r.avgPct > 80 ? 'warn' : ''],
+      ['Periods throttled', r.thrPct, Math.round(r.thrPct) + '%', r.thrPct > 25 ? 'bad' : r.thrPct > 0 ? 'warn' : '']
+    ];
+    $('c-out').innerHTML = rows.map(([n, p, v, c]) => '<div class="mrow"><span>' + n + '</span><div class="bar"><i class="' + c + '" style="width:' + Math.min(100, p) + '%"></i></div><b>' + v + '</b></div>').join('') +
+      '<p class="simnote">' + (!l ? 'No CPU limit: bursts use spare node CPU (shared by request weight), so no throttling. Requests still decide scheduling and the share under contention.' :
+        r.thrPct === 0 ? 'No period exceeds the quota: no throttling.' :
+        'Average is ' + Math.round(r.avgPct) + '% of the limit, yet ' + Math.round(r.thrPct) + '% of periods are throttled. The worst burst needs ' + Math.round(r.peak) + 'm and is stretched over ' + Math.ceil(r.peak / l) + ' periods: about <b>+' + r.extraMs + ' ms</b> on the requests running then.') + '</p>';
+    return r;
+  }
+  function renderMem() {
+    const rss = +$('m-r').value, c = +$('m-c').value, a = +$('m-a').value, l = +$('m-l').value;
+    $('m-rv').textContent = rss + ' MiB'; $('m-cv').textContent = c + ' MiB'; $('m-av').textContent = a + '%'; $('m-lv').textContent = l + ' MiB';
+    const r = mem(rss, c, a, l);
+    const row = (n, v, cls) => '<div class="mrow"><span>' + n + '</span><div class="bar"><i class="' + cls + '" style="width:' + Math.min(100, v / l * 100) + '%"></i></div><b>' + Math.round(v / l * 100) + '%</b></div>';
+    const msg = {
+      oom: '💥 <b>OOMKilled</b> (exit 137): RSS reached the limit and page cache can\'t help. Fix the leak or raise the limit; for .NET make the GC aware of the limit.',
+      risk: '⚠️ Working set above 90% of the limit: the kernel is reclaiming active cache, and the pod is near the top of the kubelet\'s eviction list if the node runs short. Alert here.',
+      cache: '🙂 <code>usage_bytes</code> is at the limit, which looks alarming, but it\'s mostly cache (' + (r.reclaimed > 0 ? Math.round(r.reclaimed) + ' MiB already reclaimed' : 'reclaimable') + '). Working set is ' + Math.round(r.ws / l * 100) + '%. Not a problem.',
+      ok: 'Healthy: plenty of headroom on working set and RSS.'
+    }[r.status];
+    $('m-out').innerHTML = row('container_memory_usage_bytes', r.usage, r.usage / l > 0.95 ? 'warn' : '') +
+      row('container_memory_working_set_bytes', r.ws, r.ws / l > 0.9 ? 'bad' : '') +
+      row('container_memory_rss', r.rss, r.status === 'oom' ? 'bad' : '') + '<p class="simnote">' + msg + '</p>';
+    return r;
+  }
+  ['c-u', 'c-b', 'c-l'].forEach(id => $(id).oninput = renderCpu);
+  ['m-r', 'm-c', 'm-a', 'm-l'].forEach(id => $(id).oninput = renderMem);
+  renderCpu(); renderMem();
+
+  /* ---------- 8. Alert policy simulator ---------- */
+  const T = 150, PREH = 60;
+  const base = t => ({ cpu: 45 + 5 * Math.sin(t / 7), thr: 2, mem: 55 + 2 * Math.sin(t / 11), err: 0.05, p99: 180 + 15 * Math.sin(t / 5), ready: 100, hpaMax: 0, node: 0, pvc: 40, oom: 0, rst: 0 });
+  const SC = [
+    { id: 'leak', name: 'Memory leak in the new release', need: 'ticket', start: 0, impact: 'Pods OOMKilled roughly hourly; a few in-flight requests fail each time',
+      f(t, s) { if (t < 0) return s; const c = t % 67; s.mem = 40 + 0.9 * c; if (t > 0 && c === 0) { s.oom = 1; s.rst = 1; s.err = 3; } return s; } },
+    { id: 'throttle', name: 'CPU limit too low after traffic growth', need: 'page', start: 20, impact: 'p99 latency 1.4 s (SLO 1 s) while average CPU looks fine',
+      f(t, s) { if (t >= 20) { s.cpu = 74 + 3 * Math.sin(t / 5); s.thr = 42; s.p99 = 1400; s.err = 0.3; } return s; } },
+    { id: 'busy', name: 'Busy but healthy: evening peak', need: 'none', start: 30, impact: 'None: CPU high, latency and errors normal',
+      f(t, s) { if (t >= 30 && t < 100) { s.cpu = 88 + 3 * Math.sin(t / 4); s.thr = 8; s.p99 = 230; } return s; } },
+    { id: 'surge', name: 'Traffic surge beyond HPA max replicas', need: 'page', start: 30, impact: 'Timeouts: 3.5% errors and p99 2.2 s from minute 40',
+      f(t, s) { if (t >= 30) { s.hpaMax = 1; s.cpu = 95; s.thr = 30; } if (t >= 40) { s.p99 = 2200; s.err = 3.5; } return s; } },
+    { id: 'badcfg', name: 'Bad config: new pods crash loop, rollout stalls', need: 'ticket', start: 20, impact: 'None yet: old pods still serve at 75% capacity. Fix before the next peak',
+      f(t, s) { if (t >= 20) { const d = t - 20; s.ready = 75; s.rst = [0, 1, 2, 4, 8].includes(d) || (d > 8 && (d - 8) % 5 === 0) ? 1 : 0; } return s; } },
+    { id: 'node', name: 'Node fails, pods rescheduled', need: 'ticket', start: 30, impact: '2 minutes of 1.5% errors, then self-healed on other nodes',
+      f(t, s) { if (t >= 30) s.node = 1; if (t >= 30 && t < 37) s.ready = 70; if (t === 30 || t === 31) s.err = 1.5; return s; } },
+    { id: 'pvc', name: 'Database volume filling up', need: 'page', start: 100, impact: 'Volume full at minute 100: writes fail (25% errors)',
+      f(t, s) { s.pvc = t < 0 ? 60 : Math.min(100, 60 + t * 0.4); if (s.pvc >= 100) { s.err = 25; s.p99 = 1500; } return s; } }
+  ];
+  const held = (S, i, n, fn) => { if (i - n + 1 < 0) return false; for (let j = i - n + 1; j <= i; j++) if (!fn(S[j], j)) return false; return true; };
+  const avg = (S, i, n, k) => { let a = 0; for (let j = i - n + 1; j <= i; j++) a += S[j][k]; return a / n; };
+  const RULES = [
+    { id: 'cpu', name: 'CPU > 80% of limit for 10m', note: 'cause', ev: (S, i) => held(S, i, 10, s => s.cpu > 80) },
+    { id: 'thr', name: 'CPU throttling > 25% for 15m', note: 'cause', ev: (S, i) => held(S, i, 15, s => s.thr > 25) },
+    { id: 'mem', name: 'Memory working set > 90% of limit for 10m', note: 'cause', ev: (S, i) => held(S, i, 10, s => s.mem > 90) },
+    { id: 'oom', name: 'Container OOMKilled', note: 'event', ev: (S, i) => S[i].oom > 0 },
+    { id: 'crash', name: 'Restarts > 2 in 15m (crash looping)', note: 'workload', ev: (S, i) => { let n = 0; for (let j = i - 14; j <= i; j++) n += S[j].rst; return n > 2; } },
+    { id: 'ready', name: 'Deployment replicas unavailable for 15m', note: 'workload', ev: (S, i) => held(S, i, 15, s => s.ready < 100) },
+    { id: 'hpa', name: 'HPA at max replicas for 15m', note: 'capacity', ev: (S, i) => held(S, i, 15, s => s.hpaMax > 0) },
+    { id: 'node', name: 'Node NotReady for 5m', note: 'infra', ev: (S, i) => held(S, i, 5, s => s.node > 0) },
+    { id: 'pvc', name: 'Volume predicted full within 4h (predict_linear)', note: 'imminent', ev: (S, i) => held(S, i, 10, (s, j) => { const sl = (S[j].pvc - S[j - 30].pvc) / 30; return S[j].pvc >= 99 || (sl > 0 && (100 - S[j].pvc) / sl < 240); }) },
+    { id: 'slo', name: 'SLO: error budget fast burn, or p99 > 1s for 5m', note: 'symptom', ev: (S, i) => (avg(S, i, 5, 'err') > 1.44 && avg(S, i, 60, 'err') > 1.44) || held(S, i, 5, s => s.p99 > 1000) }
+  ];
+  const PRE = {
+    cause: { cpu: 'page', thr: 'off', mem: 'page', oom: 'page', crash: 'off', ready: 'off', hpa: 'off', node: 'page', pvc: 'off', slo: 'off' },
+    all: Object.fromEntries(RULES.map(r => [r.id, 'page'])),
+    symptom: { cpu: 'off', thr: 'ticket', mem: 'ticket', oom: 'ticket', crash: 'ticket', ready: 'ticket', hpa: 'ticket', node: 'ticket', pvc: 'page', slo: 'page' }
+  };
+  const cache = {};
+  function series(sc) {
+    if (cache[sc.id]) return cache[sc.id];
+    const S = []; for (let t = -PREH; t < T; t++) S.push(sc.f(t, base(t)));
+    const fires = {};
+    RULES.forEach(r => {
+      const on = []; for (let t = 0; t < T; t++) on.push(!!r.ev(S, t + PREH));
+      let ep = 0; on.forEach((v, t) => { if (v && (t === 0 || !on[t - 1])) ep++; });
+      fires[r.id] = { on, first: on.indexOf(true), episodes: ep };
+    });
+    return (cache[sc.id] = { S: S.slice(PREH), fires });
+  }
+  function evaluate(policy) {
+    const rows = SC.map(sc => {
+      const { fires } = series(sc);
+      const by = lvl => RULES.filter(r => policy[r.id] === lvl && fires[r.id].first >= 0).map(r => ({ r, t: fires[r.id].first, n: fires[r.id].episodes })).sort((a, b) => a.t - b.t);
+      const pages = by('page'), tickets = by('ticket');
+      let v, cls, txt;
+      const when = t => { const d = t - sc.start; return d < 0 ? (-d) + ' min before impact' : '+' + d + ' min'; };
+      if (sc.need === 'page') {
+        if (pages.length) { v = 'ok'; cls = 'ok'; txt = '✅ Paged ' + when(pages[0].t) + ' by "' + pages[0].r.name + '"'; }
+        else if (tickets.length) { v = 'late'; cls = 'bad'; txt = '❌ Only a ticket ("' + tickets[0].r.name + '"): nobody woken while users suffer'; }
+        else { v = 'miss'; cls = 'bad'; txt = '❌ Missed: no alert fired'; }
+      } else if (sc.need === 'ticket') {
+        if (pages.length) { v = 'over'; cls = 'meh'; txt = '⚠️ Woke someone up for a ticket ("' + pages[0].r.name + '")'; }
+        else if (tickets.length) { v = 'ok'; cls = 'ok'; txt = '✅ Ticket ' + when(tickets[0].t) + ' ("' + tickets[0].r.name + '")'; }
+        else { v = 'miss'; cls = 'bad'; txt = '❌ Missed: nobody will fix it before it gets worse'; }
+      } else {
+        if (pages.length) { v = 'false'; cls = 'bad'; txt = '🔔 False page ("' + pages[0].r.name + '")'; }
+        else { v = 'ok'; cls = 'ok'; txt = '✅ Quiet' + (tickets.length ? ' (a ticket to review sizing)' : ''); }
+      }
+      const notes = pages.reduce((a, p) => a + p.n, 0) + tickets.reduce((a, p) => a + p.n, 0);
+      return { sc, v, cls, txt, pages, tickets, notes, pageCount: pages.reduce((a, p) => a + p.n, 0) };
+    });
+    const sum = {
+      right: rows.filter(r => r.v === 'ok').length,
+      falsePages: rows.filter(r => r.v === 'false' || r.v === 'over').reduce((a, r) => a + r.pageCount, 0),
+      missed: rows.filter(r => r.v === 'miss' || r.v === 'late').length,
+      pages: rows.reduce((a, r) => a + r.pageCount, 0),
+      notes: rows.reduce((a, r) => a + r.notes, 0)
+    };
+    return { rows, sum };
+  }
+  let policy = { ...PRE.symptom }, sel = 'throttle', story = 'symptom';
+  const STORY = {
+    cause: 'Cause-based alerting: CPU and memory thresholds feel natural but measure the wrong thing. It pages on the healthy evening peak, wakes people for a leak and a node that Kubernetes already handled, and stays silent while users wait 1.4 s on a throttled service and while the volume fills up.',
+    all: 'Paging on everything catches every real problem, but most pages are not urgent. That is how alert fatigue starts: after a few weeks people mute the channel, and then a real outage is missed.',
+    symptom: 'Symptom first: page on what users feel (SLO burn, latency) and on failures that are certain and close (volume full in hours); everything Kubernetes heals, or that can wait until morning, becomes a ticket. Every scenario gets the right response, and the volume alert pages more than an hour before impact.',
+    custom: 'Your own policy. Aim for: every "needs a page" row caught, no false pages, and tickets for the rest.'
+  };
+  function renderPolicy() {
+    $('mon-pol').innerHTML = RULES.map(r => '<label class="' + policy[r.id] + '"><span>' + r.name + '<small>' + r.note + '</small></span><select data-r="' + r.id + '">' +
+      ['page', 'ticket', 'off'].map(o => '<option' + (policy[r.id] === o ? ' selected' : '') + '>' + o + '</option>').join('') + '</select></label>').join('');
+    document.querySelectorAll('#mon-pol select').forEach(s => s.onchange = () => {
+      policy[s.dataset.r] = s.value; story = 'custom';
+      document.querySelectorAll('#mon-pre button').forEach(b => b.classList.remove('on'));
+      renderPolicy(); renderAlerts();
+    });
+  }
+  function renderAlerts() {
+    const { rows, sum } = evaluate(policy);
+    $('mon-kpis').innerHTML = [
+      ['Right response', sum.right + ' / ' + SC.length, sum.right === SC.length ? 'good' : sum.right >= 5 ? 'meh' : 'bad'],
+      ['Missed or ticket-only', sum.missed, sum.missed ? 'bad' : 'good'],
+      ['Unneeded pages', sum.falsePages, sum.falsePages ? 'bad' : 'good'],
+      ['Pages sent (+ tickets)', sum.pages + ' (+' + (sum.notes - sum.pages) + ')', sum.falsePages ? 'bad' : sum.missed ? 'meh' : 'good']
+    ].map(([l, v, c]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+    $('mon-table').innerHTML = '<tr><th>Scenario</th><th>Impact</th><th>Needs</th><th>Outcome</th></tr>' + rows.map(r =>
+      '<tr data-s="' + r.sc.id + '"' + (r.sc.id === sel ? ' class="sel"' : '') + '><td><b>' + r.sc.name + '</b></td><td>' + r.sc.impact + '</td><td>' + r.sc.need + '</td><td class="vd ' + r.cls + '" style="white-space:normal">' + r.txt + '</td></tr>').join('');
+    document.querySelectorAll('#mon-table tr[data-s]').forEach(tr => tr.onclick = () => { sel = tr.dataset.s; renderAlerts(); });
+    drawTimeline();
+    $('mon-story').innerHTML = STORY[story];
+    return { rows, sum };
+  }
+  function drawTimeline() {
+    const sc = SC.find(s => s.id === sel), { S, fires } = series(sc);
+    const X0 = 230, W = 760 - X0 - 10, x = t => X0 + t / T * W;
+    let s = '<text x="8" y="14" font-size="12" font-weight="700" fill="var(--text)">' + sc.name + '</text>';
+    const lanes = [['CPU % of limit', 'cpu', 100], ['Memory % of limit', 'mem', 100], ['p99 latency (ms)', 'p99', 2500], ['Error %', 'err', 30], ['Volume used %', 'pvc', 100]];
+    lanes.forEach(([lbl, k, mx], li) => {
+      const y0 = 24 + li * 30, h = 24;
+      s += '<text x="8" y="' + (y0 + 16) + '" font-size="11" fill="var(--muted)">' + lbl + '</text>';
+      s += '<rect x="' + X0 + '" y="' + y0 + '" width="' + W + '" height="' + h + '" fill="var(--bg)"/>';
+      const sc2 = k === 'err' ? v => Math.sqrt(Math.min(v, mx) / mx) : v => Math.min(v, mx) / mx;
+      s += '<polyline fill="none" stroke="var(--c)" stroke-width="1.6" points="' + S.map((p, t) => x(t).toFixed(1) + ',' + (y0 + h - sc2(p[k]) * h).toFixed(1)).join(' ') + '"/>';
+    });
+    const R0 = 24 + lanes.length * 30 + 6;
+    RULES.forEach((r, ri) => {
+      const y = R0 + ri * 15, route = policy[r.id], col = route === 'page' ? 'var(--bad)' : route === 'ticket' ? 'var(--warn)' : 'var(--muted)';
+      s += '<text x="8" y="' + (y + 10) + '" font-size="10" fill="' + (fires[r.id].first >= 0 ? 'var(--text)' : 'var(--muted)') + '">' + r.name + '</text>';
+      s += '<rect x="' + X0 + '" y="' + y + '" width="' + W + '" height="11" fill="var(--bg)"/>';
+      let a = -1;
+      fires[r.id].on.concat([false]).forEach((v, t) => {
+        if (v && a < 0) a = t;
+        if (!v && a >= 0) { s += '<rect x="' + x(a) + '" y="' + y + '" width="' + Math.max(2, x(t) - x(a)) + '" height="11" fill="' + col + '" opacity="' + (route === 'off' ? .35 : .9) + '"/>'; a = -1; }
+      });
+    });
+    const xs = x(sc.start);
+    s += '<line x1="' + xs + '" x2="' + xs + '" y1="20" y2="' + (R0 + RULES.length * 15) + '" stroke="var(--text)" stroke-dasharray="3 3" opacity=".6"/><text x="' + (xs + 3) + '" y="' + 22 + '" font-size="10" fill="var(--text)">' + (sc.id === 'pvc' ? 'impact' : 'problem starts') + '</text>';
+    [0, 30, 60, 90, 120, 150].forEach(t => s += '<text x="' + x(t) + '" y="' + (R0 + RULES.length * 15 + 12) + '" font-size="9" text-anchor="middle" fill="var(--muted)">' + t + 'm</text>');
+    $('mon-svg').innerHTML = s;
+  }
+  function preset(p) {
+    policy = { ...PRE[p] }; story = p;
+    document.querySelectorAll('#mon-pre button').forEach(b => b.classList.toggle('on', b.dataset.p === p));
+    renderPolicy(); return renderAlerts();
+  }
+  document.querySelectorAll('#mon-pre button').forEach(b => b.onclick = () => preset(b.dataset.p));
+  preset('symptom');
+
+  /* ---------- 9. Terminal ---------- */
+  Deep.terminal($('t-out'), $('t-play'), [
+    ['cmd', 'kubectl get pods -n shop -l app=orders-api'],
+    ['out', 'NAME                          READY   STATUS    RESTARTS        AGE\norders-api-7d9f8c6b5-2xk4p    1/1     Running   <hot>4 (12m ago)</hot>    3h\norders-api-7d9f8c6b5-9wq7d    1/1     Running   <hot>3 (31m ago)</hot>    3h\norders-api-7d9f8c6b5-lm2zt    1/1     Running   <hot>4 (5m ago)</hot>     3h'],
+    ['cmd', 'kubectl describe pod orders-api-7d9f8c6b5-2xk4p -n shop | grep -A4 "Last State"'],
+    ['out', '    Last State:     Terminated\n      Reason:       <hot>OOMKilled</hot>\n      Exit Code:    <hot>137</hot>\n      Started:      Tue, 08 Dec 2026 09:14:02\n      Finished:     Tue, 08 Dec 2026 09:58:47'],
+    ['note', 'OOMKilled, not an app crash. Is it a leak or just an undersized limit?'],
+    ['cmd', 'kubectl top pods -n shop -l app=orders-api --containers'],
+    ['out', 'POD                           NAME         CPU(cores)   MEMORY(bytes)\norders-api-7d9f8c6b5-2xk4p    orders-api   610m         <hot>903Mi</hot>\norders-api-7d9f8c6b5-9wq7d    orders-api   655m         <hot>1012Mi</hot>\norders-api-7d9f8c6b5-lm2zt    orders-api   590m         <hot>540Mi</hot>'],
+    ['note', 'Limit is 1Gi; working set grows with pod age (restarted pod is at 540Mi): looks like a leak. Check the trend in Grafana:'],
+    ['cmd', 'promql: sum by (pod) (container_memory_working_set_bytes{namespace="shop",container="orders-api"})'],
+    ['out', 'Straight line up ~8 MiB/min since release 2026.12.07, sawtooth at each OOMKill'],
+    ['note', 'And the latency? CPU is only ~60% of the 1-core limit, but check throttling:'],
+    ['cmd', 'promql: sum by (pod) (rate(container_cpu_cfs_throttled_periods_total{container="orders-api"}[5m])) / sum by (pod) (rate(container_cpu_cfs_periods_total{container="orders-api"}[5m]))'],
+    ['out', '<hot>0.38</hot>  (38% of periods throttled: GC working hard near the memory limit burns CPU in bursts)'],
+    ['note', 'Mitigate: roll back to 2026.12.06 (or raise the limit temporarily). Then: take a memory dump (dotnet-gcdump) from a pod near the limit, fix the leak, and add working-set and throttling alerts as tickets.'],
+    ['cmd', 'kubectl rollout undo deployment/orders-api -n shop'],
+    ['out', '<ok>deployment.apps/orders-api rolled back</ok>']
+  ]);
+
+  window.__monSim = { cpu, mem, evaluate, series, SC, RULES, PRE };
+})();
+</script>
+</body>
+</html>

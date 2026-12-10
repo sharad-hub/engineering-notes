@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Spark Structured Streaming: Triggers, Checkpoints, Output Modes, Watermarks, Late Data, foreachBatch and Exactly-Once</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #2563eb; --c-soft: #dbeafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #172554; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .tl { position: relative; height: 250px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); margin: 10px 0 4px; overflow: hidden; }
+  .tl .ev { position: absolute; width: 22px; height: 18px; margin-left: -11px; border-radius: 5px; font: 600 .62rem/18px Consolas, monospace; text-align: center; color: #fff; background: var(--c); }
+  .tl .ev.late { background: var(--bad); } .tl .ev.future { opacity: .2; } .tl .ev.ok { background: var(--ok); }
+  .tl .win { position: absolute; top: 0; bottom: 18px; border-left: 1px dashed var(--border); }
+  .tl .win span { position: absolute; bottom: -16px; left: 2px; font-size: .66rem; color: var(--muted); white-space: nowrap; }
+  .tl .wm { position: absolute; top: 0; bottom: 18px; border-left: 3px solid var(--warn); }
+  .tl .wm span { position: absolute; top: 2px; left: 4px; font-size: .68rem; color: var(--warn); font-weight: 700; white-space: nowrap; }
+  .tl .lane { position: absolute; left: 6px; font-size: .66rem; color: var(--muted); }
+  .grid2 { display: grid; grid-template-columns: 3fr 2fr; gap: 12px; }
+  .grid2 table { font-size: .8rem; }
+  td.drop { color: var(--bad); } td.emit { color: var(--ok); font-weight: 600; }
+  tr.cur td { background: var(--c-soft); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .steps { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+  .steps div { flex: 1 1 130px; border: 1px solid var(--border); border-radius: 10px; padding: 6px 8px; font-size: .78rem; background: var(--bg); }
+  .steps div.crash { border-color: var(--bad); background: var(--bad-soft); }
+  .steps div.re { border-color: var(--warn); background: var(--warn-soft); }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#2563eb">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← PySpark topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🌊 Structured Streaming</h1>
+    <p>Part 8 of the Data Engineering series. The unbounded-table model and micro-batches, sources and sinks (Kafka, Event Hubs, Auto Loader, Delta), triggers and output modes, checkpoints and the state store, event-time windows, watermarks and late data, stream joins and deduplication, foreachBatch and exactly-once delivery, and monitoring. With a watermark simulator and a crash-and-restart sink simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#model">1. The streaming model</a>
+    <a href="#io">2. Sources &amp; sinks</a>
+    <a href="#modes">3. Triggers &amp; output modes</a>
+    <a href="#checkpoint">4. Checkpoints &amp; state</a>
+    <a href="#watermark">5. Windows &amp; watermarks</a>
+    <a href="#sim">6. Watermark simulator ▶</a>
+    <a href="#exactly">7. foreachBatch &amp; exactly-once ▶</a>
+    <a href="#joins">8. Joins, dedup &amp; monitoring</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="model">
+    <h2>1. The streaming model</h2>
+    <ul>
+      <li>A stream is treated as an <b>unbounded table</b>: new records are appended rows. You write an ordinary DataFrame query; Spark runs it <b>incrementally</b>, processing only new data each time.</li>
+      <li>The default engine is <b>micro-batch</b>: every trigger, the driver reads new offsets from the source, runs a small batch job over them, writes to the sink and records progress. Latency is typically hundreds of milliseconds to seconds. (Continuous processing, with millisecond latency, is experimental and limited.)</li>
+      <li><b>Stateless</b> queries (filter, select, parse JSON, enrich with a static table) keep no memory between batches. <b>Stateful</b> queries (aggregations, windows, deduplication, stream-stream joins) keep a <b>state store</b> per partition that must be bounded with watermarks.</li>
+    </ul>
+<pre>events = (spark.readStream.format("kafka")
+    .option("kafka.bootstrap.servers", "ns.servicebus.windows.net:9093")    <span class="kw"># Event Hubs Kafka endpoint</span>
+    .option("subscribe", "clicks")
+    .option("startingOffsets", "latest")
+    .option("maxOffsetsPerTrigger", 500000)                                  <span class="kw"># rate limit per micro-batch</span>
+    .load()
+    .select(F.from_json(F.col("value").cast("string"), schema).alias("e")).select("e.*"))
+
+counts = (events
+    .withWatermark("event_ts", "10 minutes")
+    .groupBy(F.window("event_ts", "10 minutes"), "page")
+    .count())
+
+(counts.writeStream.format("delta")
+    .outputMode("append")
+    .option("checkpointLocation", "abfss://chk@acct.dfs.core.windows.net/clicks_10m")
+    .trigger(processingTime="1 minute")
+    .toTable("gold.page_counts_10m"))</pre>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="io">
+    <h2>2. Sources &amp; sinks</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Source / sink</th><th>Notes</th></tr>
+      <tr><td><b>Kafka</b> (and Azure Event Hubs, Amazon MSK)</td><td>Replayable offsets per partition, so restarts resume exactly; Kinesis via a connector on Databricks / EMR</td></tr>
+      <tr><td><b>Files</b> / <b>Auto Loader</b> (<code>cloudFiles</code>)</td><td>New files in a folder; Auto Loader tracks processed files in RocksDB, can use cloud notifications instead of listing, infers and evolves schema</td></tr>
+      <tr><td><b>Delta table</b> as source</td><td>Streams new commits of a table: the standard way to chain bronze → silver → gold; Change Data Feed exposes updates and deletes</td></tr>
+      <tr><td><b>Delta sink</b></td><td>Idempotent per batch (records the query id and batch id in the transaction log): exactly-once with a checkpoint</td></tr>
+      <tr><td><b>Kafka sink</b></td><td>At-least-once: a replayed batch can write duplicates; consumers must be idempotent</td></tr>
+      <tr><td><b>foreachBatch</b></td><td>Your function receives each micro-batch as a normal DataFrame and its batch id: MERGE, write to several sinks, call JDBC</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="modes">
+    <h2>3. Triggers &amp; output modes</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Trigger</th><th>Behaviour</th><th>Use</th></tr>
+      <tr><td>default (unspecified)</td><td>Next micro-batch starts as soon as the previous one ends</td><td>Lowest latency in micro-batch mode</td></tr>
+      <tr><td><code>processingTime="1 minute"</code></td><td>Batches start on a fixed interval</td><td>Predictable load, fewer small files</td></tr>
+      <tr><td><code>availableNow=True</code></td><td>Processes everything available (in several batches, respecting rate limits), then stops</td><td>Incremental batch jobs on a schedule: streaming semantics, batch cost</td></tr>
+      <tr><td><code>once=True</code></td><td>One batch with all available data, then stops (deprecated in favour of availableNow)</td><td>Legacy</td></tr>
+      <tr><td><code>continuous="1 second"</code></td><td>Long-running tasks, millisecond latency, at-least-once, map-like queries only</td><td>Rare</td></tr>
+    </table></div>
+    <ul>
+      <li><b>append</b>: only rows that will never change are emitted. For aggregations that means a window is written once the watermark passes its end. Required by file and Delta sinks for aggregations.</li>
+      <li><b>update</b>: rows changed in this batch are emitted (upserts downstream, usually through foreachBatch with MERGE).</li>
+      <li><b>complete</b>: the whole result table every batch; only for small aggregations; state is never dropped.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="checkpoint">
+    <h2>4. Checkpoints &amp; state</h2>
+    <ul>
+      <li>The <b>checkpoint location</b> stores: <code>offsets/</code> (the write-ahead log of what each batch will read, written before processing), <code>commits/</code> (written after the sink succeeded), <code>state/</code> (state store snapshots and deltas), and <code>metadata</code> (the query id).</li>
+      <li>On restart, a batch with an offset entry but no commit is <b>re-run with the same offsets</b>. With a replayable source and an idempotent sink this gives end-to-end <b>exactly-once</b>.</li>
+      <li>One checkpoint per query, never shared. Deleting it means starting over (from <code>startingOffsets</code>), which causes duplicates or gaps.</li>
+      <li>Some query changes are not allowed with an existing checkpoint: changing stateful operators, grouping keys, the number of shuffle partitions for state, or the source. Plan a new checkpoint and a backfill for those.</li>
+      <li><b>State store</b>: HDFS-backed (in JVM memory) by default; the <b>RocksDB</b> provider keeps large state off-heap on local disk, avoiding GC problems with millions of keys.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="watermark">
+    <h2>5. Windows &amp; watermarks</h2>
+<pre>F.window("event_ts", "10 minutes")                    <span class="kw"># tumbling: 12:00-12:10, 12:10-12:20 ...</span>
+F.window("event_ts", "10 minutes", "5 minutes")       <span class="kw"># sliding: each event in two windows</span>
+F.session_window("event_ts", "30 minutes")            <span class="kw"># session: closes after 30 minutes of inactivity per key</span></pre>
+    <ul>
+      <li><b>Event time</b> (when it happened) differs from <b>processing time</b> (when Spark sees it). Mobile apps, retries and partitions that lag make events arrive late and out of order.</li>
+      <li>A <b>watermark</b> = max event time seen so far − allowed delay. It is recomputed at the end of each micro-batch and used by the next one.</li>
+      <li>State for a window is dropped once the watermark passes the window’s end; in append mode that is also when the window is emitted. Events older than the watermark are dropped.</li>
+      <li>Trade-off: a longer delay accepts more late data but delays results (append mode) and keeps more state. Data later than the delay needs a separate correction path (for example a daily batch recompute).</li>
+      <li>With multiple input streams, the global watermark is the minimum across them by default (<code>spark.sql.streaming.multipleWatermarkPolicy</code>).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="sim">
+    <h2>6. Watermark simulator ▶</h2>
+    <p class="lead">Twenty click events arrive between 12:00 and 12:50; some are late. A micro-batch runs every 5 minutes and counts events per event-time window. Step through the batches and watch the watermark (orange), dropped events (red) and emitted rows. In the timeline, left to right is event time and each row down is a later micro-batch.</p>
+    <div class="form">
+      <label><span>Watermark delay <b id="wm-dv"></b></span><input type="range" id="wm-d" min="0" max="30" step="1" value="10"></label>
+      <label class="ck"><input type="checkbox" id="wm-none"> No watermark</label>
+      <label><span>Window size</span><select id="wm-w"><option value="5">5 minutes</option><option value="10" selected>10 minutes</option><option value="15">15 minutes</option></select></label>
+      <label><span>Output mode</span><select id="wm-m"><option value="append" selected>append</option><option value="update">update</option><option value="complete">complete</option></select></label>
+      <label><span>Show up to batch <b id="wm-bv"></b></span><input type="range" id="wm-b" min="1" max="10" step="1" value="10"></label>
+    </div>
+    <div class="tl" id="wm-tl"></div>
+    <div class="kpis" id="wm-kpis"></div>
+    <div class="grid2">
+      <div class="tablewrap" id="wm-batches"></div>
+      <div class="tablewrap" id="wm-state"></div>
+    </div>
+    <div class="callout info" id="wm-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="exactly">
+    <h2>7. foreachBatch &amp; exactly-once ▶</h2>
+<pre>def upsert(batch_df, batch_id):
+    latest = (batch_df.withColumn("rn", F.row_number().over(
+                  Window.partitionBy("order_id").orderBy(F.desc("updated_at"))))
+              .filter("rn = 1").drop("rn"))                              <span class="kw"># one row per key inside the batch</span>
+    (DeltaTable.forName(spark, "silver.orders").alias("t")
+       .merge(latest.alias("s"), "t.order_id = s.order_id")
+       .whenMatchedUpdateAll("s.updated_at &gt; t.updated_at")
+       .whenNotMatchedInsertAll()
+       .execute())
+
+(orders_stream.writeStream.foreachBatch(upsert)
+   .option("checkpointLocation", ".../chk/orders_upsert")
+   .trigger(availableNow=True).start())
+
+<span class="kw"># plain appends inside foreachBatch: make them idempotent with Delta’s txn options</span>
+batch_df.write.format("delta").option("txnAppId", "orders_upsert").option("txnVersion", batch_id).mode("append").saveAsTable("t")</pre>
+    <p>Exactly-once needs three things: a <b>replayable source</b> (offsets), a <b>checkpoint</b> recording what was committed, and an <b>idempotent sink</b> so a re-run batch doesn’t add data twice. Simulate a crash between writing to the sink and committing the batch:</p>
+    <div class="form">
+      <label><span>Sink</span><select id="ex-s">
+        <option value="delta" selected>writeStream to Delta (built-in sink)</option>
+        <option value="fb_append">foreachBatch: plain Delta append</option>
+        <option value="fb_txn">foreachBatch: append with txnAppId + txnVersion</option>
+        <option value="fb_merge">foreachBatch: MERGE on key</option>
+        <option value="kafka">writeStream to Kafka</option>
+        <option value="jdbc">foreachBatch: JDBC INSERT</option>
+      </select></label>
+      <label><span>Failure</span><select id="ex-f">
+        <option value="after" selected>crash after sink write, before commit</option>
+        <option value="before">crash before sink write</option>
+        <option value="delete">checkpoint deleted, restart from earliest</option>
+        <option value="deleteLatest">checkpoint deleted, restart from latest</option>
+      </select></label>
+    </div>
+    <div class="steps" id="ex-steps"></div>
+    <div class="kpis" id="ex-kpis"></div>
+    <div class="callout info" id="ex-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="joins">
+    <h2>8. Joins, dedup &amp; monitoring</h2>
+    <ul>
+      <li><b>Stream-static join</b>: enrich each batch with a Delta dimension; the static side is re-read each batch (Delta) so updates appear. Stateless.</li>
+      <li><b>Stream-stream join</b>: both sides buffered in state; needs watermarks on both and a time-range condition (<code>click_ts BETWEEN imp_ts AND imp_ts + INTERVAL 1 HOUR</code>) so state can be dropped. Outer joins emit unmatched rows only once the watermark passes.</li>
+      <li><b>Deduplication</b>: <code>dropDuplicates(["event_id", "event_ts"])</code> with a watermark, or <code>dropDuplicatesWithinWatermark(["event_id"])</code> (Spark 3.5) when retries carry different timestamps.</li>
+      <li><b>Arbitrary state</b>: <code>applyInPandasWithState</code> / <code>transformWithState</code> (Spark 4) for sessions, alerts and custom timeouts.</li>
+      <li><b>Monitoring</b>: <code>query.lastProgress</code> and <code>StreamingQueryListener</code> report inputRowsPerSecond vs processedRowsPerSecond, batch duration, state rows and memory, and watermark. If processing rate stays below input rate, the stream falls behind: Kafka consumer lag grows.</li>
+      <li><b>Falling behind</b>: scale the cluster, raise source partitions, cut per-batch work (avoid collect, heavy UDFs), tune <code>maxOffsetsPerTrigger</code> / <code>maxFilesPerTrigger</code>, use RocksDB state, and compact small files the sink produces.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>How does Structured Streaming achieve exactly-once?</summary>The source must be replayable (Kafka offsets, files, Delta versions). Before each micro-batch, the planned offsets are written to the checkpoint’s offset log; after the sink succeeds, a commit entry is written. On failure, the uncommitted batch is replayed with the same offsets, so the sink must be idempotent: the Delta sink records the batch id in its transaction log, and in foreachBatch you use MERGE or txnAppId/txnVersion. Kafka and JDBC appends are at-least-once unless you deduplicate.</details>
+    <details><summary>What is a watermark and what happens to late data?</summary>The watermark is the maximum event time seen minus a delay threshold. It tells Spark when it can finalize windows and drop their state. Events within the delay are aggregated into their windows; events older than the watermark are dropped (not guaranteed immediately, but guaranteed eventually). In append mode a window is emitted only after the watermark passes its end, so the delay also adds output latency.</details>
+    <details><summary>append vs update vs complete?</summary>Append emits only final rows (needs a watermark for aggregations; required for file/Delta sinks). Update emits rows that changed in each batch: lower latency, but the sink must upsert. Complete rewrites the entire result each batch: only for small aggregates, and state is never dropped.</details>
+    <details><summary>Why use trigger(availableNow=True)?</summary>It runs the stream as an incremental batch job: process everything new since the last checkpoint, in rate-limited batches, then stop. You get exactly-once incremental processing with the checkpoint, but pay for compute only when the scheduled job runs. Ideal for hourly or daily pipelines with Auto Loader or Delta sources.</details>
+    <details><summary>Your streaming job’s state keeps growing until executors fail. Why?</summary>A stateful operation without a watermark (or with a huge delay): aggregations, dropDuplicates or stream-stream joins keep every key forever. Add a watermark and a time-bounded condition, include the event time in dedup keys, use the RocksDB state store for large state, and check numRowsTotal in the state metrics.</details>
+    <details><summary>Can you change a streaming query and keep its checkpoint?</summary>Stateless changes (filters, projections, adding a sink option) are generally fine. Changing stateful operators, aggregation keys, windows, the source, or the number of shuffle partitions is not compatible with the existing state. Then you start a new checkpoint, reprocess from a known point (for example a Delta version or Kafka timestamp), and make the sink idempotent so overlap doesn’t duplicate.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  // [id, event minute, arrival minute] after 12:00
+  const EVENTS = [[1, 1, 2], [2, 3, 4], [3, 7, 8], [4, 6, 9], [5, 12, 13], [6, 4, 14], [7, 15, 16], [8, 18, 19], [9, 9, 21], [10, 22, 23],
+    [11, 26, 27], [12, 14, 28], [13, 31, 32], [14, 24, 33], [15, 35, 36], [16, 8, 38], [17, 41, 42], [18, 33, 44], [19, 47, 48], [20, 44, 49]];
+  const BATCH = 5, NB = 10;
+  const t = m => m < 0 ? '11:' + String(60 + m).padStart(2, '0') : '12:' + String(m).padStart(2, '0');
+  const winLabel = (s, W) => t(s) + '–' + (s + W >= 60 ? '13:' + String(s + W - 60).padStart(2, '0') : t(s + W));
+
+  function run(o) {
+    // o: {delay, none, W, mode, upto}
+    const state = new Map();          // window start -> count
+    const truth = new Map();
+    const batches = [];
+    let wm = -Infinity, maxEt = -Infinity;
+    const emittedFinal = new Map();   // append mode: window -> count emitted
+    const evStatus = {};
+    EVENTS.forEach(([id, et]) => { const w = Math.floor(et / o.W) * o.W; truth.set(w, (truth.get(w) || 0) + 1); });
+    for (let b = 1; b <= o.upto; b++) {
+      const lo = (b - 1) * BATCH, hi = b * BATCH;
+      const arr = EVENTS.filter(e => e[2] > lo && e[2] <= hi);
+      const wmUsed = wm, dropped = [], accepted = [], changed = new Set();
+      arr.forEach(([id, et]) => {
+        if (!o.none && o.mode !== 'complete' && et < wmUsed) { dropped.push(id); evStatus[id] = 'late'; return; }
+        const w = Math.floor(et / o.W) * o.W;
+        // a window already finalized (evicted) is gone: this only happens if et >= wm but window end <= wm, impossible since end > et
+        state.set(w, (state.get(w) || 0) + 1); changed.add(w); accepted.push(id); evStatus[id] = 'ok';
+      });
+      let out = [];
+      if (o.mode === 'complete') out = [...state.entries()].sort((a, b) => a[0] - b[0]).map(([w, c]) => ({ w, c }));
+      else if (o.mode === 'update') out = [...changed].sort((a, b) => a - b).map(w => ({ w, c: state.get(w) }));
+      // eviction by the watermark used in this batch
+      if (!o.none && o.mode !== 'complete') {
+        [...state.keys()].sort((a, b) => a - b).forEach(w => {
+          if (w + o.W <= wmUsed) {
+            if (o.mode === 'append') { out.push({ w, c: state.get(w) }); emittedFinal.set(w, state.get(w)); }
+            state.delete(w);
+          }
+        });
+      }
+      arr.forEach(([, et]) => { maxEt = Math.max(maxEt, et); });
+      if (!o.none) wm = Math.max(wm, maxEt - o.delay);
+      batches.push({ b, at: hi, ids: arr.map(e => e[0]), dropped, accepted, wmUsed, wmNext: wm, out });
+    }
+    const totalDropped = batches.reduce((n, x) => n + x.dropped.length, 0);
+    const emittedRows = batches.reduce((n, x) => n + x.out.length, 0);
+    // correctness of append output vs truth
+    let wrongFinal = 0;
+    emittedFinal.forEach((c, w) => { if (c !== truth.get(w)) wrongFinal++; });
+    return { batches, state, truth, emittedFinal, totalDropped, emittedRows, wrongFinal, evStatus, wm, appendInvalid: o.none && o.mode === 'append' };
+  }
+
+  function render() {
+    const o = { delay: +$('wm-d').value, none: $('wm-none').checked, W: +$('wm-w').value, mode: $('wm-m').value, upto: +$('wm-b').value };
+    $('wm-dv').textContent = o.delay + ' min'; $('wm-bv').textContent = o.upto + ' (' + t(o.upto * BATCH) + ')';
+    $('wm-d').disabled = o.none;
+    const r = run(o);
+    // timeline: x = event time 0..55, y lane by arrival batch
+    const X = m => (m / 56 * 96 + 2).toFixed(2) + '%';
+    let h = '';
+    for (let w = 0; w <= 50; w += o.W) h += '<div class="win" style="left:' + X(w) + '"><span>' + t(w) + '</span></div>';
+    EVENTS.forEach(([id, et, at], i) => {
+      const b = Math.ceil(at / BATCH), st = b > o.upto ? 'future' : r.evStatus[id] === 'late' ? 'late' : 'ok';
+      h += '<div class="ev ' + st + '" style="left:' + X(et) + ';top:' + (4 + (b - 1) * 22 + (i % 2) * 10) + 'px" title="e' + id + ': event ' + t(et) + ', arrives ' + t(at) + '">' + id + '</div>';
+    });
+    const last = r.batches[r.batches.length - 1];
+    if (!o.none && isFinite(last.wmNext)) h += '<div class="wm" style="left:' + X(Math.max(0, last.wmNext)) + '"><span>watermark ' + t(last.wmNext) + '</span></div>';
+    $('wm-tl').innerHTML = h;
+    // batches table
+    $('wm-batches').innerHTML = '<table><tr><th>Batch</th><th>Arrived</th><th>Watermark used</th><th>Dropped</th><th>Output rows</th></tr>' + r.batches.map(x => '<tr' + (x.b === o.upto ? ' class="cur"' : '') + '><td>' + x.b + ' (' + t(x.at) + ')</td><td>' + (x.ids.map(i => 'e' + i).join(' ') || '–') + '</td><td>' + (o.none || o.mode === 'complete' ? 'n/a' : isFinite(x.wmUsed) ? t(x.wmUsed) : 'none yet') + '</td><td class="drop">' + (x.dropped.map(i => 'e' + i).join(' ') || '') + '</td><td class="emit">' + (r.appendInvalid ? '' : x.out.map(w => winLabel(w.w, o.W) + ': ' + w.c).join('<br>')) + '</td></tr>').join('') + '</table>';
+    const keys = [...new Set([...r.truth.keys()])].sort((a, b) => a - b);
+    $('wm-state').innerHTML = '<table><tr><th>Window</th><th>In state now</th><th>Final output</th><th>True count</th></tr>' + keys.map(w => {
+      const fin = r.emittedFinal.get(w);
+      return '<tr><td>' + winLabel(w, o.W) + '</td><td>' + (r.state.has(w) ? r.state.get(w) : '–') + '</td><td class="' + (fin !== undefined && fin !== r.truth.get(w) ? 'drop' : fin !== undefined ? 'emit' : '') + '">' + (o.mode !== 'append' ? 'n/a' : fin !== undefined ? fin : 'not yet') + '</td><td>' + r.truth.get(w) + '</td></tr>';
+    }).join('') + '</table>';
+    $('wm-kpis').innerHTML = [
+      ['Watermark now', o.none || o.mode === 'complete' ? 'none' : isFinite(last.wmNext) ? t(last.wmNext) : '–', '', o.none ? 'no withWatermark' : 'max event time − ' + o.delay + ' min'],
+      ['Late events dropped', r.totalDropped, r.totalDropped > 2 ? 'bad' : r.totalDropped ? 'meh' : 'good', 'of ' + EVENTS.filter(e => Math.ceil(e[2] / BATCH) <= o.upto).length + ' arrived'],
+      ['Windows in state', r.state.size, r.state.size > 5 ? 'meh' : 'good', o.none || o.mode === 'complete' ? 'never dropped' : 'dropped when watermark passes the end'],
+      ['Rows written', r.appendInvalid ? 'error' : r.emittedRows, r.appendInvalid ? 'bad' : '', o.mode]].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const n = [];
+    if (r.appendInvalid) n.push('AnalysisException: append output mode is not supported for streaming aggregations without a watermark, because Spark could never know a window is final. Add withWatermark or use update / complete mode.');
+    else if (o.none || o.mode === 'complete') n.push('Without eviction, all ' + r.state.size + ' windows stay in state forever. Fine for 20 events, fatal for a stream running for months.');
+    if (r.totalDropped) n.push('Dropped as too late: ' + r.batches.flatMap(x => x.dropped).map(i => { const e = EVENTS[i - 1]; return 'e' + i + ' (happened ' + t(e[1]) + ', arrived ' + t(e[2]) + ')'; }).join(', ') + '.');
+    if (o.mode === 'append' && !o.none) {
+      const pending = keys.filter(w => !r.emittedFinal.has(w)).length;
+      if (pending) n.push(pending + ' window' + (pending > 1 ? 's are' : ' is') + ' not written yet: append mode waits until the watermark passes the window end' + (o.upto === NB ? ', and with no newer events the watermark stops moving, so the last windows wait for the next data.' : '.'));
+      if (r.wrongFinal) n.push(r.wrongFinal + ' written window' + (r.wrongFinal > 1 ? 's have' : ' has') + ' a final count lower than the truth because late events were dropped. A longer delay fixes it at the cost of later output.');
+    }
+    if (o.mode === 'update' && !o.none) n.push('Update mode writes a window each time its count changes, so the sink must upsert by window (MERGE in foreachBatch).');
+    $('wm-note').innerHTML = n.join(' ') || 'Every event arrived within the allowed delay.';
+    return r;
+  }
+  ['wm-d', 'wm-b'].forEach(id => { $(id).oninput = render; });
+  ['wm-none', 'wm-w', 'wm-m'].forEach(id => { $(id).onchange = render; });
+  render();
+
+  // ---- exactly-once sink simulator ----
+  const SINKS = {
+    delta: { name: 'Delta sink', idem: true, how: 'The Delta sink writes the query id and batch id into the commit; a replayed batch id is skipped.' },
+    fb_append: { name: 'foreachBatch append', idem: false, how: 'A plain append inside foreachBatch knows nothing about batch ids: the replay appends the same rows again.' },
+    fb_txn: { name: 'append with txnAppId/txnVersion', idem: true, how: 'Delta records (txnAppId, txnVersion = batch_id) and ignores a write whose version was already committed.' },
+    fb_merge: { name: 'foreachBatch MERGE', idem: true, how: 'MERGE on the key updates the same rows again with the same values: the result is identical.' },
+    kafka: { name: 'Kafka sink', idem: false, how: 'The Kafka sink is at-least-once: the replay publishes the batch’s messages again. Consumers must deduplicate.' },
+    jdbc: { name: 'JDBC INSERT', idem: false, how: 'Plain INSERTs add the rows again (or fail on a primary key). Use an upsert (MERGE / ON CONFLICT) keyed on business keys, or record the batch id in the target.' }
+  };
+  function sink(s, f) {
+    const k = SINKS[s];
+    const steps = [], rows = { expected: 3000 };
+    steps.push({ c: '', t: 'Batch 41: offsets 10,000–11,000 written to offsets/41' });
+    if (f === 'before') {
+      steps.push({ c: 'crash', t: 'Driver crashes before the sink write' });
+      steps.push({ c: 're', t: 'Restart: offsets/41 has no commit, so batch 41 re-runs with the same offsets' });
+      steps.push({ c: '', t: 'Sink write succeeds, commits/41 written' });
+      return { steps, written: 3000, dup: 0, lost: 0, verdict: 'exactly-once', why: 'Nothing reached the sink before the crash, so the replay writes it once. Any sink is safe for this failure.' };
+    }
+    if (f === 'after') {
+      steps.push({ c: '', t: 'Sink write of 1,000 rows succeeds' });
+      steps.push({ c: 'crash', t: 'Driver crashes before commits/41 is written' });
+      steps.push({ c: 're', t: 'Restart: batch 41 re-runs with the same offsets, same batch id' });
+      steps.push({ c: '', t: k.idem ? 'Sink recognizes the replay: no new data' : 'Sink writes the 1,000 rows again' });
+      return { steps, written: k.idem ? 3000 : 4000, dup: k.idem ? 0 : 1000, lost: 0, verdict: k.idem ? 'exactly-once' : 'at-least-once', why: k.how };
+    }
+    if (f === 'delete') {
+      steps.push({ c: '', t: 'Batches 0–41 committed; 3,000 rows in the sink' });
+      steps.push({ c: 'crash', t: 'Checkpoint folder deleted' });
+      steps.push({ c: 're', t: 'New query id, startingOffsets = earliest: all retained Kafka data is read again' });
+      const dup = s === 'fb_merge' ? 0 : 3000;
+      return { steps, written: 3000 + dup, dup, lost: 0, verdict: dup ? 'duplicates' : 'exactly-once (by key)', why: s === 'fb_merge' ? 'Only a MERGE on business keys survives a full replay: rows are updated to the same values.' : s === 'delta' || s === 'fb_txn' ? 'The batch ids restart from 0 under a new query id (or the same txnVersion numbers mean different data), so Delta’s idempotency no longer applies: everything is appended again.' : 'Everything is written again.' };
+    }
+    steps.push({ c: '', t: 'Batches 0–41 committed; 3,000 rows in the sink' });
+    steps.push({ c: 'crash', t: 'Checkpoint deleted while the job was down for 2 hours (600 new events)' });
+    steps.push({ c: 're', t: 'New query with startingOffsets = latest: reading starts at the current end' });
+    return { steps, written: 3000, dup: 0, lost: 600, verdict: 'data loss', why: 'Events produced while the job was down are skipped. Restart from a recorded offset or timestamp (startingOffsetsByTimestamp) and rely on an idempotent sink instead.' };
+  }
+  function renderSink() {
+    const r = sink($('ex-s').value, $('ex-f').value);
+    $('ex-steps').innerHTML = r.steps.map(s => '<div class="' + s.c + '">' + s.t + '</div>').join('');
+    $('ex-kpis').innerHTML = [['Guarantee', r.verdict, r.dup || r.lost ? 'bad' : 'good', ''], ['Rows in sink', r.written.toLocaleString(), '', 'should be ' + (3000 + r.lost).toLocaleString()], ['Duplicates', r.dup.toLocaleString(), r.dup ? 'bad' : 'good', ''], ['Lost', r.lost.toLocaleString(), r.lost ? 'bad' : 'good', '']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('ex-note').innerHTML = r.why;
+    return r;
+  }
+  ['ex-s', 'ex-f'].forEach(id => { $(id).onchange = renderSink; });
+  renderSink();
+
+  window.__streamSim = { run, sink, EVENTS };
+})();
+</script>
+</body>
+</html>

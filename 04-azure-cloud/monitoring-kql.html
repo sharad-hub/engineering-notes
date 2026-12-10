@@ -1,0 +1,550 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Azure Monitor, Application Insights &amp; KQL: Telemetry, Queries, Alerts, Cost (and CloudWatch, X-Ray)</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #2563eb; --c-soft: #dbeafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #172554; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .presets { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  .presets button { font-size: .8rem; }
+  textarea.kql { width: 100%; min-height: 128px; font: .86rem/1.45 Consolas, monospace; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; background: #0f172a; color: #e2e8f0; box-sizing: border-box; resize: vertical; }
+  .qerr { color: var(--bad); font: .84rem Consolas, monospace; margin: 6px 0; }
+  .qmeta { color: var(--muted); font-size: .78rem; margin: 4px 0; }
+  .qres { max-height: 340px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
+  .qres table { margin: 0; font: .8rem Consolas, monospace; }
+  .qres th { position: sticky; top: 0; background: var(--card); }
+  svg.chart { width: 100%; height: 190px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; margin-top: 8px; }
+  svg.chart text { font: 11px "Segoe UI", sans-serif; fill: var(--muted); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#2563eb">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure Cloud topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>📈 Monitoring &amp; KQL</h1>
+    <p>Part 12 of the Azure &amp; AWS Cloud series. The Azure Monitor family, instrumenting .NET with OpenTelemetry, how Application Insights correlates requests and dependencies, KQL from the ground up, alerts that people trust, sampling and log ingestion cost, workspace design, and CloudWatch / X-Ray. With a working KQL playground over sample telemetry and an ingestion cost simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#family">1. The Azure Monitor family</a>
+    <a href="#otel">2. Instrumenting .NET</a>
+    <a href="#kql">3. KQL essentials</a>
+    <a href="#play">4. KQL playground ▶</a>
+    <a href="#alerts">5. Alerts people trust</a>
+    <a href="#cost">6. Sampling &amp; cost simulator ▶</a>
+    <a href="#design">7. Workspace design</a>
+    <a href="#aws">8. The AWS side</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="family">
+    <h2>1. The Azure Monitor family</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Piece</th><th>What it holds</th><th>Use for</th></tr>
+      <tr><td><b>Platform metrics</b></td><td>Numeric time series emitted by every resource (CPU, requests, DTU, queue length), 93 days</td><td>Fast, cheap alerts and autoscale</td></tr>
+      <tr><td><b>Log Analytics workspace</b></td><td>Tables of logs queried with KQL: resource logs (via diagnostic settings), activity log, app telemetry, container logs, custom tables</td><td>Investigation, log alerts, workbooks</td></tr>
+      <tr><td><b>Application Insights</b></td><td>APM on top of a workspace: requests, dependencies, exceptions, traces, page views, availability tests, application map, live metrics</td><td>Distributed tracing and app health</td></tr>
+      <tr><td><b>Managed Prometheus + Managed Grafana</b></td><td>Prometheus metrics from AKS and apps, Grafana dashboards</td><td>Kubernetes and high-cardinality metrics</td></tr>
+      <tr><td><b>Container insights</b></td><td>Node/pod inventory, stdout/stderr logs from AKS</td><td>Cluster troubleshooting (see the AKS lesson)</td></tr>
+      <tr><td>Alerts, action groups, workbooks, dashboards</td><td>Rules on metrics/logs, notifications and automation, interactive reports</td><td>Operations</td></tr>
+    </table></div>
+    <p>Resource logs are <b>not</b> collected until you add a <b>diagnostic setting</b> to send them to a workspace (or storage / Event Hubs). Enforce that with Azure Policy (DeployIfNotExists) so every new resource is covered.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="otel">
+    <h2>2. Instrumenting .NET</h2>
+<pre><span class="kw">// Azure Monitor OpenTelemetry distro: traces, metrics and logs with one call</span>
+builder.Services.AddOpenTelemetry()
+    .UseAzureMonitor(o =&gt; o.SamplingRatio = 0.25f)                   <span class="kw">// connection string from APPLICATIONINSIGHTS_CONNECTION_STRING</span>
+    .ConfigureResource(r =&gt; r.AddService("orders-api"))                <span class="kw">// becomes cloud_RoleName</span>
+    .WithTracing(t =&gt; t.AddSource("Orders"))                          <span class="kw">// your own ActivitySource spans</span>
+    .WithMetrics(m =&gt; m.AddMeter("Orders"));
+
+static readonly ActivitySource Source = new("Orders");
+static readonly Counter&lt;long&gt; Placed = new Meter("Orders").CreateCounter&lt;long&gt;("orders.placed");
+
+using var activity = Source.StartActivity("PriceOrder");
+activity?.SetTag("tenant.id", tenantId);
+Placed.Add(1, new KeyValuePair&lt;string, object?&gt;("tenant.tier", tier));
+logger.LogInformation("Order {OrderId} priced at {Total}", id, total);   <span class="kw">// structured: becomes customDimensions</span></pre>
+    <ul>
+      <li>Incoming HTTP becomes a <b>request</b>; outgoing HTTP, SQL, Service Bus and Azure SDK calls become <b>dependencies</b>; logs become <b>traces</b>; unhandled exceptions become <b>exceptions</b>.</li>
+      <li>The W3C <code>traceparent</code> header carries the trace id across services (and through Service Bus message properties), so every item of one user action shares <b>operation_Id</b> and the application map shows the call graph.</li>
+      <li>Use structured logging with message templates; never string-interpolate logs. Add tenant, user tier and feature flags as dimensions, not high-cardinality values like full URLs with ids in metric names.</li>
+      <li>Health and liveness probes create lots of telemetry: filter them out with a processor or sampling override.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="kql">
+    <h2>3. KQL essentials</h2>
+    <p>A Kusto query starts from a table and pipes rows through operators, top to bottom. Filter early (time first), aggregate, then shape.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Operator</th><th>Example</th><th>Purpose</th></tr>
+      <tr><td><code>where</code></td><td><code>where timestamp &gt; ago(1h) and success == false</code></td><td>Filter rows; put the time filter first</td></tr>
+      <tr><td><code>summarize … by</code></td><td><code>summarize count(), percentile(duration, 95) by name, bin(timestamp, 5m)</code></td><td>Group and aggregate</td></tr>
+      <tr><td><code>extend</code></td><td><code>extend failRate = round(100.0 * failed / total, 1)</code></td><td>Add computed columns</td></tr>
+      <tr><td><code>project</code> / <code>project-away</code></td><td><code>project timestamp, name, duration</code></td><td>Choose columns</td></tr>
+      <tr><td><code>order by</code> / <code>top</code> / <code>take</code></td><td><code>top 10 by duration desc</code></td><td>Sort and limit</td></tr>
+      <tr><td><code>join</code></td><td><code>requests | join kind=inner (dependencies) on operation_Id</code></td><td>Correlate tables</td></tr>
+      <tr><td><code>render</code></td><td><code>render timechart</code></td><td>Visualize</td></tr>
+      <tr><td>String operators</td><td><code>has</code> (whole term, indexed, fast), <code>contains</code> (substring, slower), <code>startswith</code>, <code>=~</code> (case-insensitive equals)</td><td>Prefer <code>has</code> over <code>contains</code></td></tr>
+    </table></div>
+    <p>Application Insights schema names differ between the classic view (<code>requests</code>, <code>duration</code>, <code>cloud_RoleName</code>) and the workspace tables (<code>AppRequests</code>, <code>DurationMs</code>, <code>AppRoleName</code>). The playground below uses the classic names.</p>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="play">
+    <h2>4. KQL playground ▶</h2>
+    <p class="lead">A small KQL engine running in your browser over two hours of generated telemetry for an orders API and a payments API. Something went wrong in the last 30 minutes: find it. Tables: <code>requests</code>, <code>dependencies</code>, <code>exceptions</code>. Supported: <code>where</code>, <code>summarize … by</code> (count, countif, avg, sum, min, max, dcount, percentile), <code>extend</code>, <code>project</code>, <code>project-away</code>, <code>order by</code>, <code>top</code>, <code>take</code>, <code>count</code>, <code>distinct</code>, <code>render timechart</code>; functions <code>ago</code>, <code>bin</code>, <code>round</code>, <code>iff</code>, <code>tostring</code>, <code>strlen</code>, <code>tolower</code>.</p>
+    <div class="presets" id="kq-presets"></div>
+    <textarea class="kql" id="kq-q" spellcheck="false"></textarea>
+    <div style="margin-top:6px"><button id="kq-run">Run query ▶</button> <span class="qmeta">Ctrl+Enter runs it</span></div>
+    <div class="qerr" id="kq-err"></div>
+    <div class="qmeta" id="kq-meta"></div>
+    <div class="qres" id="kq-res"></div>
+    <svg class="chart" id="kq-chart" viewBox="0 0 600 190" preserveAspectRatio="none" style="display:none"></svg>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="alerts">
+    <h2>5. Alerts people trust</h2>
+    <ul>
+      <li><b>Metric alerts</b> evaluate every minute on platform or custom metrics: cheap and fast. <b>Dynamic thresholds</b> learn seasonality, useful when “normal” varies by hour.</li>
+      <li><b>Log search alerts</b> run a KQL query on a schedule (e.g. every 5 minutes over the last 15): flexible but delayed by ingestion latency (typically a few minutes) and billed per rule.</li>
+      <li><b>Alert on symptoms users feel</b> (error rate, latency SLO, failed availability tests), not on every cause (CPU 80%). Causes go on dashboards.</li>
+      <li><b>SLO burn-rate alerts</b>: page when the error budget burns fast (e.g. 14× over 1 hour), open a ticket when it burns slowly (e.g. 3× over 6 hours).</li>
+      <li><b>Action groups</b>: email, SMS, push, webhook, ITSM, Logic App, Function, runbook. Use alert processing rules to suppress during maintenance.</li>
+      <li>Every alert needs an owner and a runbook link; delete alerts that nobody acts on.</li>
+    </ul>
+<pre><span class="kw">// Log alert: payment failure rate above 5% in the last 10 minutes, with at least 50 calls</span>
+requests
+| where timestamp &gt; ago(10m) and name == "POST /payments"
+| summarize total = count(), failed = countif(success == false)
+| extend failRate = 100.0 * failed / total
+| where total &gt;= 50 and failRate &gt; 5</pre>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="cost">
+    <h2>6. Sampling &amp; cost simulator ▶</h2>
+    <p class="lead">Log Analytics bills mostly by GB ingested. Estimate the telemetry volume of an API and see what sampling, log levels and table plans do. Item sizes and prices are rough approximations (pay-as-you-go analytics logs around $2.30/GB, basic/auxiliary logs much cheaper).</p>
+    <div class="form">
+      <label><span>Requests per second <b id="co-rv"></b></span><input type="range" id="co-r" min="1" max="5000" step="1" value="300"></label>
+      <label><span>Dependencies per request <b id="co-dv"></b></span><input type="range" id="co-d" min="0" max="20" step="1" value="4"></label>
+      <label><span>Log lines per request <b id="co-tv"></b></span><input type="range" id="co-t" min="0" max="30" step="1" value="6"></label>
+      <label><span>Sampling: keep <b id="co-sv"></b></span><input type="range" id="co-s" min="1" max="100" step="1" value="100"></label>
+      <label><span>Minimum log level</span><select id="co-l"><option value="1">Debug</option><option value="0.5" selected>Information</option><option value="0.1">Warning</option></select></label>
+      <label><span>Retention <b id="co-retv"></b></span><input type="range" id="co-ret" min="30" max="730" step="10" value="90"></label>
+      <label><span>Traces table plan</span><select id="co-p"><option value="analytics">Analytics (full KQL, alerts)</option><option value="basic">Basic (cheap, limited queries)</option></select></label>
+    </div>
+    <div class="kpis" id="co-kpis"></div>
+    <div class="callout info" id="co-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="design">
+    <h2>7. Workspace design</h2>
+    <ul>
+      <li>Start with <b>as few workspaces as possible</b>: one per region and environment (or one central one), to make cross-resource queries and access simple. Split for data residency, very different retention needs, or billing separation.</li>
+      <li>Control access with <b>resource-context RBAC</b> (people see logs of resources they can access) and table-level RBAC for sensitive tables.</li>
+      <li><b>Data collection rules</b> (DCRs) filter and transform data at ingestion with KQL, e.g. drop health checks or mask PII before you pay for it.</li>
+      <li><b>Table plans</b>: Analytics for data you alert on and query often; Basic / Auxiliary for verbose logs you query rarely; long-term retention (archive) up to 12 years with search jobs to bring data back.</li>
+      <li><b>Commitment tiers</b> (from 100 GB/day) discount ingestion; a dedicated cluster for very large volumes and customer-managed keys.</li>
+      <li>Export to storage or Event Hubs for a SIEM (Microsoft Sentinel uses the same workspace).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="aws">
+    <h2>8. The AWS side</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Azure</th><th>AWS</th><th>Notes</th></tr>
+      <tr><td>Platform metrics</td><td>CloudWatch metrics</td><td>Detailed (1-minute) monitoring costs extra on EC2</td></tr>
+      <tr><td>Log Analytics + KQL</td><td>CloudWatch Logs + Logs Insights query language (also SQL and OpenSearch PPL)</td><td>Or OpenSearch / Athena on S3 for large volumes</td></tr>
+      <tr><td>Application Insights</td><td>X-Ray, CloudWatch Application Signals</td><td>Both ingest OpenTelemetry (ADOT is AWS’s OTel distribution)</td></tr>
+      <tr><td>Diagnostic settings</td><td>CloudWatch Logs subscriptions, service-specific logging (ALB access logs to S3), CloudTrail</td><td>Activity log ≈ CloudTrail</td></tr>
+      <tr><td>Managed Prometheus / Grafana</td><td>Amazon Managed Service for Prometheus / Managed Grafana</td><td></td></tr>
+      <tr><td>Availability tests</td><td>CloudWatch Synthetics canaries</td><td></td></tr>
+      <tr><td>Alerts + action groups</td><td>CloudWatch alarms + SNS</td><td>Composite alarms ≈ multi-condition alerts</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>Users report the checkout is slow. How do you investigate with Application Insights?</summary>Start broad: request duration and failure rate for the checkout operation over time (percentiles, not averages), split by role and instance. Open the slow samples in the end-to-end transaction view to see which dependency dominates. Query dependencies by target for p95 and failures in the same window, check exceptions for timeouts, and correlate with deployments and platform metrics (CPU, DTU, throttling). The application map shows which hop turned red.</details>
+    <details><summary>Why percentiles instead of averages?</summary>Latency distributions are skewed: a few very slow requests are invisible in the average but are exactly what users complain about. p95/p99 show the tail; p50 shows typical. SLOs are written on percentiles (“95% of requests under 300 ms”).</details>
+    <details><summary>Our Log Analytics bill doubled. What do you look at?</summary>The <code>Usage</code> table (or workspace insights) by data type and resource to find what grew. Typical culprits: debug logging left on, verbose container stdout, health checks, a chatty dependency, diagnostic settings sending everything. Fix with log levels, sampling, DCR transformations, Basic/Auxiliary plans for verbose tables, shorter retention, and a daily cap as a safety net (not as a design).</details>
+    <details><summary>How does sampling affect counts?</summary>Application Insights sampling keeps whole operations (all items with the same operation_Id) and records the sampling weight in <code>itemCount</code>. Queries should use <code>sum(itemCount)</code> instead of <code>count()</code> to estimate real volumes. Rare events can be missed at high sampling rates, so exclude exceptions or critical operations from sampling, and use metrics (pre-aggregated, unsampled) for alerting on rates.</details>
+    <details><summary>Metric alert or log alert?</summary>Metric alerts for anything available as a metric: near real-time, cheap, stateful. Log alerts when you need the flexibility of KQL (joins, custom conditions, per-tenant breakdowns), accepting a few minutes of ingestion delay and per-rule cost. Many teams emit custom metrics for critical business signals so they can use metric alerts.</details>
+    <details><summary>How do you trace a request across services and a message queue?</summary>W3C trace context: OpenTelemetry propagates <code>traceparent</code> in HTTP headers and in Service Bus / Event Hubs message properties, and the consumer starts its span as a child (or a link). All items share the operation id, so one query or the transaction view shows the full path, including the time spent waiting in the queue.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const NOW = Date.UTC(2026, 0, 15, 12, 0, 0), MIN = 60000;
+
+  // ---------- sample data ----------
+  function rng(seed) { return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  function makeData() {
+    const r = rng(42), requests = [], dependencies = [], exceptions = [];
+    const OPS = [['GET /orders', 30, 45], ['GET /orders/{id}', 25, 30], ['POST /orders', 15, 120], ['GET /products', 20, 25], ['POST /payments', 10, 350]];
+    const CITIES = ['Amsterdam', 'London', 'Berlin', 'Paris', 'Madrid'];
+    let n = 0;
+    for (let m = 0; m < 120; m++) {
+      for (let k = 0; k < 8; k++) {
+        let x = r() * 100, op = OPS[0];
+        for (const o of OPS) { if (x < o[1]) { op = o; break; } x -= o[1]; }
+        const name = op[0], ts = NOW - (120 - m) * MIN + Math.floor(r() * MIN);
+        const role = name === 'POST /payments' ? 'payments-api' : 'orders-api';
+        const id = 'op' + (0x10000 + n++).toString(16);
+        let duration = Math.round(op[2] * (0.5 + r() * 1.2) * (r() < 0.03 ? 6 : 1)), code = name.startsWith('POST') ? 201 : 200;
+        const incident = name === 'POST /payments' && m >= 90 && r() < 0.45;
+        if (incident) { duration = Math.round(10000 + r() * 400); code = 500; }
+        else if (name === 'GET /orders/{id}' && r() < 0.06) code = 404;
+        else if (name === 'POST /orders' && r() < 0.04) code = 400;
+        requests.push({ timestamp: ts, name, resultCode: String(code), duration, success: code < 400, cloud_RoleName: role, cloud_RoleInstance: role + '-' + Math.floor(r() * 3), client_City: CITIES[Math.floor(r() * CITIES.length)], operation_Id: id, itemCount: 1 });
+        const dep = (target, type, dur, ok, rc) => dependencies.push({ timestamp: ts + 2, target, type, name: type === 'SQL' ? 'SELECT orders' : type === 'Redis' ? 'GET product:*' : 'POST /v1/charges', duration: dur, success: ok, resultCode: rc, cloud_RoleName: role, operation_Id: id, itemCount: 1 });
+        if (name === 'GET /products') dep('redis-shop', 'Redis', Math.round(1 + r() * 3), true, '0');
+        else dep('sql-orders', 'SQL', Math.round(4 + r() * 30), true, '0');
+        if (name === 'POST /payments') {
+          if (incident) dep('api.payments-provider.example', 'HTTP', 10000, false, 'Canceled');
+          else dep('api.payments-provider.example', 'HTTP', Math.round(180 + r() * (m >= 90 ? 900 : 220)), true, '200');
+        }
+        if (incident) exceptions.push({ timestamp: ts + 10000, type: 'System.Threading.Tasks.TaskCanceledException', outerMessage: 'The request was canceled due to the configured HttpClient.Timeout of 10 seconds elapsing.', problemId: 'TaskCanceledException at PaymentsClient.ChargeAsync', cloud_RoleName: role, operation_Id: id, itemCount: 1 });
+        if (code === 400) exceptions.push({ timestamp: ts + 5, type: 'FluentValidation.ValidationException', outerMessage: 'Validation failed: Quantity must be greater than 0', problemId: 'ValidationException at OrdersEndpoints.Create', cloud_RoleName: role, operation_Id: id, itemCount: 1 });
+      }
+    }
+    return { requests, dependencies, exceptions };
+  }
+  const DATA = makeData();
+
+  // ---------- KQL engine (a small subset) ----------
+  const SPAN = { ms: 1, s: 1000, m: MIN, h: 60 * MIN, d: 1440 * MIN };
+  function tokenize(src) {
+    const re = /\s*(?:(\d+(?:\.\d+)?)(ms|s|m|h|d)?(?![\w])|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(==|!=|>=|<=|=~|!~|[(),<>+\-*\/%=!])|([A-Za-z_]\w*))/y;
+    const out = []; let m; re.lastIndex = 0;
+    while (re.lastIndex < src.length) {
+      const at = re.lastIndex;
+      if (/^\s*$/.test(src.slice(at))) break;
+      m = re.exec(src);
+      if (!m) throw new Error('Unexpected text near “' + src.slice(at).trim().slice(0, 15) + '”');
+      if (m[1] !== undefined) out.push({ k: 'num', v: m[2] ? +m[1] * SPAN[m[2]] : +m[1], span: !!m[2] });
+      else if (m[3] !== undefined) out.push({ k: 'str', v: m[3].slice(1, -1).replace(/\\(.)/g, '$1') });
+      else if (m[4] !== undefined) out.push({ k: 'op', v: m[4] });
+      else out.push({ k: 'id', v: m[5] });
+    }
+    return out;
+  }
+  function Parser(tokens) { this.t = tokens; this.i = 0; }
+  Parser.prototype = {
+    peek(o) { return this.t[this.i + (o || 0)]; },
+    is(k, v, o) { const x = this.peek(o); return x && x.k === k && (v === undefined || x.v === v); },
+    isId(v) { const x = this.peek(); return x && x.k === 'id' && x.v.toLowerCase() === v; },
+    next() { return this.t[this.i++]; },
+    expect(k, v) { const x = this.next(); if (!x || x.k !== k || (v !== undefined && x.v !== v)) throw new Error('Expected “' + (v || k) + '”' + (x ? ' but found “' + x.v + '”' : ' at end of stage')); return x; },
+    done() { return this.i >= this.t.length; },
+    expr() { return this.or(); },
+    or() { let l = this.and(); while (this.isId('or')) { this.next(); l = { t: 'bin', op: 'or', l, r: this.and() }; } return l; },
+    and() { let l = this.cmp(); while (this.isId('and')) { this.next(); l = { t: 'bin', op: 'and', l, r: this.cmp() }; } return l; },
+    cmp() {
+      const l = this.add(); const x = this.peek();
+      if (!x) return l;
+      if (x.k === 'op' && ['==', '!=', '>', '<', '>=', '<=', '=~', '!~'].includes(x.v)) { this.next(); return { t: 'bin', op: x.v, l, r: this.add() }; }
+      let neg = false;
+      if (x.k === 'op' && x.v === '!' && this.is('id', undefined, 1)) { neg = true; }
+      const w = this.peek(neg ? 1 : 0);
+      if (w && w.k === 'id' && ['contains', 'has', 'startswith', 'endswith', 'in'].includes(w.v.toLowerCase())) {
+        if (neg) this.next(); this.next();
+        const op = w.v.toLowerCase();
+        if (op === 'in') { this.expect('op', '('); const items = [this.add()]; while (this.is('op', ',')) { this.next(); items.push(this.add()); } this.expect('op', ')'); return { t: 'in', neg, l, items }; }
+        return { t: 'bin', op: (neg ? '!' : '') + op, l, r: this.add() };
+      }
+      return l;
+    },
+    add() { let l = this.mul(); while (this.is('op', '+') || this.is('op', '-')) { const op = this.next().v; l = { t: 'bin', op, l, r: this.mul() }; } return l; },
+    mul() { let l = this.unary(); while (this.is('op', '*') || this.is('op', '/') || this.is('op', '%')) { const op = this.next().v; l = { t: 'bin', op, l, r: this.unary() }; } return l; },
+    unary() { if (this.is('op', '-')) { this.next(); return { t: 'neg', e: this.unary() }; } return this.primary(); },
+    primary() {
+      const x = this.next();
+      if (!x) throw new Error('Expression ends too early');
+      if (x.k === 'num') return { t: 'lit', v: x.v };
+      if (x.k === 'str') return { t: 'lit', v: x.v };
+      if (x.k === 'op' && x.v === '(') { const e = this.expr(); this.expect('op', ')'); return e; }
+      if (x.k === 'id') {
+        const lv = x.v.toLowerCase();
+        if (lv === 'true' || lv === 'false') return { t: 'lit', v: lv === 'true' };
+        if (this.is('op', '(')) { this.next(); const args = []; if (!this.is('op', ')')) { args.push(this.expr()); while (this.is('op', ',')) { this.next(); args.push(this.expr()); } } this.expect('op', ')'); return { t: 'call', n: lv, args }; }
+        return { t: 'field', n: x.v };
+      }
+      throw new Error('Unexpected “' + x.v + '”');
+    },
+    item() {                                                         // [alias =] expr
+      if (this.is('id') && this.is('op', '=', 1)) { const a = this.next().v; this.next(); return { alias: a, e: this.expr() }; }
+      return { e: this.expr() };
+    },
+    list(stopWord) {
+      const items = [this.item()];
+      while (this.is('op', ',')) { this.next(); items.push(this.item()); }
+      if (!this.done() && !(stopWord && this.isId(stopWord))) throw new Error('Unexpected “' + this.peek().v + '”');
+      return items;
+    }
+  };
+  const AGG = ['count', 'countif', 'avg', 'sum', 'min', 'max', 'dcount', 'percentile'];
+  const s = v => v === null || v === undefined ? '' : String(v);
+  function ev(a, ctx) {
+    switch (a.t) {
+      case 'lit': return a.v;
+      case 'field': {
+        const row = ctx.row || (ctx.rows && ctx.rows[0]) || {};
+        if (!(a.n in row) && !(ctx.cols && ctx.cols.includes(a.n))) throw new Error('Unknown column “' + a.n + '”');
+        return row[a.n];
+      }
+      case 'neg': return -ev(a.e, ctx);
+      case 'in': { const v = ev(a.l, ctx), hit = a.items.some(i => ev(i, ctx) === v); return a.neg ? !hit : hit; }
+      case 'bin': {
+        if (a.op === 'and') return !!ev(a.l, ctx) && !!ev(a.r, ctx);
+        if (a.op === 'or') return !!ev(a.l, ctx) || !!ev(a.r, ctx);
+        const l = ev(a.l, ctx), r = ev(a.r, ctx), ls = s(l).toLowerCase(), rs = s(r).toLowerCase();
+        switch (a.op) {
+          case '+': return l + r; case '-': return l - r; case '*': return l * r; case '/': return r === 0 ? null : l / r; case '%': return l % r;
+          case '==': return l === r || (typeof l !== typeof r && s(l) === s(r)); case '!=': return !(l === r || (typeof l !== typeof r && s(l) === s(r)));
+          case '>': return l > r; case '<': return l < r; case '>=': return l >= r; case '<=': return l <= r;
+          case '=~': return ls === rs; case '!~': return ls !== rs;
+          case 'contains': return ls.includes(rs); case '!contains': return !ls.includes(rs);
+          case 'has': return new RegExp('(^|[^a-z0-9])' + rs.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '($|[^a-z0-9])').test(ls); case '!has': return !ev(Object.assign({}, a, { op: 'has' }), ctx);
+          case 'startswith': return ls.startsWith(rs); case '!startswith': return !ls.startsWith(rs);
+          case 'endswith': return ls.endsWith(rs); case '!endswith': return !ls.endsWith(rs);
+        }
+        throw new Error('Unsupported operator ' + a.op);
+      }
+      case 'call': {
+        if (AGG.includes(a.n)) {
+          if (!ctx.rows) throw new Error(a.n + '() can only be used inside summarize');
+          const rows = ctx.rows, vals = () => rows.map(row => ev(a.args[0], { row, cols: ctx.cols })).filter(v => v !== null && v !== undefined && v !== '');
+          switch (a.n) {
+            case 'count': return rows.length;
+            case 'countif': return rows.filter(row => ev(a.args[0], { row, cols: ctx.cols })).length;
+            case 'sum': return vals().reduce((x, y) => x + y, 0);
+            case 'avg': { const v = vals(); return v.length ? v.reduce((x, y) => x + y, 0) / v.length : null; }
+            case 'min': return Math.min(...vals()); case 'max': return Math.max(...vals());
+            case 'dcount': return new Set(vals().map(s)).size;
+            case 'percentile': { const v = vals().sort((x, y) => x - y), p = ev(a.args[1], ctx); return v.length ? v[Math.min(v.length - 1, Math.max(0, Math.ceil(p / 100 * v.length) - 1))] : null; }
+          }
+        }
+        const x = a.args.map(g => ev(g, ctx));
+        switch (a.n) {
+          case 'ago': return NOW - x[0];
+          case 'now': return NOW;
+          case 'bin': case 'floor': return Math.floor(x[0] / x[1]) * x[1];
+          case 'round': { const f = Math.pow(10, x[1] || 0); return Math.round(x[0] * f) / f; }
+          case 'iff': case 'iif': return x[0] ? x[1] : x[2];
+          case 'not': return !x[0];
+          case 'tostring': return s(x[0]);
+          case 'toint': case 'tolong': return Math.trunc(+x[0]);
+          case 'todouble': case 'toreal': return +x[0];
+          case 'strlen': return s(x[0]).length;
+          case 'tolower': return s(x[0]).toLowerCase();
+          case 'toupper': return s(x[0]).toUpperCase();
+          case 'isempty': return x[0] === null || x[0] === undefined || x[0] === '';
+          case 'isnotempty': return !(x[0] === null || x[0] === undefined || x[0] === '');
+        }
+        throw new Error('Unknown function ' + a.n + '()');
+      }
+    }
+  }
+  function colName(it, i) {
+    if (it.alias) return it.alias;
+    const e = it.e;
+    if (e.t === 'field') return e.n;
+    if (e.t === 'call' && (e.n === 'bin' || e.n === 'floor') && e.args[0].t === 'field') return e.args[0].n;
+    if (e.t === 'call' && AGG.includes(e.n)) {
+      if (e.n === 'count' || e.n === 'countif') return e.n + '_';
+      const f = e.args[0] && e.args[0].t === 'field' ? e.args[0].n : '';
+      return e.n + '_' + f + (e.n === 'percentile' && e.args[1] ? '_' + ev(e.args[1], {}) : '');
+    }
+    return 'Column' + (i + 1);
+  }
+  function splitPipes(q) {
+    const parts = []; let cur = '', quote = null;
+    for (const ch of q) {
+      if (quote) { cur += ch; if (ch === quote) quote = null; continue; }
+      if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+      if (ch === '|') { parts.push(cur); cur = ''; continue; }
+      cur += ch;
+    }
+    parts.push(cur);
+    return parts.map(p => p.replace(/\/\/[^\n]*/g, '').trim()).filter(Boolean);
+  }
+
+  function kql(q) {
+    try {
+      const stages = splitPipes(q);
+      if (!stages.length) throw new Error('Empty query');
+      const tname = stages[0];
+      if (!DATA[tname]) throw new Error('Unknown table “' + tname + '”. Tables: requests, dependencies, exceptions');
+      let rows = DATA[tname].map(r => Object.assign({}, r));
+      let cols = Object.keys(DATA[tname][0]);
+      let chart = null, scanned = rows.length;
+      for (const st of stages.slice(1)) {
+        const m = st.match(/^(where|summarize|extend|project-away|project|order\s+by|sort\s+by|take|limit|top|count|distinct|render|join|union|parse|mv-expand)\b\s*([\s\S]*)$/i);
+        if (!m) throw new Error('Unknown or unsupported operator: “' + st.split(/\s+/)[0] + '”');
+        const op = m[1].toLowerCase().replace(/\s+/, ' '), rest = m[2];
+        const P = new Parser(tokenize(rest));
+        if (op === 'where') { const e = P.expr(); if (!P.done()) throw new Error('Unexpected “' + P.peek().v + '” in where'); rows = rows.filter(row => ev(e, { row, cols })); }
+        else if (op === 'summarize') {
+          const aggs = P.is('id', 'by') ? [] : P.list('by'); let by = [];
+          if (P.isId('by')) { P.next(); by = P.list(); }
+          const groups = new Map();
+          for (const row of rows) { const keyVals = by.map(b => ev(b.e, { row, cols })); const k = JSON.stringify(keyVals); if (!groups.has(k)) groups.set(k, { keyVals, rows: [] }); groups.get(k).rows.push(row); }
+          if (!by.length && !groups.size) groups.set('[]', { keyVals: [], rows: [] });
+          const bNames = by.map(colName), aNames = aggs.map((a, i) => colName(a, by.length + i));
+          rows = [...groups.values()].map(g => { const o = {}; bNames.forEach((n, i) => o[n] = g.keyVals[i]); aggs.forEach((a, i) => o[aNames[i]] = ev(a.e, { rows: g.rows, cols })); return o; });
+          cols = bNames.concat(aNames);
+        }
+        else if (op === 'extend') { const items = P.list(); const names = items.map((it, i) => colName(it, cols.length + i)); rows = rows.map(row => { const o = Object.assign({}, row); items.forEach((it, i) => o[names[i]] = ev(it.e, { row: o, cols })); return o; }); names.forEach(n => { if (!cols.includes(n)) cols.push(n); }); }
+        else if (op === 'project') { const items = P.list(); const names = items.map(colName); rows = rows.map(row => { const o = {}; items.forEach((it, i) => o[names[i]] = ev(it.e, { row, cols })); return o; }); cols = names; }
+        else if (op === 'project-away') { const away = rest.split(',').map(x => x.trim()); away.forEach(a => { if (!cols.includes(a)) throw new Error('Unknown column “' + a + '”'); }); cols = cols.filter(c => !away.includes(c)); rows = rows.map(row => { const o = {}; cols.forEach(c => o[c] = row[c]); return o; }); }
+        else if (op === 'order by' || op === 'sort by') {
+          const keys = [];
+          do { if (keys.length) P.next(); const e = P.expr(); let dir = 'desc'; if (P.isId('asc') || P.isId('desc')) dir = P.next().v.toLowerCase(); keys.push({ e, dir }); } while (P.is('op', ','));
+          if (!P.done()) throw new Error('Unexpected “' + P.peek().v + '” in order by');
+          const withKeys = rows.map(row => ({ row, k: keys.map(k => ev(k.e, { row, cols })) }));
+          withKeys.sort((a, b) => { for (let i = 0; i < keys.length; i++) { const x = a.k[i], y = b.k[i]; if (x === y) continue; const c = x > y ? 1 : -1; return keys[i].dir === 'asc' ? c : -c; } return 0; });
+          rows = withKeys.map(w => w.row);
+        }
+        else if (op === 'take' || op === 'limit') { const n = P.expect('num').v; rows = rows.slice(0, n); }
+        else if (op === 'top') {
+          const n = P.expect('num').v; if (!P.isId('by')) throw new Error('top needs “by”: top 10 by duration desc'); P.next();
+          const e = P.expr(); let dir = 'desc'; if (P.isId('asc') || P.isId('desc')) dir = P.next().v.toLowerCase();
+          rows = rows.map(row => ({ row, k: ev(e, { row, cols }) })).sort((a, b) => a.k === b.k ? 0 : (a.k > b.k ? 1 : -1) * (dir === 'asc' ? 1 : -1)).slice(0, n).map(x => x.row);
+        }
+        else if (op === 'count') { rows = [{ Count: rows.length }]; cols = ['Count']; }
+        else if (op === 'distinct') { const items = P.list(); const names = items.map(colName); const seen = new Map(); rows.forEach(row => { const o = {}; items.forEach((it, i) => o[names[i]] = ev(it.e, { row, cols })); seen.set(JSON.stringify(o), o); }); rows = [...seen.values()]; cols = names; }
+        else if (op === 'render') { chart = rest.trim().split(/\s+/)[0].toLowerCase() || 'table'; }
+        else throw new Error('“' + op + '” isn’t supported in this playground (it is real KQL). Try summarize or where instead.');
+      }
+      return { cols, rows, chart, scanned, error: null };
+    } catch (e) { return { cols: [], rows: [], chart: null, error: e.message }; }
+  }
+
+  // ---------- rendering ----------
+  const PRESETS = [
+    ['Failures by operation', 'requests\n| where timestamp > ago(1h) and success == false\n| summarize failures = count() by name, resultCode\n| order by failures desc'],
+    ['p95 latency over time', 'requests\n| where name == "POST /payments"\n| summarize p95 = percentile(duration, 95), calls = count() by bin(timestamp, 10m)\n| order by timestamp asc\n| render timechart'],
+    ['Failure rate per service', 'requests\n| where timestamp > ago(30m)\n| summarize total = count(), failed = countif(success == false) by cloud_RoleName\n| extend failRate = round(100.0 * failed / total, 1)\n| order by failRate desc'],
+    ['Slow dependencies', 'dependencies\n| where timestamp > ago(30m)\n| summarize calls = count(), p95 = percentile(duration, 95), failures = countif(success == false) by target, type\n| order by p95 desc'],
+    ['Top exceptions', 'exceptions\n| where timestamp > ago(1h)\n| summarize count() by type, outerMessage\n| top 5 by count_ desc'],
+    ['Slowest requests', 'requests\n| where duration > 2s\n| project timestamp, name, resultCode, duration, cloud_RoleInstance, operation_Id\n| top 10 by duration desc']
+  ];
+  const fmt = (c, v) => {
+    if (v === null || v === undefined) return '';
+    if (typeof v === 'number' && (c === 'timestamp' || v > 1e12)) return new Date(v).toISOString().slice(11, 19);
+    if (typeof v === 'number') return Number.isInteger(v) ? v.toLocaleString() : v.toFixed(2);
+    return String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  };
+  function drawChart(r) {
+    const svg = $('kq-chart');
+    const nums = r.cols.filter(c => c !== 'timestamp' && r.rows.some(x => typeof x[c] === 'number')).slice(0, 3);
+    if (r.chart !== 'timechart' || !r.cols.includes('timestamp') || !nums.length || r.rows.length < 2) { svg.style.display = 'none'; return false; }
+    const rows = r.rows.slice().sort((a, b) => a.timestamp - b.timestamp), W = 600, H = 190, P = 34;
+    const t0 = rows[0].timestamp, t1 = rows[rows.length - 1].timestamp || t0 + 1;
+    const COLS = ['#2563eb', '#dc2626', '#16a34a'];
+    let h = '';
+    nums.forEach((c, ci) => {
+      const mx = Math.max(1, ...rows.map(x => x[c] || 0));
+      h += '<polyline fill="none" stroke="' + COLS[ci] + '" stroke-width="2" points="' + rows.map(x => (P + (x.timestamp - t0) / Math.max(1, t1 - t0) * (W - 2 * P)).toFixed(1) + ',' + (H - 18 - (x[c] || 0) / mx * (H - 40)).toFixed(1)).join(' ') + '"/>';
+      h += '<text x="' + (P + ci * 160) + '" y="13" style="fill:' + COLS[ci] + '">' + c + ' (max ' + fmt(c, mx) + ')</text>';
+    });
+    [0, 0.5, 1].forEach(f => { h += '<text x="' + (P + f * (W - 2 * P) - (f === 1 ? 40 : 0)) + '" y="' + (H - 4) + '">' + new Date(t0 + f * (t1 - t0)).toISOString().slice(11, 16) + '</text>'; });
+    svg.innerHTML = h; svg.style.display = '';
+    return true;
+  }
+  function runQuery() {
+    const r = kql($('kq-q').value);
+    $('kq-err').textContent = r.error || '';
+    if (r.error) { $('kq-res').innerHTML = ''; $('kq-meta').textContent = ''; $('kq-chart').style.display = 'none'; return r; }
+    $('kq-meta').textContent = r.rows.length.toLocaleString() + ' row' + (r.rows.length === 1 ? '' : 's') + ' from ' + r.scanned.toLocaleString() + ' scanned' + (r.rows.length > 100 ? ' (showing first 100)' : '');
+    $('kq-res').innerHTML = '<table><tr>' + r.cols.map(c => '<th>' + c + '</th>').join('') + '</tr>' + r.rows.slice(0, 100).map(row => '<tr>' + r.cols.map(c => '<td>' + fmt(c, row[c]) + '</td>').join('') + '</tr>').join('') + '</table>';
+    drawChart(r);
+    return r;
+  }
+  $('kq-presets').innerHTML = PRESETS.map((p, i) => '<button data-i="' + i + '">' + p[0] + '</button>').join('');
+  $('kq-presets').querySelectorAll('button').forEach(b => b.onclick = () => { $('kq-q').value = PRESETS[+b.dataset.i][1]; runQuery(); });
+  $('kq-run').onclick = runQuery;
+  $('kq-q').addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); runQuery(); } });
+  $('kq-q').value = PRESETS[0][1];
+  runQuery();
+
+  // ---------- ingestion cost ----------
+  const SIZE = { req: 1.0, dep: 0.8, trace: 0.5 };          // KB per item (rough)
+  function cost(o) {
+    const keep = o.sample / 100, perSec = o.rps * keep;
+    const reqGb = perSec * SIZE.req * 86400 / 1e6, depGb = perSec * o.deps * SIZE.dep * 86400 / 1e6, trGb = perSec * o.traces * o.level * SIZE.trace * 86400 / 1e6;
+    const dayGb = reqGb + depGb + trGb;
+    const analyticsGb = reqGb + depGb + (o.plan === 'basic' ? 0 : trGb), basicGb = o.plan === 'basic' ? trGb : 0;
+    const ingest = analyticsGb * 30 * 2.3 + basicGb * 30 * 0.5;
+    const retention = Math.max(0, o.retention - 90) * dayGb * 0.1;   // GB kept beyond the included 90 days, $0.10/GB-month
+    const monthly = ingest + retention;
+    const rareSeen = keep;                                    // chance one specific rare operation is kept
+    return { dayGb, reqGb, depGb, trGb, monthly, ingest, retention, rareSeen, perSec };
+  }
+  function renderCost() {
+    const o = { rps: +$('co-r').value, deps: +$('co-d').value, traces: +$('co-t').value, sample: +$('co-s').value, level: +$('co-l').value, retention: +$('co-ret').value, plan: $('co-p').value };
+    $('co-rv').textContent = o.rps.toLocaleString(); $('co-dv').textContent = o.deps; $('co-tv').textContent = o.traces; $('co-sv').textContent = o.sample + '%'; $('co-retv').textContent = o.retention + ' days';
+    const r = cost(o);
+    const money = v => v >= 1e4 ? '$' + Math.round(v / 1000).toLocaleString() + 'k' : '$' + Math.round(v).toLocaleString();
+    const big = Math.max(r.reqGb, r.depGb, r.trGb), biggest = big === r.trGb ? 'log lines (traces)' : big === r.depGb ? 'dependencies' : 'requests';
+    $('co-kpis').innerHTML = [
+      ['Ingestion per day', r.dayGb.toFixed(1) + ' GB', r.dayGb > 100 ? 'bad' : r.dayGb > 20 ? 'meh' : 'good', 'biggest: ' + biggest],
+      ['Monthly cost', money(r.monthly), r.monthly > 5000 ? 'bad' : r.monthly > 1000 ? 'meh' : 'good', 'ingestion ' + money(r.ingest) + ' + retention ' + money(r.retention)],
+      ['Items kept per second', Math.round(r.perSec * (1 + o.deps + o.traces * o.level)).toLocaleString(), '', 'of ' + Math.round(o.rps * (1 + o.deps + o.traces * o.level)).toLocaleString() + ' produced'],
+      ['A one-off failing request is kept', Math.round(r.rareSeen * 100) + '%', r.rareSeen < 0.5 ? 'bad' : r.rareSeen < 1 ? 'meh' : 'good', 'unless excluded from sampling']].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const notes = [];
+    if (o.level === 1) notes.push('Debug logging in production multiplies trace volume: use Information or Warning and turn Debug on per category when investigating.');
+    if (r.trGb > r.reqGb + r.depGb && o.plan === 'analytics') notes.push('Log lines are the biggest cost. Move verbose tables to the Basic plan, lower log levels, or drop noise with a data collection rule.');
+    if (o.sample < 100) notes.push('With sampling, use sum(itemCount) instead of count() to estimate totals, and keep exceptions and failed requests out of sampling so rare failures aren’t lost.');
+    if (o.sample === 100 && r.dayGb > 20) notes.push('At this volume, sampling (for example 25%) still gives accurate percentiles and trends while cutting ingestion by 75%.');
+    if (r.dayGb >= 100) notes.push('Above 100 GB/day a commitment tier gives a meaningful discount.');
+    if (!notes.length) notes.push('Volume is modest: keep everything and spend effort on good dimensions and alerts instead.');
+    $('co-note').innerHTML = notes.join(' ');
+    return r;
+  }
+  ['co-r', 'co-d', 'co-t', 'co-s', 'co-ret'].forEach(id => { $(id).oninput = renderCost; });
+  ['co-l', 'co-p'].forEach(id => { $(id).onchange = renderCost; });
+  renderCost();
+
+  window.__kqlSim = { kql, cost, DATA, tokenize };
+})();
+</script>
+</body>
+</html>

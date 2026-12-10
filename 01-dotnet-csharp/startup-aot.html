@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Startup, JIT Tiers, ReadyToRun, Trimming and Native AOT</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0e7490; --c-soft: #cffafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #083344; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .form .chk { flex-direction: row; align-items: center; gap: 6px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .stack { display: flex; height: 30px; border-radius: 8px; overflow: hidden; margin: 10px 0 4px; border: 1px solid var(--border); }
+  .stack div { display: flex; align-items: center; justify-content: center; color: #fff; font-size: .74rem; white-space: nowrap; overflow: hidden; }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: .78rem; color: var(--muted); }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 4px; vertical-align: middle; }
+  .warns { margin: 8px 0; padding-left: 20px; font-size: .88rem; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#0e7490">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← .NET / C# topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🚀 Startup, JIT tiers, ReadyToRun, trimming and Native AOT</h1>
+    <p>Part 12 of the .NET / C# series. What happens between process start and the first response, tiered compilation and Dynamic PGO, ReadyToRun images, trimming, Native AOT and its limits, small container images, and how to choose for scale-to-zero services, Functions and CLIs. With a cold-start and image-size calculator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#startup">1. What happens at startup</a>
+    <a href="#tiers">2. Tiered compilation &amp; PGO</a>
+    <a href="#r2r">3. ReadyToRun</a>
+    <a href="#trim">4. Trimming</a>
+    <a href="#aot">5. Native AOT</a>
+    <a href="#sim">6. Cold start calculator ▶</a>
+    <a href="#images">7. Container images</a>
+    <a href="#checklist">8. Startup checklist</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="startup">
+    <h2>1. What happens at startup</h2>
+    <ol>
+      <li><b>Process and runtime start</b>: the host (<code>dotnet</code> or the apphost) resolves the framework, loads the runtime (CoreCLR) and the GC.</li>
+      <li><b>Assemblies load</b> and every method that runs for the first time must be <b>JIT compiled</b> from IL to machine code. Startup of a large app is often dominated by JIT time.</li>
+      <li><b>Your code</b>: building configuration, registering DI, reflection scanning (controllers, AutoMapper profiles, MediatR handlers), connecting to Key Vault or databases, EF Core model building.</li>
+      <li><b>First request</b>: more code paths JIT for the first time (routing, serialization, middleware), so the first request is much slower than the 100th.</li>
+    </ol>
+    <p>That matters for scale-to-zero (Container Apps, Knative, Lambda, Azure Functions), autoscaling under a spike, rolling deployments, and CLIs that run for a second.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="tiers">
+    <h2>2. Tiered compilation &amp; Dynamic PGO</h2>
+    <ul>
+      <li><b>Tier 0</b>: first call compiles quickly with few optimizations, so startup is fast.</li>
+      <li>Methods called often (30+ calls) or with hot loops (<b>OSR</b>, on-stack replacement) are recompiled in the background at <b>Tier 1</b> with full optimizations.</li>
+      <li><b>Dynamic PGO</b> (default since .NET 8): instrumented tier-0 code records which types and branches are actually used, then Tier 1 devirtualizes, inlines and lays out code for the real workload. That is why a JIT app can beat AOT-compiled code at steady state.</li>
+      <li>Consequence: benchmark only after warm-up; latency for the first seconds after deploy is higher (warm up before taking traffic).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="r2r">
+    <h2>3. ReadyToRun</h2>
+<pre>&lt;PublishReadyToRun&gt;true&lt;/PublishReadyToRun&gt;      <span class="kw">&lt;!-- dotnet publish -c Release -r linux-x64 --&gt;</span></pre>
+    <ul>
+      <li>Precompiles IL to native code at publish time and stores it <b>next to</b> the IL. At startup most methods need no JIT; hot methods are still rejitted at Tier 1 with PGO, so steady state is unchanged.</li>
+      <li>Costs: assemblies are 2–3× larger, tied to an OS and architecture. The framework itself already ships as ReadyToRun.</li>
+      <li>No compatibility limits: everything that works with JIT works with R2R. A cheap first step for startup.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="trim">
+    <h2>4. Trimming</h2>
+    <ul>
+      <li><code>&lt;PublishTrimmed&gt;true&lt;/PublishTrimmed&gt;</code> (self-contained only) removes unused code from your app and the framework, shrinking the output a lot.</li>
+      <li>The trimmer analyzes code statically, so code reached only via <b>reflection</b> (<code>Type.GetType(name)</code>, assembly scanning, reflection-based serialization) can be removed and fail at runtime.</li>
+      <li>Trim analyzers report warnings (<code>IL2026</code> and others) for unsafe patterns. Annotate with <code>[DynamicallyAccessedMembers]</code>, use source generators, and treat warnings as errors. Zero warnings means the trimmed app behaves like the untrimmed one.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="aot">
+    <h2>5. Native AOT</h2>
+<pre>&lt;PublishAot&gt;true&lt;/PublishAot&gt;
+
+var builder = WebApplication.CreateSlimBuilder(args);        <span class="kw">// minimal features, AOT-friendly</span>
+builder.Services.ConfigureHttpJsonOptions(o =&gt; o.SerializerOptions.TypeInfoResolverChain.Insert(0, AppJson.Default));
+
+[JsonSerializable(typeof(Todo[]))] internal partial class AppJson : JsonSerializerContext { }   <span class="kw">// source-generated JSON</span></pre>
+    <ul>
+      <li>Compiles the whole app (with trimming) into <b>one native executable</b> with no JIT at runtime: startup in tens of milliseconds, smaller memory, small images, no .NET runtime needed on the machine.</li>
+      <li><b>Limits</b>: no runtime code generation (<code>Reflection.Emit</code>, dynamic assembly loading), limited reflection, everything must be trim-safe. In ASP.NET Core: Minimal APIs, gRPC, health checks, JWT auth work; <b>MVC controllers, Razor and SignalR</b> are not fully supported; EF Core support is still limited (precompiled queries, experimental).</li>
+      <li>Libraries must be AOT compatible: Dapper (with its AOT source generator), System.Text.Json source generation, Npgsql are; many reflection-heavy ones aren’t.</li>
+      <li>Steady-state throughput is typically a bit lower than JIT with Dynamic PGO; build times are longer and you build per OS/architecture.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="sim">
+    <h2>6. Cold start calculator ▶</h2>
+    <p class="lead">A container scales from zero: pull the image, start the process, serve the first request. Pick a publish mode. Times are rough, for a typical 2-vCPU container.</p>
+    <div class="form">
+      <label><span>App code (IL, incl. dependencies) <b id="ao-iv"></b></span><input type="range" id="ao-i" min="2" max="150" step="1" value="25"></label>
+      <label><span>Publish mode</span><select id="ao-m"><option value="fdd" selected>Framework-dependent (JIT)</option><option value="r2r">Self-contained + ReadyToRun</option><option value="trim">Self-contained + trimmed + R2R</option><option value="aot">Native AOT</option></select></label>
+      <label><span>Base image</span><select id="ao-b"><option value="debian">Debian (default)</option><option value="alpine">Alpine</option><option value="chiseled" selected>Ubuntu chiseled</option></select></label>
+      <label><span>Image pull bandwidth <b id="ao-pv"></b></span><input type="range" id="ao-p" min="10" max="300" step="5" value="60"></label>
+      <label class="chk"><input type="checkbox" id="ao-mvc"> <span>Uses MVC controllers</span></label>
+      <label class="chk"><input type="checkbox" id="ao-ef" checked> <span>Uses EF Core</span></label>
+      <label class="chk"><input type="checkbox" id="ao-refl"> <span>Reflection: assembly scanning, reflection JSON</span></label>
+      <label class="chk"><input type="checkbox" id="ao-cached"> <span>Image already cached on the node</span></label>
+    </div>
+    <div class="stack" id="ao-stack"></div>
+    <div class="legend"><span><i style="background:#64748b"></i>image pull</span><span><i style="background:#0e7490"></i>runtime + JIT startup</span><span><i style="background:#7c3aed"></i>app init</span><span><i style="background:#db2777"></i>first request</span></div>
+    <div class="kpis" id="ao-kpis"></div>
+    <ul class="warns" id="ao-warn"></ul>
+    <div class="callout info" id="ao-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="images">
+    <h2>7. Container images</h2>
+<pre><span class="kw"># multi-stage: build with the SDK, run on a small base</span>
+FROM mcr.microsoft.com/dotnet/sdk:9.0 AS build
+WORKDIR /src
+COPY . .
+RUN dotnet publish -c Release -o /app
+
+FROM mcr.microsoft.com/dotnet/aspnet:9.0-noble-chiseled
+COPY --from=build /app /app
+USER app
+ENTRYPOINT ["dotnet", "/app/Api.dll"]
+
+<span class="kw"># or without a Dockerfile</span>
+dotnet publish -c Release /t:PublishContainer</pre>
+    <ul>
+      <li><b>Chiseled</b> Ubuntu images contain only what .NET needs: no shell, no package manager, non-root by default. Much smaller attack surface and fewer CVEs.</li>
+      <li>Self-contained and AOT apps use <code>runtime-deps</code> base images (no .NET runtime inside); AOT apps can even use <code>-chiseled</code> runtime-deps for images around 20–30 MB.</li>
+      <li>Layer order matters: restore dependencies in a layer before copying the source, so code changes don’t invalidate the package cache.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="checklist">
+    <h2>8. Startup checklist</h2>
+    <ol>
+      <li>Measure: <code>dotnet-trace</code> / <code>dotnet-counters</code> from process start, or simple timestamps around host build and first request.</li>
+      <li>Do less in <code>Program.cs</code>: no synchronous calls to remote services, no data loading before the host starts; use lazy initialization or a hosted service with a readiness gate.</li>
+      <li>Avoid reflection scanning at startup; use source generators (System.Text.Json, logging, configuration binding, Regex, DI registration generators).</li>
+      <li>EF Core: compiled models (<code>dotnet ef dbcontext optimize</code>) for large models.</li>
+      <li>Enable ReadyToRun; consider Native AOT for small, AOT-compatible services where cold start matters.</li>
+      <li>Keep instances warm: minimum replicas, readiness probes that pass only after warm-up, pre-warmed instances in Functions Premium.</li>
+    </ol>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>What is tiered compilation?</summary>The JIT first compiles methods quickly with few optimizations (tier 0) for fast startup, counts calls, and recompiles hot methods in the background with full optimizations (tier 1), guided by Dynamic PGO data about the real types and branches. Loops can switch to optimized code mid-execution via OSR.</details>
+    <details><summary>ReadyToRun vs Native AOT?</summary>ReadyToRun adds precompiled native code to normal assemblies: faster startup, larger files, still a JIT and full runtime, so no compatibility limits and the same steady-state performance. Native AOT compiles everything into one native executable with no JIT: fastest startup and smallest memory, but requires trim-safe code without runtime code generation and has limited framework support (no MVC controllers, limited EF Core).</details>
+    <details><summary>Why can trimming break an app?</summary>The trimmer removes code it can’t prove is used. Code reached only through reflection (loading types by name, scanning assemblies, reflection-based serializers) looks unused and is removed, so it fails at runtime. Trim warnings flag these spots; fix them with annotations or source generators.</details>
+    <details><summary>When would you choose Native AOT for a service?</summary>When cold start, memory per instance or image size dominate: scale-to-zero APIs, many small instances, serverless, sidecars, CLIs. And only if the app and its libraries are AOT compatible (Minimal APIs, source-generated JSON, Dapper or similar). For a large MVC + EF Core monolith, ReadyToRun plus warm instances is the pragmatic choice.</details>
+    <details><summary>The first request after deployment takes 3 seconds. What do you do?</summary>Find out where the time goes: JIT of the request path, lazy initialization (EF model building, first DB connection and pool warm-up, token acquisition, Key Vault), DNS and TLS handshakes. Then warm up before taking traffic (readiness probe after a warm-up request), enable ReadyToRun, use EF compiled models, and keep minimum instances. Consider AOT if it fits.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  // Rough model, 2 vCPU container. Sizes MB (compressed image), times ms.
+  const BASE = {   // [aspnet runtime image, runtime-deps image]
+    debian: [90, 30], alpine: [45, 6], chiseled: [45, 6]
+  };
+  function coldStart(o) {
+    const il = o.il, b = BASE[o.base];
+    let img, runtimeMs, initMs, firstMs, memMB, steady, buildMin;
+    const reflInit = (o.refl ? 120 + il * 4 : 0) + (o.mvc ? 80 : 0) + (o.ef ? 150 : 0);   // scanning, model building
+    if (o.mode === 'fdd') { img = b[0] + il * 0.4; runtimeMs = 60 + il * 9; initMs = 80 + reflInit; firstMs = 120 + il * 3; memMB = 70 + il * 1.6; steady = 100; buildMin = 1; }
+    else if (o.mode === 'r2r') { img = b[1] + 32 + il * 1.1; runtimeMs = 45 + il * 2.5; initMs = 60 + reflInit * 0.6; firstMs = 35 + il * 0.8; memMB = 75 + il * 1.8; steady = 100; buildMin = 2; }
+    else if (o.mode === 'trim') { img = b[1] + 14 + il * 0.7; runtimeMs = 40 + il * 2.2; initMs = 55 + reflInit * 0.6; firstMs = 30 + il * 0.7; memMB = 55 + il * 1.3; steady = 100; buildMin = 3; }
+    else { img = b[1] + 4 + il * 0.35; runtimeMs = 8 + il * 0.2; initMs = 15 + reflInit * 0.15; firstMs = 4 + il * 0.1; memMB = 18 + il * 0.6; steady = 92; buildMin = 5; }
+    const pullMs = o.cached ? 0 : img / o.bw * 1000 + 300;   // + registry auth / layer setup
+    const warns = [];
+    if (o.mode === 'aot') {
+      if (o.mvc) warns.push(['bad', 'MVC controllers are not supported with Native AOT: move to Minimal APIs first.']);
+      if (o.ef) warns.push(['meh', 'EF Core under Native AOT is limited (precompiled queries, experimental); consider Dapper with its AOT generator, or stay on R2R.']);
+      if (o.refl) warns.push(['bad', 'Reflection scanning and reflection-based JSON fail or get trimmed: switch to source generators.']);
+    }
+    if (o.mode === 'trim') {
+      if (o.refl) warns.push(['bad', 'Trimming removes code reached only via reflection: expect trim warnings and runtime failures until fixed.']);
+      if (o.mvc) warns.push(['meh', 'MVC is not trim-safe; trimming an MVC app produces warnings and needs careful testing.']);
+      if (o.ef) warns.push(['meh', 'EF Core is not fully trim-safe; test well or skip trimming.']);
+    }
+    const blocked = warns.some(w => w[0] === 'bad');
+    return { img, pullMs, runtimeMs, initMs, firstMs, total: pullMs + runtimeMs + initMs + firstMs, memMB, steady, buildMin, warns, blocked };
+  }
+  const ms = v => v >= 1000 ? (v / 1000).toFixed(2) + ' s' : Math.round(v) + ' ms';
+  function render() {
+    const o = { il: +$('ao-i').value, mode: $('ao-m').value, base: $('ao-b').value, bw: +$('ao-p').value, mvc: $('ao-mvc').checked, ef: $('ao-ef').checked, refl: $('ao-refl').checked, cached: $('ao-cached').checked };
+    $('ao-iv').textContent = o.il + ' MB'; $('ao-pv').textContent = o.bw + ' MB/s';
+    const r = coldStart(o);
+    const seg = [[r.pullMs, '#64748b', 'pull'], [r.runtimeMs, '#0e7490', 'runtime'], [r.initMs, '#7c3aed', 'init'], [r.firstMs, '#db2777', '1st req']];
+    $('ao-stack').innerHTML = seg.filter(s => s[0] > 0).map(s => '<div style="width:' + (s[0] / r.total * 100) + '%;background:' + s[1] + '">' + (s[0] / r.total > 0.1 ? s[2] + ' ' + ms(s[0]) : '') + '</div>').join('');
+    const fdd = coldStart(Object.assign({}, o, { mode: 'fdd' }));
+    $('ao-kpis').innerHTML = [
+      ['Cold start to 1st response', ms(r.total), r.total > 3000 ? 'bad' : r.total > 1000 ? 'meh' : 'good', o.mode === 'fdd' ? 'baseline' : (fdd.total / r.total).toFixed(1) + '× faster than JIT'],
+      ['Image size (compressed)', Math.round(r.img) + ' MB', r.img > 150 ? 'bad' : r.img > 70 ? 'meh' : 'good', o.base + ' base'],
+      ['Memory after start', Math.round(r.memMB) + ' MB', r.memMB > 150 ? 'meh' : 'good', 'working set'],
+      ['Steady throughput', r.steady + '%', r.steady < 100 ? 'meh' : 'good', o.mode === 'aot' ? 'no Dynamic PGO' : 'JIT tier 1 + PGO'],
+      ['Process start', ms(r.runtimeMs + r.initMs), '', 'runtime + your init'],
+      ['First request', ms(r.firstMs), r.firstMs > 200 ? 'meh' : 'good', 'JIT of the request path'],
+      ['Publish time', '~' + r.buildMin + ' min', '', 'in CI'],
+      ['Works as is?', r.blocked ? 'no' : r.warns.length ? 'with care' : 'yes', r.blocked ? 'bad' : r.warns.length ? 'meh' : 'good', r.warns.length + ' compatibility issue' + (r.warns.length === 1 ? '' : 's')]
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('ao-warn').innerHTML = r.warns.map(w => '<li style="color:var(--' + (w[0] === 'bad' ? 'bad' : 'warn') + ')">' + w[1] + '</li>').join('');
+    $('ao-note').innerHTML = !o.cached && r.pullMs > r.total * 0.5 ? 'The image pull dominates the cold start (' + ms(r.pullMs) + '). A smaller base image or AOT helps more than code tuning; or keep the image cached on nodes / keep one instance warm.' :
+      o.mode === 'fdd' ? 'With JIT, startup grows with the amount of code that runs at startup. ReadyToRun is the low-risk improvement: no code changes.' :
+      o.mode === 'aot' && !r.blocked ? 'Native AOT gives the fastest start and smallest footprint for scale-to-zero, at the cost of a few % peak throughput and AOT-compatible code.' :
+      'App initialization (' + ms(r.initMs) + ') is now a large part: reflection scanning and EF model building are next to optimize (source generators, compiled models).';
+    return r;
+  }
+  ['ao-i', 'ao-p'].forEach(id => { $(id).oninput = render; });
+  ['ao-m', 'ao-b', 'ao-mvc', 'ao-ef', 'ao-refl', 'ao-cached'].forEach(id => { $(id).onchange = render; });
+  render();
+
+  window.__aotSim = { coldStart };
+})();
+</script>
+</body>
+</html>

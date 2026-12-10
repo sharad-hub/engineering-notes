@@ -1,0 +1,636 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Service Boundaries: DDD, Strangler Fig &amp; the Distributed Monolith</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #4f46e5; --c-soft: #e0e7ff; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #1e1b4b; } }
+  .chart { background: var(--bg); border: 1px solid var(--border); border-radius: 12px; padding: 6px; }
+  .chart svg { display: block; width: 100%; height: auto; }
+  .chart text { fill: var(--text); }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: .82rem; margin: 6px 4px 0; }
+  .legend i { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+  .kpis { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .ents { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; margin: 10px 0; }
+  .ent { display: flex; justify-content: space-between; align-items: center; gap: 6px; border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px; background: var(--card); font-size: .84rem; }
+  .ent select { font-size: .78rem; max-width: 90px; }
+  .warns div { margin: 4px 0; }
+  .chg td { font-size: .84rem; }
+  .pill { display: inline-block; min-width: 22px; text-align: center; border-radius: 99px; padding: 0 7px; font: 700 .78rem Consolas, monospace; }
+  .pill.g { background: var(--ok-soft); color: var(--ok); } .pill.a { background: var(--warn-soft); color: var(--warn); } .pill.r { background: var(--bad-soft); color: var(--bad); }
+  .chk { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 18px; margin: 10px 0; font-size: .9rem; }
+  .chk label { display: flex; gap: 8px; align-items: flex-start; }
+  .meter { height: 20px; border-radius: 99px; background: var(--ok-soft); border: 1px solid var(--border); overflow: hidden; position: relative; }
+  .meter div { height: 100%; transition: width .3s, background .3s; }
+  .meter span { position: absolute; inset: 0; display: grid; place-items: center; font: 700 .8rem Consolas, monospace; }
+  .sg-ctl { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  .sg-ctl b { font-size: .95rem; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } .chk { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#4f46e5">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Microservices topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🧭 Service boundaries: DDD, strangler fig &amp; the distributed monolith</h1>
+    <p>Part 10 of the Scaling &amp; Production series. Where to draw service boundaries with domain-driven design, what wrong boundaries cost, how to spot a distributed monolith, the modular monolith as a starting point, migrating with the strangler fig, and Conway's law</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. Why boundaries decide everything</a>
+    <a href="#options">2. Monolith, modular monolith, microservices</a>
+    <a href="#ddd">3. DDD strategic design</a>
+    <a href="#find">4. Finding boundaries</a>
+    <a href="#designer">5. Boundary designer ▶</a>
+    <a href="#dm">6. The distributed monolith ▶</a>
+    <a href="#modular">7. Modular monolith in .NET</a>
+    <a href="#strangler">8. Strangler fig migration ▶</a>
+    <a href="#data">9. Migrating the data</a>
+    <a href="#conway">10. Conway's law &amp; team topologies</a>
+    <a href="#incidents">11. Real-world stories</a>
+    <a href="#qa">12. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. Why boundaries decide everything</h2>
+    <p class="lead">Every promise of microservices (independent deploys, independent scaling, team autonomy, fault isolation) depends on one thing: <b>services that rarely need each other to change or to answer</b>. Get the boundaries wrong and you get all the costs of distribution (network calls, eventual consistency, operational overhead) with none of the benefits.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Kind of coupling</th><th>What it looks like</th><th>Consequence</th></tr>
+      <tr><td><b>Temporal</b></td><td>A must call B synchronously to answer its own request</td><td>A's availability = A × B × C…; latency adds up (<a href="service-communication.html">part 6</a>)</td></tr>
+      <tr><td><b>Data</b></td><td>Two services read and write the same tables</td><td>Schema changes need both teams; no clear owner; hidden invariants (<a href="data-tier-scaling.html">part 5</a>)</td></tr>
+      <tr><td><b>Deployment</b></td><td>Service A v5 only works with service B v7</td><td>Lockstep releases; "release trains"; big-bang rollbacks</td></tr>
+      <tr><td><b>Domain (semantic)</b></td><td>A business rule spans services ("an order total equals the sum of its lines")</td><td>Sagas and compensation for what should be one transaction</td></tr>
+      <tr><td><b>Code</b></td><td>A shared "Common.Domain" NuGet package with entity classes</td><td>Every model change forces every service to upgrade</td></tr>
+      <tr><td><b>Team</b></td><td>One feature needs four teams to coordinate</td><td>Slow delivery; boundaries reflect the org chart, not the domain</td></tr>
+    </table></div>
+    <div class="callout"><b>The goal:</b> high cohesion inside a service (things that change together and must be consistent together live together), loose coupling between services (communicate through stable, explicit contracts, mostly asynchronously).</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="options">
+    <h2>2. Monolith, modular monolith, microservices</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Monolith ("big ball of mud")</th><th>Modular monolith</th><th>Microservices</th></tr>
+      <tr><td>Deployables</td><td>1</td><td>1</td><td>Many</td></tr>
+      <tr><td>Internal boundaries</td><td>None enforced</td><td>Modules with public contracts, own schema, enforced by tests</td><td>Network + separate data stores</td></tr>
+      <tr><td>Consistency</td><td>ACID everywhere</td><td>ACID inside a module; events between modules</td><td>ACID per service; sagas / outbox across</td></tr>
+      <tr><td>Operational cost</td><td>Low</td><td>Low</td><td>High: pipelines, observability, on-call, platform</td></tr>
+      <tr><td>Independent scaling / deploys</td><td>No</td><td>No (but scale out the whole thing easily)</td><td>Yes</td></tr>
+      <tr><td>Team scaling</td><td>Breaks at a few teams</td><td>Works well up to several teams</td><td>Works for many teams, if boundaries are right</td></tr>
+      <tr><td>Cost of a wrong boundary</td><td>n/a</td><td>A refactor</td><td>A migration project</td></tr>
+    </table></div>
+    <div class="two">
+      <div class="callout warn"><b>When NOT to use microservices</b>
+        <ul>
+          <li>One or two teams; a new product still searching for product-market fit (the domain and its boundaries will move).</li>
+          <li>No platform maturity: no CI/CD per service, no tracing, no on-call, no container platform.</li>
+          <li>The domain is highly interconnected with strong consistency everywhere (much of a ledger or core banking engine).</li>
+          <li>The motivation is "scale" but the bottleneck is the database (<a href="scalability-fundamentals.html">part 1</a>): splitting the code won't help.</li>
+        </ul>
+      </div>
+      <div class="callout ok"><b>Good reasons to extract a service</b>
+        <ul>
+          <li>A team needs to deploy independently and is blocked by others' releases.</li>
+          <li>Very different scaling or resource profile (an image-processing or ML inference workload).</li>
+          <li>Different availability, security or compliance needs (PCI scope for payments, data residency).</li>
+          <li>A different technology is genuinely better (Python for ML, a stream processor).</li>
+          <li>Fault isolation: a crash or memory leak in reporting shouldn't take down checkout.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="ddd">
+    <h2>3. DDD strategic design: the tools for drawing boundaries</h2>
+    <div class="two">
+      <div>
+        <h3>Subdomains: where to invest</h3>
+        <ul>
+          <li><b>Core</b>: your competitive advantage (pricing engine, matching algorithm). Build it, best people, rich model.</li>
+          <li><b>Supporting</b>: necessary and specific to you, but not a differentiator (returns handling). Build simply.</li>
+          <li><b>Generic</b>: solved problems (identity, email, payments gateway). Buy or use SaaS.</li>
+        </ul>
+        <h3>Bounded context</h3>
+        <p>A boundary inside which a model and its <b>ubiquitous language</b> are consistent. The same word means different things in different contexts, and that's fine: each context has its own model.</p>
+      </div>
+      <div>
+        <h3>One word, four models: "Product"</h3>
+        <div class="tablewrap"><table>
+          <tr><th>Context</th><th>What "Product" means there</th></tr>
+          <tr><td>Catalog</td><td>Title, description, images, attributes, categories</td></tr>
+          <tr><td>Pricing</td><td>SKU, price list, currency, promotions, tax class</td></tr>
+          <tr><td>Inventory</td><td>SKU, warehouse, on-hand, reserved, reorder point</td></tr>
+          <tr><td>Shipping</td><td>Weight, dimensions, hazmat flag, carrier restrictions</td></tr>
+        </table></div>
+        <p class="sub">The anti-pattern is one shared "Product" entity with 80 columns, owned by a "Product service" that every team must change.</p>
+      </div>
+    </div>
+    <h3>Context map: how contexts relate</h3>
+    <figure class="fig">
+      <svg viewBox="0 0 740 240" width="100%" role="img" aria-label="Context map of an e-commerce system showing relationships between bounded contexts">
+        <defs><marker id="cm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>
+        <g font-size="11" text-anchor="middle">
+          <rect x="20" y="20" width="130" height="46" rx="10" fill="#4f46e5" opacity=".18"/><text x="85" y="40">Catalog</text><text x="85" y="55" font-size="9.5">supporting</text>
+          <rect x="20" y="170" width="130" height="46" rx="10" fill="#4f46e5" opacity=".18"/><text x="85" y="190">Inventory</text><text x="85" y="205" font-size="9.5">supporting</text>
+          <rect x="300" y="95" width="140" height="50" rx="10" fill="#4f46e5" opacity=".35"/><text x="370" y="116" font-weight="700">Ordering</text><text x="370" y="131" font-size="9.5">core</text>
+          <rect x="300" y="10" width="140" height="46" rx="10" fill="#4f46e5" opacity=".35"/><text x="370" y="30" font-weight="700">Pricing</text><text x="370" y="45" font-size="9.5">core</text>
+          <rect x="590" y="20" width="130" height="46" rx="10" fill="#94a3b8" opacity=".3"/><text x="655" y="40">Payments (PSP)</text><text x="655" y="55" font-size="9.5">generic, external</text>
+          <rect x="590" y="170" width="130" height="46" rx="10" fill="#94a3b8" opacity=".3"/><text x="655" y="190">Legacy ERP</text><text x="655" y="205" font-size="9.5">generic, external</text>
+          <rect x="300" y="185" width="140" height="46" rx="10" fill="#4f46e5" opacity=".18"/><text x="370" y="205">Shipping</text><text x="370" y="220" font-size="9.5">supporting</text>
+          <line x1="150" y1="43" x2="298" y2="112" stroke="#64748b" marker-end="url(#cm)"/><text x="215" y="66" font-size="9.5">OHS / published language</text><text x="215" y="78" font-size="9.5">(product events)</text>
+          <line x1="150" y1="193" x2="298" y2="130" stroke="#64748b" marker-end="url(#cm)"/><text x="210" y="148" font-size="9.5">customer / supplier</text>
+          <line x1="370" y1="56" x2="370" y2="93" stroke="#64748b" stroke-dasharray="4 3"/><text x="430" y="78" font-size="9.5">partnership</text>
+          <line x1="588" y1="45" x2="442" y2="110" stroke="#64748b" marker-end="url(#cm)"/><text x="530" y="65" font-size="9.5">conformist</text><text x="530" y="77" font-size="9.5">(we adopt their API)</text>
+          <line x1="588" y1="193" x2="442" y2="205" stroke="#dc2626" marker-end="url(#cm)"/><text x="520" y="186" font-size="9.5" fill="#dc2626">anti-corruption layer</text>
+          <line x1="370" y1="145" x2="370" y2="183" stroke="#64748b" marker-end="url(#cm)"/><text x="410" y="168" font-size="9.5">events</text>
+        </g>
+      </svg>
+    </figure>
+    <div class="tablewrap"><table>
+      <tr><th>Relationship</th><th>Meaning</th><th>Use when</th></tr>
+      <tr><td><b>Anti-corruption layer (ACL)</b></td><td>A translation layer that keeps a foreign or legacy model out of yours</td><td>Integrating legacy systems, external APIs, during strangler migrations</td></tr>
+      <tr><td><b>Open host service / published language</b></td><td>The upstream offers a stable, documented API or event schema for all consumers</td><td>Many consumers; you don't want bespoke integrations</td></tr>
+      <tr><td><b>Customer / supplier</b></td><td>The downstream's needs are part of the upstream's planning</td><td>Teams in the same organization with aligned priorities</td></tr>
+      <tr><td><b>Conformist</b></td><td>The downstream adopts the upstream model as is</td><td>The upstream won't change (big SaaS) and its model is good enough</td></tr>
+      <tr><td><b>Partnership</b></td><td>Two teams succeed or fail together and coordinate closely</td><td>Temporarily; a long-term partnership suggests they're one context</td></tr>
+      <tr><td><b>Shared kernel</b></td><td>A small shared model both teams own</td><td>Rarely, and kept tiny: it is code coupling by design</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="find">
+    <h2>4. Finding boundaries in practice</h2>
+    <div class="steps">
+      <div class="step"><b>1. Event storming</b><br>Domain experts and engineers put domain events on a timeline (OrderPlaced, PaymentCaptured, StockReserved), then commands, actors, policies and read models. Language changes and handovers between departments reveal context boundaries.</div>
+      <div class="step"><b>2. Find the invariants</b><br>Which rules must be true <i>immediately</i>, in one transaction? Those define <b>aggregates</b>, and an aggregate must never be split across services.</div>
+      <div class="step"><b>3. Check change history</b><br>Mine git: which modules change together in the same PRs? High co-change = same service. (Tools: code-maat, CodeScene; or a simple script over <code>git log --name-only</code>.)</div>
+      <div class="step"><b>4. Check runtime coupling</b><br>From traces (<a href="observability.html">part 8</a>): which modules call each other on hot paths? Chatty pairs belong together, or need a local read model.</div>
+      <div class="step"><b>5. Map to teams</b><br>Each context owned by exactly one team; a team can own several. If no single team can own it, the boundary is probably wrong.</div>
+    </div>
+    <div class="two">
+      <div class="callout ok"><b>Good heuristics</b>
+        <ul>
+          <li>Business capability (what the business <i>does</i>: price, fulfil, bill), not data (what it <i>has</i>).</li>
+          <li>Things that must be consistent together stay together.</li>
+          <li>Things that change together stay together.</li>
+          <li>Different rates of change, scale, security or compliance needs are good seams.</li>
+          <li>Start coarse. Splitting a well-modularised service later is much cheaper than merging services.</li>
+        </ul>
+      </div>
+      <div class="callout bad"><b>Anti-heuristics</b>
+        <ul>
+          <li><b>Entity services</b>: a CustomerService, OrderService, ProductService wrapping tables. Every use case then needs all of them.</li>
+          <li><b>Layer services</b>: a "data access service" or "validation service".</li>
+          <li><b>Nanoservices</b>: one function per service; the network becomes the call stack.</li>
+          <li><b>The org chart as it is today</b> when it doesn't match the domain.</li>
+          <li>Splitting because "the codebase is too big" without modularising first.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="designer">
+    <h2>5. Boundary designer ▶</h2>
+    <p class="lead">An e-commerce domain with 16 concepts. Pick a decomposition, or move concepts between services with the dropdowns, and see what it costs: remote calls on the checkout path, business invariants that end up split across services, and how many services a typical feature touches.</p>
+    <div class="tabs" id="d-pre">
+      <button class="on" data-p="mono">Monolith</button>
+      <button data-p="coarse">Coarse (3 services)</button>
+      <button data-p="bc">Bounded contexts (9)</button>
+      <button data-p="wrong">Plausible but wrong (5)</button>
+      <button data-p="entity">Entity services (16)</button>
+    </div>
+    <div class="sg-ctl"><label><input type="checkbox" id="d-rep"> Replicate reference data with events (local read models for product, price, customer data)</label></div>
+    <div class="chart">
+      <svg id="d-graph" viewBox="0 0 740 400" role="img" aria-label="Services and the couplings between them"></svg>
+      <div class="legend">
+        <span><i style="background:#64748b"></i>Synchronous calls on the checkout path (thicker = more)</span>
+        <span><i style="background:#dc2626"></i>Business invariant split across services (dashed)</span>
+      </div>
+    </div>
+    <div class="kpis" id="d-kpis"></div>
+    <div class="warns" id="d-warn"></div>
+    <details><summary>Move concepts between services</summary><div class="ents" id="d-ents"></div></details>
+    <details><summary>Which services each typical feature touches</summary><div class="tablewrap"><table class="chg" id="d-chg"></table></div></details>
+    <p style="color:var(--muted);font-size:.82rem">Model: 11 synchronous interactions on the checkout path (6 are reference-data reads that can be replaced with local read models fed by events). Each cross-service call adds ~20 ms and each service on the path is 99.95% available. Four invariants must hold atomically: order total = Σ lines, never oversell (stock vs reservations), refunds ≤ captured payment, promotion valid for the price. Twelve typical feature requests (most within one capability, a few genuinely cross-cutting) are mapped to the concepts they change.</p>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="dm">
+    <h2>6. The distributed monolith ▶</h2>
+    <p class="lead">A distributed monolith has the deployment topology of microservices but the coupling of a monolith. It's worse than either: network failures and latency <i>plus</i> coordinated releases. Tick what's true for your system:</p>
+    <div class="chk" id="dm-list"></div>
+    <div class="meter"><div id="dm-bar"></div><span id="dm-txt"></span></div>
+    <div class="callout info" id="dm-verdict" style="margin-top:10px"></div>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Fix</th></tr>
+      <tr><td>Services deployed together; "release trains"</td><td>Backward-compatible contracts (expand/contract), consumer-driven contract tests (<a href="service-communication.html">part 6</a>), versioned events; deploy each service on its own pipeline</td></tr>
+      <tr><td>Shared database</td><td>One owner per table; others use APIs, events or replicated read models (<a href="data-tier-scaling.html">part 5</a>)</td></tr>
+      <tr><td>Long synchronous call chains</td><td>Events and local read models; move the logic to where the data is; merge chatty services</td></tr>
+      <tr><td>Shared domain library</td><td>Share only technical libraries (logging, auth). Domain contracts as schemas (OpenAPI, protobuf, JSON schema), not shared classes</td></tr>
+      <tr><td>Every feature touches 3+ services</td><td>The boundaries cut across capabilities: merge, then re-split along bounded contexts</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="modular">
+    <h2>7. Modular monolith in .NET: enforce the boundaries before you distribute them</h2>
+<pre>src/
+  Host/                         ← the single ASP.NET Core app: composes modules
+  Modules/
+    Ordering/
+      Ordering.Contracts/       ← PUBLIC: integration events, query interfaces, DTOs
+      Ordering/                 ← INTERNAL: domain, EF DbContext (schema "ordering"), endpoints
+    Inventory/
+      Inventory.Contracts/
+      Inventory/
+  BuildingBlocks/               ← technical only: outbox, event bus abstraction, auth. No domain types.
+tests/ArchitectureTests/</pre>
+    <div class="two">
+<pre class="hl">// Each module registers itself; the host doesn't know its internals
+public interface IModule
+{
+    void Register(IServiceCollection services, IConfiguration config);
+    void MapEndpoints(IEndpointRouteBuilder app);
+}
+
+internal sealed class OrderingModule : IModule
+{
+    public void Register(IServiceCollection s, IConfiguration c)
+    {
+        s.AddDbContext&lt;OrderingDb&gt;(o =&gt; o.UseSqlServer(c.GetConnectionString("Main"),
+            x =&gt; x.MigrationsHistoryTable("__EFMigrationsHistory", "ordering")));   // own schema
+        s.AddScoped&lt;IOrderQueries, OrderQueries&gt;();                                    // public contract
+    }
+    public void MapEndpoints(IEndpointRouteBuilder app) =&gt; app.MapOrderingEndpoints();
+}
+
+// Cross-module communication: integration events through the outbox,
+// handled in-process today and over Service Bus after extraction, with no code change in the handlers.
+public sealed record OrderPlaced(Guid OrderId, Guid CustomerId, IReadOnlyList&lt;OrderLineDto&gt; Lines);</pre>
+<pre class="hl">// Architecture tests (NetArchTest) fail the build when a boundary is crossed
+public class ModuleBoundaryTests
+{
+    [Fact]
+    public void Ordering_does_not_depend_on_Inventory_internals()
+    {
+        var result = Types.InAssembly(typeof(Ordering.AssemblyMarker).Assembly)
+            .ShouldNot()
+            .HaveDependencyOnAny("Inventory.Domain", "Inventory.Infrastructure")
+            .GetResult();
+
+        Assert.True(result.IsSuccessful, string.Join(", ", result.FailingTypeNames ?? []));
+    }
+}
+
+// Also enforce in the database: a SQL user per module schema,
+// so Ordering literally cannot SELECT from inventory.*
+// That one rule makes later extraction to a separate database a configuration change.</pre>
+    </div>
+    <div class="callout info"><b>Why this is the interview-winning answer:</b> a modular monolith gives you DDD boundaries, independent team ownership of modules and a cheap way to fix a wrong boundary, while keeping ACID transactions and one deployment. Extract a module into a service only when there's a concrete reason from section 2. Shopify runs one of the largest Rails monoliths this way.</div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="strangler">
+    <h2>8. Strangler fig migration ▶</h2>
+    <p class="lead">Replace a legacy system piece by piece behind a facade, so it keeps running and every step can be rolled back. Step through a typical migration of a .NET monolith:</p>
+    <div class="sg-ctl">
+      <button class="btn sec" id="sg-prev">◀ Back</button>
+      <button class="btn" id="sg-next">Next ▶</button>
+      <b id="sg-title"></b>
+    </div>
+    <div class="chart"><svg id="sg-svg" viewBox="0 0 740 300" role="img" aria-label="Strangler fig migration step"></svg></div>
+    <div class="two">
+      <div class="callout info" id="sg-text"></div>
+      <div><div class="tablewrap"><table id="sg-routes"></table></div></div>
+    </div>
+    <h3>The facade: YARP routes move one path at a time</h3>
+<pre>{
+  "ReverseProxy": {
+    "Routes": {
+      "catalog":   { "ClusterId": "catalog",  "Match": { "Path": "/api/catalog/{**rest}" } },
+      "orders-v2": { "ClusterId": "ordering", "Match": { "Path": "/api/orders/{**rest}",
+                     "Headers": [ { "Name": "x-route-ordering-v2", "Values": [ "true" ] } ] } },
+      "legacy":    { "ClusterId": "monolith", "Order": 1000, "Match": { "Path": "{**catch-all}" } }
+    },
+    "Clusters": {
+      "catalog":  { "Destinations": { "d1": { "Address": "http://catalog-api/" } } },
+      "ordering": { "Destinations": { "d1": { "Address": "http://ordering-api/" } } },
+      "monolith": { "Destinations": { "d1": { "Address": "https://legacy-app.internal/" } } }
+    }
+  }
+}</pre>
+    <p class="sub">The header is set by a small middleware from a feature flag (per tenant or a percentage), giving canary routing; flip the flag back to roll back instantly. For gradual percentage shifts at the edge you can also use Front Door or APIM backend weights.</p>
+    <h3>Anti-corruption layer: keep the legacy model out of the new service</h3>
+<pre class="hl">// The new Ordering service needs "can this buyer order?". The legacy answer lives in TBL_CUST with cryptic codes.
+public sealed class LegacyCustomerAdapter(LegacyDbContext legacy) : IBuyerDirectory
+{
+    public async Task&lt;Buyer?&gt; FindAsync(BuyerId id, CancellationToken ct)
+    {
+        var c = await legacy.TblCust.AsNoTracking()
+                                    .SingleOrDefaultAsync(x =&gt; x.CUST_NO == id.Value, ct);
+        if (c is null) return null;
+
+        // translation lives HERE, once: STAT_CD 'A' = active, CR_HOLD 'Y' = credit hold
+        return new Buyer(id, c.NM_FULL.Trim(), CanOrder: c.STAT_CD == "A" &amp;&amp; c.CR_HOLD != "Y");
+    }
+}
+// Later, swap the adapter for one that calls the new Customers service. Ordering's domain doesn't change.</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Extract first</th><th>Why</th><th>Extract later</th><th>Why</th></tr>
+      <tr><td>Edge capabilities with few inbound dependencies (notifications, search, PDF generation)</td><td>Low risk; proves the platform, pipelines and observability</td><td>The tangled core (ordering, billing)</td><td>Most invariants and dependencies; needs data migration</td></tr>
+      <tr><td>Things with a clear business driver (needs to scale, change often, a separate team)</td><td>Value early; justifies the investment</td><td>Stable, rarely changed areas</td><td>Little value in moving them at all</td></tr>
+    </table></div>
+    <div class="callout warn"><b>Know when to stop.</b> The goal is business outcomes (deploy frequency, scalability, team autonomy), not an empty monolith. Many successful migrations leave a smaller, stable "legacy core" running for years.</div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="data">
+    <h2>9. Migrating the data: the hard part</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Technique</th><th>How</th><th>Watch out for</th></tr>
+      <tr><td><b>Change data capture (CDC)</b></td><td>SQL Server CDC / Debezium streams changes from the monolith's tables into the new service's database</td><td>Exposes the legacy schema as a contract: translate it in an ACL consumer, don't copy it</td></tr>
+      <tr><td><b>Events from the monolith</b></td><td>Add an outbox to the monolith; publish domain events as the legacy code changes data</td><td>Needs monolith code changes; never dual-write without an outbox (<a href="saga-outbox.html">Saga &amp; Outbox</a>)</td></tr>
+      <tr><td><b>Sync back</b></td><td>Once the new service owns writes, it publishes events that update the monolith's copy for code not yet migrated</td><td>Make the ownership switch a single, explicit cut-over; avoid two-way sync loops</td></tr>
+      <tr><td><b>Parallel run / shadow</b></td><td>Send the same request to both; return the legacy answer; compare results and log differences</td><td>Only for reads or side-effect-free calculations; side effects must be suppressed in the shadow</td></tr>
+      <tr><td><b>Backfill</b></td><td>Bulk-copy history, then let CDC catch up; reconcile counts and checksums</td><td>Idempotent loaders; run reconciliation reports continuously until cut-over</td></tr>
+    </table></div>
+    <p>For the detailed mechanics of splitting a shared database (the order of steps, views as a temporary contract, and the expand/contract approach), see <a href="data-tier-scaling.html">part 5</a>.</p>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="conway">
+    <h2>10. Conway's law &amp; team topologies</h2>
+    <p class="lead"><i>"Organizations design systems that mirror their communication structure."</i> If three teams share one service, they'll build a monolith in it; if one team owns six services, it will couple them. The <b>inverse Conway manoeuvre</b>: design the team structure you want the architecture to have.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Team type (Team Topologies)</th><th>Purpose</th><th>In a microservices org</th></tr>
+      <tr><td><b>Stream-aligned</b></td><td>Owns a flow of business value end to end</td><td>Owns one or more bounded contexts: code, data, pipeline, on-call</td></tr>
+      <tr><td><b>Platform</b></td><td>Provides self-service internal products</td><td>AKS, pipelines templates, observability, service templates ("paved road")</td></tr>
+      <tr><td><b>Enabling</b></td><td>Helps teams gain capabilities, temporarily</td><td>Coaches on DDD, testing, resilience, performance</td></tr>
+      <tr><td><b>Complicated subsystem</b></td><td>Deep specialist area</td><td>Pricing optimisation, ML ranking, a video codec</td></tr>
+    </table></div>
+    <div class="callout"><b>Cognitive load is the limit.</b> A team should be able to understand and run everything it owns. Rules of thumb: one team per bounded context (a team can own several small ones); "you build it, you run it"; no service without an owning team; and interactions between teams should be mostly through APIs and events, not meetings.</div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="incidents">
+    <h2>11. Real-world stories</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Situation</th><th>Root cause</th><th>What fixed it</th></tr>
+      <tr><td>40 microservices for 3 teams; every feature took a month and four PRs</td><td>Entity services (Customer, Order, Product…) plus nanoservices for single functions</td><td>Merged into 6 services along bounded contexts; delivery time halved; infra cost down 40%</td></tr>
+      <tr><td>Checkout p99 at 2.5 s with 14 synchronous hops</td><td>Ordering called Catalog, Pricing and Customers for every line</td><td>Local read models fed by events; checkout down to 3 synchronous calls</td></tr>
+      <tr><td>All services deployed in the same Tuesday window</td><td>A shared <code>Company.Domain</code> NuGet with entity classes</td><td>Contracts as schemas; each service owns its classes; consumer-driven contract tests</td></tr>
+      <tr><td>Rewrite project cancelled after 2 years</td><td>Big-bang rewrite trying to reach feature parity before go-live</td><td>Restarted as a strangler: first route in production after 6 weeks</td></tr>
+      <tr><td>Migrated Ordering service occasionally oversold stock</td><td>Stock and reservations ended up in different services: a split invariant</td><td>Moved reservations into Inventory; Ordering requests reservations via commands</td></tr>
+      <tr><td>New service gradually turned into the legacy model</td><td>Consumed CDC rows with legacy column names directly into the domain</td><td>An ACL that translates legacy rows into the new model's language</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="qa">
+    <h2>12. Interview Q&amp;A</h2>
+    <details><summary>How do you decide service boundaries?</summary>Start from the domain, not the data: event storming with domain experts to find bounded contexts and their ubiquitous language; keep aggregates (anything with invariants that must hold immediately) inside one service; align with business capabilities; validate with change history (what changes together) and runtime traces (what talks to what); and make sure one team can own each context. Prefer coarse boundaries first and split later when there's a concrete driver such as independent deployment, scaling or compliance.</details>
+    <details><summary>What is a bounded context, and how does it relate to a microservice?</summary>A bounded context is a boundary within which one model and its language are consistent; the same term ("Product", "Customer") can mean different things in different contexts. A microservice should not span multiple bounded contexts, but one bounded context can be implemented as one service or a few services (or as a module in a modular monolith). The context is the design concept; the service is a deployment decision.</details>
+    <details><summary>What is a distributed monolith and how do you fix one?</summary>A system deployed as many services but coupled like a monolith: lockstep releases, a shared database, long synchronous call chains, shared domain libraries, features that touch many services. Fix it by measuring coupling (co-change, call graphs), merging services that always change together, giving each table one owner, replacing synchronous reads with events and local read models, sharing contracts as schemas rather than classes, and using contract tests so services can deploy independently.</details>
+    <details><summary>Monolith first or microservices first?</summary>For a new product or a small team: a well-structured modular monolith, with enforced module boundaries, its own schema per module and events between modules. It keeps ACID and low operational cost while the domain is still being discovered, and makes later extraction cheap. Go straight to services only when there are clear, known drivers (several teams from day one, very different scaling or compliance needs) and the platform to support them.</details>
+    <details><summary>Walk me through a strangler fig migration of a .NET monolith to Azure.</summary>Put a facade (YARP, APIM or Front Door) in front of the monolith with no behaviour change, and add telemetry to understand traffic. Extract a low-risk edge capability first to prove the platform (AKS, pipelines, observability). For each subsequent capability: build the new service with its own database, fed by CDC or outbox events from the monolith through an anti-corruption layer; shadow-run and compare; route a small percentage of traffic via a feature flag; switch write ownership in one explicit cut-over; sync data back for code not yet migrated; then delete the old code. Each step is reversible by flipping a route. Stop when the remaining legacy no longer blocks business goals.</details>
+    <details><summary>What is an anti-corruption layer?</summary>A translation layer between your model and a foreign one (legacy system, external API, another context). It maps their concepts, codes and structures into your ubiquitous language so the foreign model doesn't leak into your domain. During migrations it isolates the new service from the legacy schema, and lets you later swap the legacy source for a new service without changing your domain code.</details>
+    <details><summary>Explain Conway's law and how it affects architecture.</summary>System structure mirrors the communication structure of the organisation that builds it. If team and service boundaries don't match, you get coordination overhead and coupled services. Use the inverse Conway manoeuvre: shape teams around the bounded contexts you want (stream-aligned teams owning contexts end to end), with a platform team providing self-service infrastructure, and keep each team's cognitive load manageable.</details>
+    <details><summary>Two services always deploy together. What do you do?</summary>Find out why: shared database tables, shared domain library, a breaking contract, or a business invariant split across them. If they genuinely change together because they implement one capability, merge them. Otherwise remove the coupling: one owner per table, contracts as versioned schemas with backward-compatible (expand/contract) changes, consumer-driven contract tests in each pipeline, and events instead of synchronous calls where possible.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= Boundary designer ================= */
+  const ENT = ['Product', 'Category', 'Review', 'Price', 'Promotion', 'Stock', 'Reservation', 'Cart', 'Order', 'OrderLine', 'Payment', 'Refund', 'Shipment', 'Notification', 'Customer', 'Address'];
+  const EDGES = [   // synchronous interactions on the checkout path: [caller, callee, kind]
+    ['Cart', 'Product', 'ref'], ['Cart', 'Price', 'ref'], ['Cart', 'Promotion', 'ref'],
+    ['Order', 'Cart', 'cmd'], ['Order', 'OrderLine', 'cmd'], ['OrderLine', 'Price', 'ref'],
+    ['Order', 'Reservation', 'cmd'], ['Reservation', 'Stock', 'cmd'],
+    ['Order', 'Customer', 'ref'], ['Order', 'Address', 'ref'], ['Payment', 'Order', 'cmd']
+  ];
+  const INV = [['Order', 'OrderLine', 'order total = Σ lines'], ['Stock', 'Reservation', 'never oversell'], ['Payment', 'Refund', 'refunds ≤ captured'], ['Price', 'Promotion', 'promotion valid for the price']];
+  const CHANGES = [
+    ['Gift wrapping option at checkout', ['Cart', 'Order', 'OrderLine', 'Price']],
+    ['Promotion stacking rules', ['Promotion', 'Price']],
+    ['Reservations expire after 15 minutes', ['Reservation', 'Stock']],
+    ['Order cancellation window', ['Order', 'OrderLine']],
+    ['Partial refunds', ['Refund', 'Payment']],
+    ['Product variants (size, colour)', ['Product', 'Stock', 'Price']],
+    ['SEO-friendly category pages', ['Category', 'Product']],
+    ['Back-in-stock alerts', ['Stock', 'Notification', 'Customer']],
+    ['New carrier integration', ['Shipment']],
+    ['Review moderation workflow', ['Review']],
+    ['Multiple saved delivery addresses', ['Address', 'Customer']],
+    ['Notification channel preferences', ['Notification']]
+  ];
+  const PRE = {
+    mono: { names: ['Monolith'], map: ENT.map(() => 0) },
+    coarse: { names: ['Storefront', 'Fulfilment', 'Accounts'],
+      map: { Product: 0, Category: 0, Review: 0, Price: 0, Promotion: 0, Cart: 0, Stock: 1, Reservation: 1, Order: 1, OrderLine: 1, Shipment: 1, Notification: 1, Payment: 2, Refund: 2, Customer: 2, Address: 2 } },
+    bc: { names: ['Catalog', 'Reviews', 'Pricing', 'Inventory', 'Ordering', 'Payments', 'Shipping', 'Notifications', 'Customers'],
+      map: { Product: 0, Category: 0, Review: 1, Price: 2, Promotion: 2, Stock: 3, Reservation: 3, Cart: 4, Order: 4, OrderLine: 4, Payment: 5, Refund: 5, Shipment: 6, Notification: 7, Customer: 8, Address: 8 } },
+    wrong: { names: ['Product svc', 'Order svc', 'Transaction svc', 'Customer svc', 'Review svc'],
+      map: { Product: 0, Category: 0, Price: 0, Stock: 0, Order: 1, Payment: 1, Shipment: 1, Notification: 1, OrderLine: 2, Reservation: 2, Refund: 2, Customer: 3, Address: 3, Cart: 3, Promotion: 3, Review: 4 } },
+    entity: { names: ENT.map(e => e + ' svc'), map: ENT.map((_, i) => i) }
+  };
+  let names = [], assign = {};
+  function loadPreset(p) {
+    const v = PRE[p]; names = v.names.slice();
+    assign = {}; ENT.forEach((e, i) => assign[e] = Array.isArray(v.map) ? v.map[i] : v.map[e]);
+  }
+  function analyse(assign, replicate) {
+    const svcOf = e => assign[e];
+    const used = [...new Set(ENT.map(svcOf))];
+    const cross = EDGES.filter(([a, b, k]) => svcOf(a) !== svcOf(b) && !(replicate && k === 'ref'));
+    const touched = new Set([svcOf('Order')]);
+    cross.forEach(([a, b]) => { touched.add(svcOf(a)); touched.add(svcOf(b)); });
+    const invSplit = INV.filter(([a, b]) => svcOf(a) !== svcOf(b));
+    const per = CHANGES.map(([n, es]) => [n, new Set(es.map(svcOf)).size]);
+    const avg = per.reduce((s, x) => s + x[1], 0) / per.length;
+    const multi = per.filter(x => x[1] > 1).length / per.length;
+    const sizes = used.map(s => ENT.filter(e => svcOf(e) === s).length);
+    return { services: used.length, used, cross, hops: cross.length, latency: cross.length * 20, touched: touched.size,
+      avail: Math.pow(0.9995, touched.size), invSplit, per, avg, multi, largest: Math.max(...sizes) };
+  }
+  const nameOf = s => names[s] || ('Service ' + (s + 1));
+  function drawGraph(r) {
+    const N = r.used.length, cx = 370, cy = 200, rx = N > 1 ? 290 : 0, ry = N > 1 ? 150 : 0;
+    const w = N > 10 ? 82 : N > 5 ? 112 : 150, pos = {};
+    r.used.forEach((s, i) => { const a = -Math.PI / 2 + i * 2 * Math.PI / N; pos[s] = [cx + rx * Math.cos(a), cy + ry * Math.sin(a)]; });
+    let g = '';
+    const pairs = {};
+    r.cross.forEach(([a, b]) => { const k = [assign[a], assign[b]].sort((x, y) => x - y).join('-'); pairs[k] = (pairs[k] || 0) + 1; });
+    Object.entries(pairs).forEach(([k, n]) => { const [s1, s2] = k.split('-').map(Number), p1 = pos[s1], p2 = pos[s2];
+      g += '<line x1="' + p1[0].toFixed(1) + '" y1="' + p1[1].toFixed(1) + '" x2="' + p2[0].toFixed(1) + '" y2="' + p2[1].toFixed(1) + '" stroke="#64748b" stroke-width="' + (1 + n * 1.5) + '" opacity=".7"/>'; });
+    r.invSplit.forEach(([a, b]) => { const p1 = pos[assign[a]], p2 = pos[assign[b]];
+      g += '<line x1="' + p1[0].toFixed(1) + '" y1="' + p1[1].toFixed(1) + '" x2="' + p2[0].toFixed(1) + '" y2="' + p2[1].toFixed(1) + '" stroke="#dc2626" stroke-width="2" stroke-dasharray="6 4"/>'; });
+    r.used.forEach(s => {
+      const es = ENT.filter(e => assign[e] === s), [x, y] = pos[s];
+      const cols = N === 1 ? 4 : 1, rows = Math.ceil(es.length / cols), ww = N === 1 ? 460 : w, h = 22 + rows * 13;
+      g += '<rect x="' + (x - ww / 2).toFixed(1) + '" y="' + (y - h / 2).toFixed(1) + '" width="' + ww + '" height="' + h + '" rx="8" fill="#4f46e5" fill-opacity=".14" stroke="#4f46e5" stroke-opacity=".5"/>';
+      g += '<text x="' + x.toFixed(1) + '" y="' + (y - h / 2 + 14).toFixed(1) + '" text-anchor="middle" font-size="11" font-weight="700">' + nameOf(s) + '</text>';
+      es.forEach((e, i) => {
+        const col = i % cols, row = Math.floor(i / cols), tx = N === 1 ? x - ww / 2 + 60 + col * 115 : x;
+        g += '<text x="' + tx.toFixed(1) + '" y="' + (y - h / 2 + 28 + row * 13).toFixed(1) + '" text-anchor="middle" font-size="9.5" opacity=".8">' + e + '</text>';
+      });
+    });
+    $('d-graph').innerHTML = g;
+  }
+  function renderDesigner() {
+    const rep = $('d-rep').checked, r = analyse(assign, rep);
+    drawGraph(r);
+    const k = [
+      ['Services', r.services, ''],
+      ['Remote calls in checkout', r.hops + ' (+' + r.latency + ' ms)', r.hops > 5 ? 'bad' : r.hops > 2 ? 'meh' : 'good'],
+      ['Checkout availability', (r.avail * 100).toFixed(2) + '%', r.touched > 5 ? 'bad' : r.touched > 3 ? 'meh' : 'good'],
+      ['Invariants split', r.invSplit.length + ' / ' + INV.length, r.invSplit.length ? 'bad' : 'good'],
+      ['Services per feature (avg)', r.avg.toFixed(1), r.avg > 2 ? 'bad' : r.avg > 1.5 ? 'meh' : 'good'],
+      ['Largest service', r.largest + ' concepts', r.services > 1 && r.largest > 6 ? 'meh' : '']
+    ];
+    $('d-kpis').innerHTML = k.map(([l, v, c]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+    const w = [];
+    if (r.services === 1) w.push('ℹ️ <b>One deployable.</b> No network costs and ACID everywhere. Fine for a few teams; enforce module boundaries (section 7) so you can split later, because with 5+ teams in one release pipeline, contention becomes the bottleneck.');
+    if (r.invSplit.length) w.push('❌ <b>Split invariants:</b> ' + r.invSplit.map(x => x[0] + ' / ' + x[1] + ' (' + x[2] + ')').join('; ') + '. Each needs a saga with compensation, or will produce inconsistent data. Usually the boundary is in the wrong place.');
+    if (r.multi >= 0.5) w.push('❌ <b>Distributed monolith risk:</b> ' + Math.round(r.multi * 100) + '% of typical features need coordinated changes in several services.');
+    else if (r.multi >= 0.3) w.push('⚠️ ' + Math.round(r.multi * 100) + '% of features touch more than one service. Some is normal; watch the trend.');
+    if (r.hops > 5) w.push('❌ <b>Chatty checkout:</b> ' + r.hops + ' synchronous remote calls. ' + (rep ? 'Even with replicated reference data, commands cross too many services.' : 'Try replicating reference data (checkbox): most of these are reads of product, price and customer data.'));
+    if (r.services > 1 && r.largest > 6) w.push('⚠️ <b>A large service</b> (' + r.largest + ' concepts) may become a team bottleneck if several teams work in it.');
+    if (r.services > 1 && !r.invSplit.length && r.multi < 0.3 && r.hops <= 3) w.push('✅ <b>Cohesive boundaries:</b> invariants stay inside services, most features touch one service, and checkout needs few remote calls.');
+    $('d-warn').innerHTML = w.map(x => '<div>' + x + '</div>').join('');
+    $('d-chg').innerHTML = '<tr><th>Feature request</th><th>Services to change and deploy</th></tr>' + r.per.map(([n, c]) =>
+      '<tr><td>' + n + '</td><td><span class="pill ' + (c === 1 ? 'g' : c === 2 ? 'a' : 'r') + '">' + c + '</span></td></tr>').join('');
+    return r;
+  }
+  function renderEnts() {
+    const max = Math.max(names.length, ...ENT.map(e => assign[e] + 1));
+    const opts = n => Array.from({ length: Math.max(max + 1, 16) }, (_, i) => '<option value="' + i + '"' + (i === n ? ' selected' : '') + '>' + nameOf(i) + '</option>').join('');
+    $('d-ents').innerHTML = ENT.map(e => '<div class="ent"><span>' + e + '</span><select data-e="' + e + '">' + opts(assign[e]) + '</select></div>').join('');
+    document.querySelectorAll('#d-ents select').forEach(s => s.onchange = () => {
+      assign[s.dataset.e] = +s.value;
+      document.querySelectorAll('#d-pre button').forEach(b => b.classList.remove('on'));
+      renderDesigner();
+    });
+  }
+  function preset(p) {
+    loadPreset(p);
+    document.querySelectorAll('#d-pre button').forEach(b => b.classList.toggle('on', b.dataset.p === p));
+    renderEnts(); return renderDesigner();
+  }
+  document.querySelectorAll('#d-pre button').forEach(b => b.onclick = () => preset(b.dataset.p));
+  $('d-rep').onchange = renderDesigner;
+  preset('mono');
+
+  /* ================= Distributed monolith checklist ================= */
+  const DM = [
+    ['Two or more services must be deployed together', 3],
+    ['Services read or write each other\'s tables', 3],
+    ['A shared library contains domain entities', 2],
+    ['Most features need changes in 3+ services', 3],
+    ['A user request triggers 5+ synchronous calls in a chain', 2],
+    ['One service down takes most features down', 2],
+    ['You need a full end-to-end environment to test any change', 2],
+    ['Teams coordinate releases in a shared calendar', 2],
+    ['Services share one database schema migration pipeline', 2],
+    ['Nobody can say which team owns some services', 1]
+  ];
+  const MAXS = DM.reduce((s, x) => s + x[1], 0);
+  $('dm-list').innerHTML = DM.map((d, i) => '<label><input type="checkbox" data-i="' + i + '"> ' + d[0] + '</label>').join('');
+  function dmScore() {
+    let s = 0; document.querySelectorAll('#dm-list input').forEach(c => { if (c.checked) s += DM[+c.dataset.i][1]; });
+    const f = s / MAXS, col = f < 0.2 ? 'var(--ok)' : f < 0.5 ? 'var(--warn)' : 'var(--bad)';
+    $('dm-bar').style.width = Math.max(2, f * 100) + '%'; $('dm-bar').style.background = col;
+    $('dm-txt').textContent = s + ' / ' + MAXS;
+    $('dm-verdict').innerHTML = f === 0 ? 'Tick the statements that apply to your system.'
+      : f < 0.2 ? '<b>Mostly healthy.</b> Fix the individual issues before they spread; add contract tests and ownership.'
+      : f < 0.5 ? '<b>Coupling is creeping in.</b> You are paying distribution costs for part of the system without the benefits. Measure co-change and call graphs, and fix data ownership first.'
+      : '<b>Distributed monolith.</b> Consider merging tightly coupled services back into a modular monolith, then re-splitting along bounded contexts with one owner per table and per service.';
+    return s;
+  }
+  document.querySelectorAll('#dm-list input').forEach(c => c.onchange = dmScore);
+  dmScore();
+
+  /* ================= Strangler fig stepper ================= */
+  const MODS = ['Notifications', 'Catalog', 'Ordering', 'Payments', 'Customers', 'Reporting'];
+  const SG = [
+    { t: 'Step 0: the starting point', facade: false, loc: {}, routes: [['/*', 'Monolith']],
+      x: 'A 12-year-old .NET Framework monolith with one large SQL Server database. Deploys are monthly and risky; three teams step on each other. Clients call it directly.' },
+    { t: 'Step 1: put a facade in front', facade: true, loc: {}, routes: [['/*', 'Monolith']],
+      x: 'Introduce YARP (or APIM / Front Door) in front of the monolith. Nothing changes functionally, but you now control routing for every path, and you add telemetry to learn which endpoints are used and how. Change DNS so all clients go through the facade.' },
+    { t: 'Step 2: extract an edge capability', facade: true, loc: { Notifications: 'new' }, routes: [['/api/notifications/*', 'Notifications svc'], ['/*', 'Monolith']],
+      x: 'Start with something low-risk with few inbound dependencies: Notifications. The monolith writes an outbox row and publishes "OrderPlaced"; the new service sends emails and SMS. This proves the platform: AKS, pipelines, observability, on-call.' },
+    { t: 'Step 3: Catalog reads move first', facade: true, loc: { Notifications: 'new', Catalog: 'read' }, routes: [['GET /api/catalog/*', 'Catalog svc'], ['/api/notifications/*', 'Notifications svc'], ['/*', 'Monolith']],
+      x: 'The new Catalog service gets its own database, filled by a backfill plus CDC from the monolith\'s product tables through an anti-corruption layer. Only GETs are routed to it; writes still go to the monolith. Compare responses in shadow mode before switching.' },
+    { t: 'Step 4: Catalog owns its writes', facade: true, loc: { Notifications: 'new', Catalog: 'new' }, routes: [['/api/catalog/*', 'Catalog svc'], ['/api/notifications/*', 'Notifications svc'], ['/*', 'Monolith']],
+      x: 'One explicit cut-over: Catalog now owns product data. It publishes ProductChanged events, and a small consumer updates the monolith\'s copy for code that hasn\'t moved yet. Delete the old catalog screens and code from the monolith.' },
+    { t: 'Step 5: Ordering, canary and parallel run', facade: true, loc: { Notifications: 'new', Catalog: 'new', Ordering: 'canary' }, routes: [['/api/orders/* (5% via flag)', 'Ordering svc'], ['/api/orders/*', 'Monolith'], ['/api/catalog/*', 'Catalog svc'], ['/*', 'Monolith']],
+      x: 'The core: Ordering, with the most invariants. A feature flag routes 5% of tenants to the new service, then 25%, then 100%. Customer data is still read from the monolith through an ACL. Reconciliation reports compare order totals between old and new until cut-over.' },
+    { t: 'Step 6: know when to stop', facade: true, loc: { Notifications: 'new', Catalog: 'new', Ordering: 'new' }, routes: [['/api/orders/*', 'Ordering svc'], ['/api/catalog/*', 'Catalog svc'], ['/api/notifications/*', 'Notifications svc'], ['/*', 'Monolith (smaller)']],
+      x: 'The parts that changed often and blocked teams have moved. Payments, Customers and Reporting are stable and rarely changed, so they stay in a smaller monolith for now. The goal was faster, safer delivery, not zero legacy.' }
+  ];
+  let sg = 0;
+  function drawSG() {
+    const s = SG[sg];
+    let g = '<defs><marker id="sa" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs><g font-size="11" text-anchor="middle">';
+    g += '<rect x="10" y="120" width="80" height="50" rx="8" fill="#94a3b8" opacity=".3"/><text x="50" y="149">Clients</text>';
+    if (s.facade) {
+      g += '<rect x="130" y="100" width="90" height="90" rx="8" fill="#4f46e5" opacity=".3"/><text x="175" y="140" font-weight="700">Facade</text><text x="175" y="155" font-size="9.5">YARP</text>';
+      g += '<line x1="90" y1="145" x2="128" y2="145" stroke="#64748b" marker-end="url(#sa)"/><line x1="220" y1="145" x2="268" y2="145" stroke="#64748b" marker-end="url(#sa)"/>';
+    } else g += '<line x1="90" y1="145" x2="268" y2="145" stroke="#64748b" marker-end="url(#sa)"/>';
+    const mono = MODS.filter(m => s.loc[m] !== 'new');
+    g += '<rect x="270" y="30" width="190" height="' + (36 + mono.length * 28) + '" rx="10" fill="#94a3b8" opacity=".22" stroke="#94a3b8"/><text x="365" y="50" font-weight="700">Monolith</text>';
+    mono.forEach((m, i) => {
+      const st = s.loc[m], y = 58 + i * 28;
+      const fill = st === 'read' ? '#f59e0b' : st === 'canary' ? '#f59e0b' : '#64748b';
+      g += '<rect x="285" y="' + y + '" width="160" height="26" rx="6" fill="' + fill + '" opacity=".25"/><text x="365" y="' + (y + 17) + '">' + m + (st === 'read' ? ' (writes only)' : st === 'canary' ? ' (95% of traffic)' : '') + '</text>';
+    });
+    const dbY = 78 + mono.length * 28;
+    g += '<rect x="315" y="' + dbY + '" width="100" height="30" rx="12" fill="#64748b" opacity=".3"/><text x="365" y="' + (dbY + 19) + '">Legacy SQL</text>';
+    const news = MODS.filter(m => s.loc[m]);
+    news.forEach((m, i) => {
+      const st = s.loc[m], y = 30 + i * 80;
+      g += '<rect x="540" y="' + y + '" width="140" height="44" rx="10" fill="#4f46e5" opacity="' + (st === 'new' ? '.35' : '.18') + '" stroke="#4f46e5" stroke-dasharray="' + (st === 'new' ? '0' : '5 3') + '"/>';
+      g += '<text x="610" y="' + (y + 20) + '" font-weight="700">' + m + ' svc</text><text x="610" y="' + (y + 34) + '" font-size="9.5">' + (st === 'new' ? 'owns its data' : st === 'read' ? 'reads only, fed by CDC' : 'canary 5%, ACL to legacy') + '</text>';
+      g += '<rect x="695" y="' + (y + 8) + '" width="38" height="28" rx="10" fill="#4f46e5" opacity=".25"/><text x="714" y="' + (y + 26) + '" font-size="9">DB</text>';
+      g += '<line x1="' + (s.facade ? 220 : 90) + '" y1="135" x2="538" y2="' + (y + 22) + '" stroke="#4f46e5" stroke-width="1.4" opacity=".6" marker-end="url(#sa)"/>';
+      if (st !== 'new') g += '<line x1="415" y1="' + (dbY + 10) + '" x2="538" y2="' + (y + 36) + '" stroke="#f59e0b" stroke-dasharray="4 3" marker-end="url(#sa)"/>';
+      else if (m === 'Catalog') g += '<line x1="538" y1="' + (y + 36) + '" x2="417" y2="' + (dbY + 10) + '" stroke="#f59e0b" stroke-dasharray="4 3" marker-end="url(#sa)"/>';
+    });
+    if (news.some(m => s.loc[m] !== 'new') || s.loc.Catalog === 'new') g += '<text x="480" y="290" font-size="9.5" fill="#b45309">dashed amber: data sync (CDC in, events back)</text>';
+    g += '</g>';
+    $('sg-svg').innerHTML = g;
+    $('sg-title').textContent = s.t + '  (' + sg + ' / ' + (SG.length - 1) + ')';
+    $('sg-text').innerHTML = s.x;
+    $('sg-routes').innerHTML = '<tr><th>Route at the facade</th><th>Goes to</th></tr>' + s.routes.map(r => '<tr><td><code>' + r[0] + '</code></td><td>' + r[1] + '</td></tr>').join('');
+    $('sg-prev').disabled = sg === 0; $('sg-next').disabled = sg === SG.length - 1;
+  }
+  $('sg-prev').onclick = () => { if (sg > 0) { sg--; drawSG(); } };
+  $('sg-next').onclick = () => { if (sg < SG.length - 1) { sg++; drawSG(); } };
+  drawSG();
+
+  window.__bndSim = { analyse, PRE, ENT, loadPreset, getAssign: () => assign, preset, dmScore, SG, drawSG };
+})();
+</script>
+</body>
+</html>

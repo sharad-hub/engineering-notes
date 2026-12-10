@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lessons from Failures and Scenario Questions</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #854d0e; --c-soft: #fef9c3; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #422006; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .chart { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .card { border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; background: var(--card); margin: 10px 0; }
+  .card h3 { margin: 0 0 6px; }
+  .card .tag { display: inline-block; font-size: .74rem; font-weight: 700; color: var(--c); background: var(--c-soft); border-radius: 99px; padding: 2px 10px; margin-bottom: 8px; }
+  .card ol { margin: 8px 0 0; padding-left: 22px; }
+  .card ol li { margin: 6px 0; }
+  .card ol li b { color: var(--c); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+  .btn { border: 1px solid var(--c); background: var(--c); color: #fff; border-radius: 8px; padding: 6px 14px; font: inherit; font-size: .9rem; cursor: pointer; }
+  .btn.sec { background: transparent; color: var(--c); }
+  .btn:disabled { opacity: .45; cursor: default; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#854d0e">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🧯 Lessons from failures and scenario questions</h1>
+    <p>Part 28 of the System Design series. What large public outages teach about designing systems: a taxonomy of failure modes, famous incidents and their root causes, the patterns that would have prevented them, metastable failures and retry storms, and a structured way to answer "production is on fire, what do you do?" questions. With a retry-storm simulator and a scenario drill</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. Why study failures</a>
+    <a href="#taxonomy">2. Failure taxonomy</a>
+    <a href="#famous">3. Famous outages</a>
+    <a href="#patterns">4. Patterns that prevent them</a>
+    <a href="#metastable">5. Metastable failures</a>
+    <a href="#storm">6. Retry storm simulator ▶</a>
+    <a href="#answer">7. Answering scenario questions</a>
+    <a href="#drill">8. Scenario drill ▶</a>
+    <a href="#postmortem">9. Postmortems</a>
+    <a href="#clouds">10. Azure &amp; AWS reference</a>
+    <a href="#qa">11. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. Why study failures</h2>
+    <p>Senior and staff interviews increasingly ask "tell me about an outage" and "the service is slow / down, walk me through it". Interviewers want evidence that you design for failure: you know how real systems break, you mitigate before you diagnose, and you turn incidents into lasting fixes. Most big outages are not exotic: they are a change, a missing limit, a retry loop or a hidden dependency.</p>
+    <div class="callout info">Across the previous 27 lessons, every design had a "real-world incidents" table. This lesson pulls the recurring causes together.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="taxonomy">
+    <h2>2. Failure taxonomy</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Failure mode</th><th>What it looks like</th><th>Typical defence</th></tr>
+      <tr><td>Bad change (code or config)</td><td>Errors right after a deploy or config push; often global</td><td>Staged rollouts, canaries, automatic rollback, config validation</td></tr>
+      <tr><td>Cascading failure</td><td>One slow dependency exhausts threads / connections upstream; everything times out</td><td>Timeouts, bulkheads, circuit breakers, load shedding</td></tr>
+      <tr><td>Retry storm / metastable state</td><td>Load spike ends but the system stays down</td><td>Retry budgets, backoff with jitter, queue limits, shedding</td></tr>
+      <tr><td>Thundering herd</td><td>Cache expiry or reconnect wave hits the backend at once</td><td>Request coalescing, jittered TTLs and reconnects, warm caches</td></tr>
+      <tr><td>Resource exhaustion</td><td>Disk full, connection pool, file descriptors, memory, quotas, IP addresses</td><td>Limits and alerts on saturation, capacity planning</td></tr>
+      <tr><td>Gray failure</td><td>Partially broken: health checks pass, users fail</td><td>Health checks that test real work, client-side and synthetic monitoring</td></tr>
+      <tr><td>Hidden dependency</td><td>Failover fails because DNS, identity or a control plane is down</td><td>Dependency audits, static stability, game days</td></tr>
+      <tr><td>Time bombs</td><td>Certificate or secret expiry, leap seconds, 32-bit overflows, licence expiry</td><td>Inventory with expiry alerts, automation</td></tr>
+      <tr><td>Data corruption / loss</td><td>Bad migration, accidental deletion, replication of a bad write</td><td>Tested backups and restores, point-in-time recovery, soft deletes, guarded tooling</td></tr>
+      <tr><td>Human / tooling error</td><td>A command with a wrong argument removes too much capacity</td><td>Guard rails in tools (rate limits on destructive actions, confirmations), two-person review</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="famous">
+    <h2>3. Famous outages</h2>
+    <p>Summaries of public postmortems, simplified. The details are in the providers’ own write-ups.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Incident</th><th>What happened</th><th>Lesson</th></tr>
+      <tr><td>AWS S3, us-east-1, 2017</td><td>A command to remove a few servers for debugging was mistyped and removed a large part of two S3 subsystems; restarting them took hours. Many services, including AWS’s own status page, depended on S3 there.</td><td>Tools that limit how much capacity can be removed at once; know your dependencies, including for status pages</td></tr>
+      <tr><td>Cloudflare, 2019</td><td>A new WAF rule contained a regular expression with catastrophic backtracking; deployed globally at once, it drove CPUs to 100% across the network.</td><td>Staged rollout even for "just a rule"; CPU limits on regex engines; global kill switch</td></tr>
+      <tr><td>Facebook, 2021</td><td>A backbone maintenance command withdrew network capacity; DNS servers then withdrew their BGP routes, making the services unreachable; internal tools and access systems depended on the same network.</td><td>Out-of-band access; audit tools must catch dangerous commands; avoid circular dependencies</td></tr>
+      <tr><td>CrowdStrike, 2024</td><td>A faulty content (configuration) update for an endpoint security agent crashed millions of Windows machines, which needed manual recovery.</td><td>Treat configuration and content like code: validation, canaries, staged deployment, customer control over rollout</td></tr>
+      <tr><td>GitLab, 2017</td><td>During an incident an engineer deleted the production database directory on the wrong server; several backup mechanisms turned out not to be working; hours of data were lost.</td><td>Regularly test restores, not backups; guard destructive commands; clear prompts showing which host you are on</td></tr>
+      <tr><td>Knight Capital, 2012</td><td>A deployment missed one server, and a reused feature flag activated old dead code that sent millions of unintended orders; large losses in under an hour.</td><td>Automated, verified deployments; never reuse flags; remove dead code; kill switches</td></tr>
+      <tr><td>Fastly, 2021</td><td>A valid configuration change by one customer triggered a latent software bug, causing most of the network to return errors for under an hour.</td><td>Blast-radius isolation (cells), fast detection and rollback</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="patterns">
+    <h2>4. Patterns that prevent them</h2>
+    <div class="three">
+      <div><h3>Limit the blast radius</h3><ul><li>Staged rollouts: canary → one zone → one region → everywhere, with bake time</li><li>Cell-based architecture: independent copies serving subsets of customers</li><li>Shuffle sharding to isolate noisy tenants</li></ul></div>
+      <div><h3>Fail well</h3><ul><li>Timeouts everywhere, shorter upstream than downstream</li><li>Retry budgets, backoff with jitter, idempotency</li><li>Load shedding and graceful degradation (serve stale, hide features)</li><li>Static stability</li></ul></div>
+      <div><h3>Recover fast</h3><ul><li>One-click rollback and feature kill switches</li><li>Observability on symptoms (SLOs) and on changes (deploy markers)</li><li>Tested runbooks, game days, tested restores</li><li>Blameless postmortems with owned action items</li></ul></div>
+    </div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="metastable">
+    <h2>5. Metastable failures</h2>
+    <p>A system is <b>metastable</b> when a temporary trigger (a load spike, a slow dependency, a cache flush) pushes it into a bad state that <b>persists after the trigger is gone</b>. The sustaining effect is usually work amplification:</p>
+    <ul>
+      <li>Requests queue up; by the time the server processes them, clients have timed out, so the work is wasted.</li>
+      <li>Clients retry, adding more load: offered load becomes a multiple of real demand.</li>
+      <li>The queue never drains, so every response is late, so everyone keeps retrying.</li>
+    </ul>
+    <p>Recovery requires breaking the loop: shed load (reject quickly), cap retries, drop stale queued work, or take the service out of rotation until the queue empties. Prevention is the same set of controls, put in place before the incident.</p>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="storm">
+    <h2>6. Retry storm simulator ▶</h2>
+    <p class="lead">A service handles 1,000 requests/s; normal demand is below that. For 30 seconds a dependency slows down and capacity drops. Clients time out after 2 s and retry. Does the service recover when the dependency does?</p>
+    <div class="form">
+      <label><span>Client retry policy</span><select id="st-p"><option value="none">No retries</option><option value="naive">3 immediate retries</option><option value="backoff">3 retries, exponential backoff + jitter</option><option value="budget" selected>Backoff + retry budget (10%)</option><option value="shed">Budget + server load shedding</option></select></label>
+      <label><span>Normal demand <b id="st-lv"></b></span><input type="range" id="st-l" min="300" max="950" step="25" value="700"></label>
+      <label><span>Capacity during the trigger <b id="st-cv"></b></span><input type="range" id="st-c" min="10" max="90" step="5" value="40"></label>
+      <label><span>Trigger duration <b id="st-dv"></b></span><input type="range" id="st-d" min="5" max="90" step="5" value="30"></label>
+    </div>
+    <div class="kpis" id="st-kpis"></div>
+    <svg id="st-svg" class="chart" viewBox="0 0 760 260"></svg>
+    <div class="tablewrap"><table id="st-table"></table></div>
+    <div class="callout info" id="st-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="answer">
+    <h2>7. Answering scenario questions</h2>
+    <div class="steps">
+      <div class="step"><b>1. Clarify &amp; scope</b>What exactly is failing, for whom, since when? All users or one region / tenant / endpoint? What changed recently (deploys, config, traffic, dependencies)?</div>
+      <div class="step"><b>2. Mitigate first</b>Stop the bleeding before root-causing: roll back the last change, fail over, scale out, shed load, disable a feature, block an abusive client. Communicate status.</div>
+      <div class="step"><b>3. Diagnose with data</b>Golden signals (latency, traffic, errors, saturation) per component; traces for slow requests; logs around the change; compare healthy vs unhealthy instances.</div>
+      <div class="step"><b>4. Fix</b>Targeted fix, verified in staging or a canary; watch the SLO recover; remove temporary mitigations carefully.</div>
+      <div class="step"><b>5. Prevent</b>Blameless postmortem; action items that remove the class of failure (limits, tests, alerts, automation), not just this instance.</div>
+    </div>
+    <div class="callout warn">Common interview mistakes: jumping to a root-cause theory without data, proposing a rewrite during an outage, forgetting communication, and stopping at "we fixed the bug" without prevention.</div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="drill">
+    <h2>8. Scenario drill ▶</h2>
+    <p class="lead">Practise out loud: read the scenario, answer it yourself in two minutes, then reveal a model answer step by step.</p>
+    <div class="form">
+      <label><span>Category</span><select id="dr-c"><option value="all">All categories</option><option value="latency">Latency</option><option value="outage">Outage</option><option value="data">Data</option><option value="scale">Scale &amp; cost</option><option value="security">Security</option></select></label>
+    </div>
+    <div class="row"><button class="btn sec" id="dr-new">Another scenario</button><button class="btn" id="dr-next">Reveal next step</button></div>
+    <div class="card" id="dr-card"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="postmortem">
+    <h2>9. Postmortems</h2>
+<pre><span class="kw">## Summary</span>        what happened, impact (users, duration, money, SLO budget), severity
+<span class="kw">## Timeline</span>       detection, escalation, mitigation, resolution (UTC, with evidence links)
+<span class="kw">## Root cause(s)</span>  technical trigger + contributing factors (why defences didn’t stop it)
+<span class="kw">## What went well / what was hard</span>
+<span class="kw">## Action items</span>   owner, priority, due date; prevent, detect faster, mitigate faster</pre>
+    <ul>
+      <li><b>Blameless</b>: people acted reasonably given what they knew; fix the system that let a reasonable action cause harm.</li>
+      <li>Ask "why did our defences not catch it?" as many times as "why did it happen?".</li>
+      <li>Track action items to completion; review trends across incidents quarterly.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="clouds">
+    <h2>10. Azure &amp; AWS reference</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Need</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Provider incidents</td><td>Azure Service Health, Resource Health</td><td>AWS Health Dashboard</td></tr>
+      <tr><td>Chaos experiments</td><td>Azure Chaos Studio</td><td>AWS Fault Injection Service</td></tr>
+      <tr><td>Safe deployments</td><td>Deployment slots, AKS / Container Apps revisions, Azure Deployment Environments, feature flags in App Configuration</td><td>CodeDeploy canary / linear, AppConfig feature flags with rollback</td></tr>
+      <tr><td>Zone / region evacuation</td><td>Front Door / Traffic Manager weights, zone-redundant services</td><td>Route 53 ARC zonal shift and routing controls</td></tr>
+      <tr><td>Incident management</td><td>Azure Monitor alerts + action groups, Azure SRE Agent (preview)</td><td>Incident Manager in Systems Manager, CloudWatch alarms</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="qa">
+    <h2>11. Interview Q&amp;A</h2>
+    <details><summary>Tell me about a production incident you handled.</summary>Use a STAR-like structure tuned for incidents: context and impact (users, duration, SLO), how it was detected, what you did first to mitigate and why, how you found the cause with data, the fix, and the lasting prevention you drove (limits, tests, alerts, process). Quantify impact and improvements; own your part, stay blameless about others.</details>
+    <details><summary>Latency doubled after a deploy. What do you do?</summary>Confirm scope and correlation with the deploy (deploy markers on dashboards). If correlated and impact is significant, roll back first, then diagnose: compare traces before and after, check new dependencies, queries (N+1, missing index), payload sizes, connection pool settings, GC. Reproduce in staging with load, fix, canary, and add a performance regression test.</details>
+    <details><summary>The service stays down even after the traffic spike ended. Why?</summary>Likely a metastable failure: queued requests are stale when served (clients already timed out) and retries multiply load, so the system never catches up. Shed load at the edge, cap or disable retries, drop or flush stale queues, temporarily take capacity out of rotation to drain, then restore gradually. Prevent with retry budgets, backoff with jitter, bounded queues and deadline propagation.</details>
+    <details><summary>How do you design so one bad change can’t take everything down?</summary>Progressive delivery for code and configuration alike (canary, zone, region with bake time and automated rollback on SLO signals), cell-based isolation so a bad change hits one cell, feature flags as kill switches, validation of config before rollout, and limits in tools for destructive operations.</details>
+    <details><summary>What’s a gray failure and how do you catch it?</summary>A partial failure where the system’s own health checks report healthy but users experience errors or slowness (e.g. one dependency path broken, one AZ’s network lossy). Catch it with client-side and synthetic monitoring of real user journeys, per-dimension SLO metrics (per zone, per endpoint, per tenant), outlier detection between instances, and health checks that exercise real dependencies.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+  /* ---------- 6. Retry storm ---------- */
+  const T = 300, CAP = 1000, TIMEOUT = 2, TRIG = 60;
+  function storm(o) {
+    const r = rng(5), pol = o.policy;
+    const maxAttempts = pol === 'none' ? 1 : 4;
+    const retryAt = new Float64Array(T + 200);   // retries scheduled per second
+    let queue = [];                              // FIFO batches { t0, n, attempt, timedOut }
+    const out = [];
+    let wasted = 0, served = 0, good = 0, offeredPeak = 0;
+    for (let t = 0; t < T; t++) {
+      const cap = t >= TRIG && t < TRIG + o.dur ? CAP * o.capShare : CAP;
+      let fresh = o.demand, retries = retryAt[t];
+      if (pol === 'budget' || pol === 'shed') retries = Math.min(retries, 0.1 * o.demand);   // token bucket: 10% of fresh traffic
+      const offered = fresh + retries;
+      offeredPeak = Math.max(offeredPeak, offered);
+      queue.push({ t0: t, n: fresh, attempt: 1, timedOut: false });
+      if (retries > 0) queue.push({ t0: t, n: retries, attempt: 2, timedOut: false });
+      // server-side shedding: reject what cannot be served within the timeout (fast failure)
+      let rejected = 0;
+      if (pol === 'shed') {
+        let total = queue.reduce((a, b) => a + b.n, 0); const limit = cap * TIMEOUT * 0.8;
+        while (total > limit && queue.length) { const last = queue[queue.length - 1], cut = Math.min(last.n, total - limit); last.n -= cut; total -= cut; rejected += cut; if (last.n <= 1e-9) queue.pop(); }
+      }
+      // serve FIFO up to capacity
+      let budget = cap, okNow = 0, wasteNow = 0;
+      while (budget > 0 && queue.length) {
+        const b = queue[0], k = Math.min(b.n, budget);
+        if (t - b.t0 <= TIMEOUT && !b.timedOut) okNow += k; else wasteNow += k;
+        b.n -= k; budget -= k; if (b.n <= 1e-9) queue.shift();
+      }
+      good += okNow; wasted += wasteNow; served += okNow + wasteNow;
+      // client timeouts: requests still queued past the timeout are abandoned (and stay in the queue as wasted work)
+      let timedOutNow = 0;
+      queue.forEach(b => { if (!b.timedOut && t - b.t0 >= TIMEOUT) { b.timedOut = true; timedOutNow += b.n; } });
+      // schedule retries for timed-out and rejected requests (approximation: all at the next attempt)
+      const failed = timedOutNow + rejected;
+      if (maxAttempts > 1 && failed > 0) {
+        const share = 0.75;                                   // fraction of failures that still have attempts left (avg over attempt numbers)
+        const n = failed * share;
+        if (pol === 'naive') retryAt[t + 1] += n;
+        else { for (let j = 0; j < 8; j++) { const d = 1 + Math.floor(r() * Math.min(30, 2 * (1 + j))); retryAt[t + d] += n / 8; } }
+      }
+      const qlen = queue.reduce((a, b) => a + b.n, 0);
+      out.push({ t, cap, offered, good: okNow, wasted: wasteNow, qlen });
+    }
+    const avg = (a, b) => out.slice(a, b).reduce((s, x) => s + x.good, 0) / (b - a);
+    const after = avg(T - 60, T);
+    const recIdx = out.findIndex(x => x.t >= TRIG + o.dur && out.slice(x.t, x.t + 10).every(y => y.good >= o.demand * 0.95));
+    return { out, before: avg(0, TRIG), during: avg(TRIG, TRIG + o.dur), after, recovered: after >= o.demand * 0.95, recoverS: recIdx < 0 ? null : recIdx - (TRIG + o.dur), offeredPeak, wastedShare: served ? wasted / served : 0 };
+  }
+  const NAMES = { none: 'No retries', naive: '3 immediate retries', backoff: 'Backoff + jitter', budget: 'Backoff + retry budget', shed: 'Budget + load shedding' };
+  function renderSt() {
+    const o = { policy: $('st-p').value, demand: +$('st-l').value, capShare: +$('st-c').value / 100, dur: +$('st-d').value };
+    $('st-lv').textContent = o.demand + '/s'; $('st-cv').textContent = Math.round(o.capShare * 100) + '%'; $('st-dv').textContent = o.dur + ' s';
+    const r = storm(o);
+    $('st-kpis').innerHTML = [
+      ['Goodput before', Math.round(r.before) + '/s', 'good', 'demand ' + o.demand + '/s'],
+      ['Goodput during trigger', Math.round(r.during) + '/s', r.during < o.demand * 0.5 ? 'bad' : 'meh', 'capacity ' + Math.round(CAP * o.capShare) + '/s'],
+      ['After the trigger ended', r.recovered ? 'recovered' : 'STILL DOWN', r.recovered ? 'good' : 'bad', r.recoverS === null ? 'goodput last minute: ' + Math.round(r.after) + '/s' : 'back in ' + r.recoverS + ' s'],
+      ['Peak offered load', Math.round(r.offeredPeak) + '/s', r.offeredPeak > CAP ? 'bad' : 'good', Math.round(r.wastedShare * 100) + '% of served work was wasted']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const W = 760, H = 260, X0 = 50, Y0 = 14, PW = W - X0 - 12, PH = H - Y0 - 40, maxY = 3000;
+    const x = t => X0 + t / T * PW, y = v => Y0 + PH - Math.min(1, v / maxY) * PH;
+    let s = '<rect x="' + x(TRIG) + '" y="' + Y0 + '" width="' + (x(TRIG + o.dur) - x(TRIG)) + '" height="' + PH + '" fill="var(--c)" opacity=".10"/><text x="' + (x(TRIG) + 4) + '" y="' + (Y0 + 12) + '" font-size="10" fill="var(--c)">trigger</text>';
+    [0, 1000, 2000, 3000].forEach(v => s += '<line x1="' + X0 + '" x2="' + (X0 + PW) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="var(--border)"/><text x="' + (X0 - 6) + '" y="' + (y(v) + 4) + '" font-size="10" text-anchor="end" fill="var(--muted)">' + v + '</text>');
+    for (let t = 0; t <= T; t += 60) s += '<text x="' + x(t) + '" y="' + (Y0 + PH + 14) + '" font-size="10" text-anchor="middle" fill="var(--muted)">' + t + ' s</text>';
+    const line = (f, col, w, dash) => '<polyline fill="none" stroke="' + col + '" stroke-width="' + w + '"' + (dash ? ' stroke-dasharray="' + dash + '"' : '') + ' points="' + r.out.map(p => x(p.t).toFixed(1) + ',' + y(f(p)).toFixed(1)).join(' ') + '"/>';
+    s += line(p => p.cap, 'var(--muted)', 1.4, '5 4') + line(p => p.offered, '#dc2626', 1.6) + line(p => p.good, 'var(--ok)', 2.4);
+    s += '<text x="' + (X0 + PW) + '" y="' + (H - 6) + '" font-size="10" text-anchor="end" fill="var(--muted)">requests/s · dashed: capacity · red: offered load (incl. retries) · green: goodput (answered in time)</text>';
+    $('st-svg').innerHTML = s;
+    $('st-table').innerHTML = '<tr><th>Policy (same trigger)</th><th>Peak offered load</th><th>Wasted work</th><th>After the trigger</th></tr>' + Object.keys(NAMES).map(k => { const z = storm({ ...o, policy: k }); return '<tr' + (k === o.policy ? ' style="font-weight:700"' : '') + '><td>' + NAMES[k] + '</td><td>' + Math.round(z.offeredPeak) + '/s</td><td>' + Math.round(z.wastedShare * 100) + '%</td><td class="' + (z.recovered ? 'good' : 'bad') + '">' + (z.recovered ? 'recovered' + (z.recoverS !== null ? ' in ' + z.recoverS + ' s' : '') : 'stuck at ' + Math.round(z.after) + '/s') + '</td></tr>'; }).join('');
+    $('st-note').innerHTML = {
+      none: 'Without retries the backlog built during the trigger drains once capacity returns. Users who timed out saw errors, but the system itself recovers. (Retries do help with transient, independent failures; the trouble is correlated failures.)',
+      naive: 'Immediate retries turn every timeout into more load. The queue fills with requests whose clients have already given up, so the server does useless work, and those clients retry again. ' + (r.recovered ? 'Here demand is low enough to escape.' : 'The system stays down after the trigger is gone: a metastable failure.'),
+      backoff: 'Backoff and jitter spread retries out in time, which smooths spikes, but every failed request still comes back up to 3 times. ' + (r.recovered ? 'It recovers, but slowly.' : 'If amplified load stays above capacity, spreading it out is not enough.'),
+      budget: 'A retry budget caps retries at 10% of normal traffic, so offered load can never exceed 1.1× demand. The backlog drains and the service recovers on its own: retries can no longer sustain the overload.',
+      shed: 'Load shedding rejects work the server cannot finish within the client’s timeout, instead of queueing it. Fewer requests are wasted, failures are fast (so clients don’t hang), and recovery is immediate once capacity returns.'
+    }[o.policy];
+    return r;
+  }
+  ['st-p', 'st-l', 'st-c', 'st-d'].forEach(id => { $(id).oninput = renderSt; $(id).onchange = renderSt; });
+  renderSt();
+
+  /* ---------- 8. Scenario drill ---------- */
+  const SCEN = [
+    { c: 'latency', t: 'p99 latency of the orders API went from 200 ms to 3 s after this morning’s deploy', s: ['Clarify: all endpoints or some? All regions? Exactly correlated with the deploy marker?', 'Mitigate: roll back the deploy (or flip the feature flag) since impact is user-facing.', 'Diagnose: compare traces before/after; look for new queries (N+1, missing index), new downstream calls, larger payloads, pool size changes.', 'Fix and verify in a canary under load; add a latency regression test and an SLO-based rollback gate.'] },
+    { c: 'latency', t: 'Latency spikes every day at 09:00 for 10 minutes', s: ['Correlate with scheduled work: batch jobs, cache expiry at a fixed time, cron-driven reports, autoscaler lag at login peak.', 'Check saturation metrics (CPU, DB DTU / connections, thread pool) and the cache hit ratio around 09:00.', 'Mitigate: pre-scale before 09:00 (scheduled scaling), stagger jobs, jitter cache TTLs, warm caches.', 'Prevent: capacity plan for the daily peak; alert on saturation trends.'] },
+    { c: 'outage', t: 'All pods are healthy but 30% of users get 502 errors', s: ['Gray failure: health checks pass but real requests fail. Scope: one zone, one node pool, one ingress replica, one tenant?', 'Check ingress / load balancer logs for upstream errors; compare failing vs successful requests (zone, node, version).', 'Mitigate: drain the bad zone / node pool, roll back recent ingress or network changes.', 'Prevent: health checks that exercise real dependencies; per-zone SLO metrics; outlier detection.'] },
+    { c: 'outage', t: 'The service stays down even though the traffic spike ended an hour ago', s: ['Suspect a metastable state: queues full of stale requests, retries amplifying load.', 'Check offered vs successful requests, queue depth, retry counts, timeouts at clients.', 'Mitigate: shed load at the edge, disable or cap retries, flush stale queues, drain and restore capacity gradually.', 'Prevent: retry budgets, backoff with jitter, bounded queues, deadline propagation, load shedding.'] },
+    { c: 'outage', t: 'Your cloud region is having a major incident and your app is down', s: ['Confirm with provider health and your own probes; estimate expected duration; decide using the DR runbook criteria.', 'Communicate: status page, stakeholders, support.', 'Execute failover: fence the old primary, promote the replica, shift traffic; verify critical journeys.', 'Afterwards: measure real RPO / RTO; fix hidden dependencies found; schedule failback.'] },
+    { c: 'data', t: 'Customers report seeing other customers’ data', s: ['Treat as a security incident: severity 1, involve security and legal; preserve evidence.', 'Mitigate immediately: disable the feature / endpoint or roll back; purge caches that may hold cross-tenant data.', 'Diagnose: cache keys without tenant id, missing tenant filter in a query, session mix-up, CDN caching private responses.', 'Notify affected customers per regulations; add tenant-isolation tests and query guards.'] },
+    { c: 'data', t: 'A migration ran and corrupted 2% of order records', s: ['Stop the bleeding: halt the migration and any jobs propagating the bad data.', 'Assess scope from logs / audit tables: which records, which fields, since when.', 'Repair: restore affected rows from point-in-time backup into a side table and reconcile; never restore the whole DB over newer good data.', 'Prevent: dry runs on production copies, reversible migrations, batched rollouts with checks.'] },
+    { c: 'data', t: 'Events are processed twice and customers got duplicate emails', s: ['At-least-once delivery is normal; the consumer must be idempotent.', 'Find the trigger: consumer restarts / rebalances, visibility timeouts shorter than processing time, retries after partial success.', 'Fix: idempotency keys stored with the side effect (outbox / inbox pattern), dedupe table, longer lock / visibility timeouts.', 'Prevent: tests that deliver duplicates on purpose.'] },
+    { c: 'scale', t: 'Traffic will be 10× next month for a launch', s: ['Estimate: QPS, data growth, peak concurrency; find the bottleneck per tier with load tests.', 'Scale stateless tiers horizontally; check quotas (cloud limits, DB connections, IPs, API rate limits of vendors).', 'Protect: caching, queues for spikes, rate limits, graceful degradation of non-essential features.', 'Rehearse: load test at 2× target, runbook, war room, kill switches.'] },
+    { c: 'scale', t: 'The cloud bill doubled this month', s: ['Break down by service, resource and tag; find the step change date.', 'Typical causes: autoscaling stuck high, debug logging, cross-region / egress traffic, new high-cardinality metrics, orphaned resources, an LLM feature.', 'Fix quick wins, then structural: rightsizing, reservations, storage tiers, caching.', 'Prevent: budgets and anomaly alerts, cost per team showback.'] },
+    { c: 'security', t: 'An API key was committed to a public repository', s: ['Revoke / rotate the key immediately; assume it was used.', 'Investigate usage logs for the key since the commit; scope the blast radius.', 'Remove from history (and accept that it is already copied); notify if data was accessed.', 'Prevent: secret scanning and push protection, managed identities instead of keys, short-lived credentials.'] },
+    { c: 'security', t: 'Login endpoint is under a credential-stuffing attack', s: ['Confirm: spike in failed logins across many accounts from many IPs.', 'Mitigate: rate limits per IP / account / device, bot protection and CAPTCHA, WAF rules, temporary lockouts.', 'Protect users: force resets for compromised accounts, notify them.', 'Prevent: MFA, breached-password checks, anomaly detection on login patterns.'] }
+  ];
+  let cur = 0, shown = 0;
+  function pool() { const c = $('dr-c').value; return SCEN.map((x, i) => i).filter(i => c === 'all' || SCEN[i].c === c); }
+  function renderDrill() {
+    const x = SCEN[cur];
+    $('dr-card').innerHTML = '<span class="tag">' + x.c + '</span><h3>' + x.t.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</h3>' +
+      (shown ? '<ol>' + x.s.slice(0, shown).map((st, i) => '<li>' + st + '</li>').join('') + '</ol>' : '<p class="muted">Answer it yourself first, then reveal the model answer step by step.</p>');
+    $('dr-next').disabled = shown >= x.s.length;
+    $('dr-next').textContent = shown >= x.s.length ? 'All steps shown' : 'Reveal step ' + (shown + 1) + ' of ' + x.s.length;
+    return { cur, shown };
+  }
+  function newScenario() { const p = pool(); const opts = p.length > 1 ? p.filter(i => i !== cur) : p; cur = opts[Math.floor(Math.random() * opts.length)]; shown = 0; return renderDrill(); }
+  $('dr-new').onclick = newScenario;
+  $('dr-next').onclick = () => { shown++; renderDrill(); };
+  $('dr-c').onchange = () => { const p = pool(); cur = p[0]; shown = 0; renderDrill(); };
+  renderDrill();
+
+  window.__failSim = { storm, SCEN, renderDrill, newScenario };
+})();
+</script>
+</body>
+</html>

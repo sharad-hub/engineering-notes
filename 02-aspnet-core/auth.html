@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Authentication and Authorization: JWT, OAuth2/OIDC, Policies, Claims</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #1d4ed8; --c-soft: #dbeafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #172554; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .form .chk { flex-direction: row; align-items: center; gap: 6px; }
+  .jwt { font: .8rem/1.5 Consolas, monospace; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; white-space: pre-wrap; word-break: break-all; }
+  .jwt .h { color: #dc2626; } .jwt .p { color: #7c3aed; } .jwt .s { color: #0891b2; }
+  .steps { display: grid; gap: 4px; margin: 10px 0; }
+  .steps div { display: grid; grid-template-columns: 26px 210px 1fr; gap: 8px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); font-size: .86rem; }
+  .steps div.ok b:first-child { color: var(--ok); } .steps div.fail { border-color: var(--bad); } .steps div.fail b:first-child { color: var(--bad); } .steps div.skip { opacity: .45; }
+  .result { border: 2px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: .92rem; }
+  .result.good { border-color: var(--ok); } .result.bad { border-color: var(--bad); } .result.meh { border-color: var(--warn); }
+  .result code { font-size: .82rem; }
+  @media (max-width: 860px) { .steps div { grid-template-columns: 26px 1fr; } }
+</style>
+</head>
+<body style="--accent:#1d4ed8">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← ASP.NET Core topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔐 Authentication and authorization: JWT, OAuth2 / OIDC, policies and claims</h1>
+    <p>Part 4 of the ASP.NET Core series. Authentication schemes and the middleware, how a JWT bearer token is validated, OAuth2 and OpenID Connect flows with Entra ID, roles vs claims vs policies, resource-based authorization, secure-by-default APIs, and protecting an internal API behind Azure API Management. With a token validation and policy simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#basics">1. AuthN vs AuthZ</a>
+    <a href="#jwt">2. JWT bearer validation</a>
+    <a href="#sim">3. Token &amp; policy simulator ▶</a>
+    <a href="#oauth">4. OAuth2 &amp; OIDC flows</a>
+    <a href="#authz">5. Roles, claims, policies</a>
+    <a href="#resource">6. Resource-based authorization</a>
+    <a href="#browser">7. Browsers: cookies, BFF, CORS</a>
+    <a href="#apim">8. Internal API behind APIM</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="basics">
+    <h2>1. AuthN vs AuthZ</h2>
+    <ul>
+      <li><b>Authentication</b>: who are you? An authentication <b>scheme</b> (JWT bearer, cookies, certificate, API key) turns the request into a <code>ClaimsPrincipal</code> (<code>HttpContext.User</code>). Failure to authenticate a protected endpoint → <b>401</b> (challenge).</li>
+      <li><b>Authorization</b>: are you allowed? Policies evaluate the user’s claims (and optionally the resource). Authenticated but not allowed → <b>403</b> (forbid).</li>
+      <li>Order: <code>UseRouting</code> → <code>UseCors</code> → <code>UseAuthentication</code> → <code>UseAuthorization</code> → endpoints (request pipeline lesson). Authorization needs the endpoint’s metadata, so it runs after routing.</li>
+    </ul>
+<pre>builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(o =&gt;
+    {
+        o.Authority = "https://login.microsoftonline.com/{tenantId}/v2.0";   <span class="kw">// discovery: issuer + signing keys (JWKS)</span>
+        o.Audience  = "api://orders-api";
+        o.TokenValidationParameters.ClockSkew = TimeSpan.FromMinutes(1);   <span class="kw">// default is 5 minutes</span>
+    });
+builder.Services.AddAuthorizationBuilder()
+    .SetFallbackPolicy(new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build())   <span class="kw">// secure by default</span>
+    .AddPolicy("orders.read", p =&gt; p.RequireClaim("scp", "orders.read"))
+    .AddPolicy("admin", p =&gt; p.RequireRole("Orders.Admin"));</pre>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="jwt">
+    <h2>2. JWT bearer validation</h2>
+    <p>A JWT is <code>base64url(header).base64url(payload).signature</code>. It is <b>signed, not encrypted</b>: anyone can read the claims, so never put secrets in it. The API validates, in order:</p>
+    <ol>
+      <li><b>Format and algorithm</b>: well-formed; algorithm in the allowed list (never <code>none</code>).</li>
+      <li><b>Signature</b>: with the public key whose <code>kid</code> matches, from the issuer’s JWKS endpoint (cached, refreshed on unknown kid so key rotation works).</li>
+      <li><b>Issuer</b> (<code>iss</code>): the expected tenant / authority.</li>
+      <li><b>Audience</b> (<code>aud</code>): this API. A token issued for another API must be rejected (prevents token forwarding attacks).</li>
+      <li><b>Lifetime</b>: <code>nbf</code> ≤ now ≤ <code>exp</code>, with <b>clock skew</b> tolerance (5 minutes by default).</li>
+    </ol>
+    <p>Then authorization looks at claims such as <code>scp</code> (delegated scopes), <code>roles</code> (app roles, for users or daemon apps), <code>tid</code> (tenant), <code>oid</code>/<code>sub</code> (user).</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="sim">
+    <h2>3. Token &amp; policy simulator ▶</h2>
+    <p class="lead">Build a token, choose an endpoint, and watch the JWT bearer handler and the authorization policies decide. The API expects issuer <code>login.microsoftonline.com/tenant-a</code> and audience <code>api://orders-api</code>.</p>
+    <div class="form">
+      <label class="chk"><input type="checkbox" id="au-send" checked> Send Authorization: Bearer token</label>
+      <label>Algorithm<select id="au-alg"><option value="RS256" selected>RS256 (signed by Entra ID)</option><option value="none">none (unsigned)</option></select></label>
+      <label>Signature<select id="au-sig"><option value="ok" selected>valid</option><option value="tampered">payload edited after signing</option></select></label>
+      <label>Signing key (kid)<select id="au-kid"><option value="known" selected>current key</option><option value="rotated">new key after rotation</option><option value="unknown">key not published by issuer</option></select></label>
+      <label>Issuer<select id="au-iss"><option value="a" selected>tenant-a (expected)</option><option value="b">tenant-b (another tenant)</option></select></label>
+      <label>Audience<select id="au-aud"><option value="orders" selected>api://orders-api</option><option value="payments">api://payments-api</option></select></label>
+      <label>Expiry<select id="au-exp"><option value="30" selected>expires in 30 min</option><option value="-3">expired 3 min ago</option><option value="-20">expired 20 min ago</option></select></label>
+      <label>Clock skew setting<select id="au-skew"><option value="5" selected>default (5 min)</option><option value="0">TimeSpan.Zero</option></select></label>
+      <label class="chk"><input type="checkbox" id="au-read" checked> scp: orders.read</label>
+      <label class="chk"><input type="checkbox" id="au-write"> scp: orders.write</label>
+      <label class="chk"><input type="checkbox" id="au-admin"> roles: Orders.Admin</label>
+      <label>User’s company (claim company_id)<select id="au-co"><option value="c1" selected>contoso</option><option value="c2">fabrikam</option></select></label>
+      <label>Endpoint<select id="au-ep"><option value="get" selected>GET /orders/17 (policy orders.read + owner check)</option><option value="post">POST /orders (policy orders.write)</option><option value="del">DELETE /orders/17 (policy admin)</option><option value="health">GET /health (AllowAnonymous)</option><option value="other">GET /reports (no attribute: fallback policy)</option></select></label>
+    </div>
+    <div class="jwt" id="au-jwt"></div>
+    <div class="steps" id="au-steps"></div>
+    <div class="result" id="au-res"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="oauth">
+    <h2>4. OAuth2 &amp; OIDC flows</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Flow</th><th>Who</th><th>Token says</th></tr>
+      <tr><td>Authorization code + <b>PKCE</b></td><td>Web apps, SPAs, mobile: a user signs in</td><td>Delegated: <code>scp</code> = what the app may do on behalf of the user</td></tr>
+      <tr><td><b>Client credentials</b></td><td>Service to service, daemons, jobs (secret, certificate or managed identity)</td><td>Application permissions: <code>roles</code>, no user</td></tr>
+      <tr><td><b>On-behalf-of</b></td><td>API calling a downstream API as the same user</td><td>New token for the downstream audience, user preserved</td></tr>
+      <tr><td>Device code</td><td>CLIs, TVs</td><td>Delegated</td></tr>
+    </table></div>
+    <ul>
+      <li><b>OIDC</b> adds identity on top of OAuth2: the <b>ID token</b> is for the client app to know who signed in; the <b>access token</b> is for calling APIs. An API must only accept access tokens issued for its audience.</li>
+      <li>Implicit flow and resource owner password flow are deprecated. Refresh tokens are long-lived secrets: store securely, rotate.</li>
+      <li>In Azure, prefer <b>managed identity</b> for service-to-service: no secrets to store or rotate. In AWS, IAM roles (and Cognito / OIDC providers for user tokens).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="authz">
+    <h2>5. Roles, claims, policies</h2>
+<pre>app.MapGet("/orders/{id}", …).RequireAuthorization("orders.read");
+app.MapDelete("/orders/{id}", …).RequireAuthorization("admin");
+app.MapGet("/health", …).AllowAnonymous();
+
+<span class="kw">// custom requirement</span>
+public record MinimumTierRequirement(string Tier) : IAuthorizationRequirement;
+public class MinimumTierHandler : AuthorizationHandler&lt;MinimumTierRequirement&gt;
+{
+    protected override Task HandleRequirementAsync(AuthorizationHandlerContext ctx, MinimumTierRequirement req)
+    {
+        if (ctx.User.HasClaim("tier", req.Tier)) ctx.Succeed(req);
+        return Task.CompletedTask;
+    }
+}</pre>
+    <ul>
+      <li><b>Roles</b> are just a claim type; <b>policies</b> are named sets of requirements (claims, roles, custom handlers). Prefer policies: endpoints name the permission, the policy defines how it is satisfied.</li>
+      <li>All requirements of a policy must succeed; several handlers for one requirement mean any of them may succeed.</li>
+      <li>A <b>fallback policy</b> requiring an authenticated user makes every endpoint protected unless it says <code>AllowAnonymous</code>: secure by default. (<code>DefaultPolicy</code> applies to <code>[Authorize]</code> without a policy name.)</li>
+      <li>Claims transformation (<code>IClaimsTransformation</code>) can add app-specific claims after authentication; cache it, it runs on every request.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="resource">
+    <h2>6. Resource-based authorization</h2>
+<pre>app.MapGet("/orders/{id}", async (int id, ClaimsPrincipal user, IAuthorizationService authz, AppDb db) =&gt;
+{
+    var order = await db.Orders.FindAsync(id);
+    if (order is null) return Results.NotFound();
+    var result = await authz.AuthorizeAsync(user, order, "SameCompany");     <span class="kw">// handler compares claim vs order.CompanyId</span>
+    return result.Succeeded ? Results.Ok(order) : Results.Forbid();
+});</pre>
+    <p>Policies on the endpoint can’t see the data. When access depends on the resource (owner, company, tenant), load it and call <code>IAuthorizationService</code>. Forgetting this check is <b>IDOR / broken object level authorization</b>, the number one item in the OWASP API Security Top 10. Many teams return 404 instead of 403 here to avoid revealing that the resource exists.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="browser">
+    <h2>7. Browsers: cookies, BFF, CORS</h2>
+    <ul>
+      <li>Storing tokens in browser JavaScript (localStorage) exposes them to XSS. The <b>BFF</b> (backend for frontend) pattern keeps tokens on the server and gives the browser an HttpOnly, Secure, SameSite cookie; the BFF calls APIs with tokens.</li>
+      <li>Cookie authentication needs <b>antiforgery</b> protection for state-changing requests (SameSite helps but isn’t everything).</li>
+      <li><b>CORS</b> is a browser rule, not API security: it only controls which origins’ JavaScript can read responses. Configure explicit origins, never <code>AllowAnyOrigin</code> with credentials.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="apim">
+    <h2>8. Internal API behind APIM</h2>
+    <ol>
+      <li><b>Network</b>: backend in a VNet with private endpoints / internal load balancer; only APIM (VNet-integrated) can reach it. Optionally Application Gateway with WAF in front of APIM for internet traffic.</li>
+      <li><b>At APIM</b>: <code>validate-jwt</code> (or <code>validate-azure-ad-token</code>) policy checks issuer, audience and required claims; rate limits and quotas per client; subscription keys identify the consumer but are <b>not</b> authentication on their own.</li>
+      <li><b>APIM to backend</b>: forward the user’s token, or authenticate APIM with its managed identity (<code>authentication-managed-identity</code>) or mTLS client certificates.</li>
+      <li><b>Backend still validates</b> the token and enforces authorization (defense in depth, zero trust): a network path around APIM must not mean open access.</li>
+      <li>Log and trace with a correlation ID across APIM and the API; strip internal headers in responses.</li>
+    </ol>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>401 vs 403?</summary>401 Unauthorized means not authenticated: no token, or an invalid or expired one; the response carries a WWW-Authenticate challenge. 403 Forbidden means the caller is authenticated but lacks permission (missing scope, role, or resource access).</details>
+    <details><summary>What does the API validate in a JWT?</summary>That it is well formed, uses an allowed algorithm, has a valid signature from a key published by the trusted issuer (matched by kid), the issuer and audience are expected, and it is within its lifetime allowing for clock skew. Then authorization checks claims like scopes, roles and tenant.</details>
+    <details><summary>Scopes vs app roles?</summary>Scopes (scp) are delegated permissions: what a client app may do on behalf of a signed-in user. App roles (roles) are assigned to users, groups or applications; for client credentials (daemon) tokens there is no user, so permissions arrive as roles. An API often accepts either: scope for user calls, role for app calls.</details>
+    <details><summary>How do you make all endpoints secure by default?</summary>Set a fallback authorization policy that requires an authenticated user; then any endpoint without its own authorization metadata is protected, and public ones must opt out explicitly with AllowAnonymous. Combine with integration tests that call every endpoint anonymously and expect 401.</details>
+    <details><summary>How would you secure an internal API exposed through APIM?</summary>Make the backend private (VNet, private endpoint), validate JWTs and apply rate limits in APIM, authenticate APIM to the backend with managed identity or mTLS, and still validate tokens and enforce authorization in the API itself. Subscription keys are for identification and quotas, not authentication.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  function evaluate(o) {
+    const steps = [];   // [state, name, detail]   state: ok | fail | skip
+    const ep = { get: { policy: 'orders.read', need: ['scp', 'orders.read'], owner: true }, post: { policy: 'orders.write', need: ['scp', 'orders.write'] }, del: { policy: 'admin', need: ['role', 'Orders.Admin'] }, health: { anon: true }, other: { fallback: true } }[o.ep];
+    let fail = null;
+    const add = (ok, name, detail) => { if (fail) { steps.push(['skip', name, 'not evaluated']); return; } steps.push([ok ? 'ok' : 'fail', name, detail]); if (!ok) fail = name; };
+    if (ep.anon) {
+      steps.push(['ok', 'Endpoint metadata', '[AllowAnonymous]: authorization skipped']);
+      return { status: 200, steps, msg: 'Anonymous endpoints run without any token checks. Even an invalid token doesn’t block it (authentication still runs, but nothing requires it).' };
+    }
+    if (!o.send) {
+      add(false, 'Authentication', 'no Authorization header → no user');
+      return { status: 401, steps, www: 'Bearer', msg: 'Protected endpoint' + (ep.fallback ? ' (the fallback policy requires an authenticated user)' : '') + ', anonymous caller → challenge.' };
+    }
+    add(o.alg !== 'none', 'Algorithm', o.alg === 'none' ? '“none” is not in ValidAlgorithms' : o.alg);
+    add(o.kid !== 'unknown', 'Signing key', o.kid === 'known' ? 'kid found in cached JWKS' : o.kid === 'rotated' ? 'kid not in cache → metadata refreshed → found' : 'kid not in JWKS even after refresh');
+    add(o.sig === 'ok', 'Signature', o.sig === 'ok' ? 'RS256 signature valid' : 'signature does not match the edited payload');
+    add(o.iss === 'a', 'Issuer', o.iss === 'a' ? 'tenant-a' : 'tenant-b is not a valid issuer');
+    add(o.aud === 'orders', 'Audience', o.aud === 'orders' ? 'api://orders-api' : 'token is for api://payments-api');
+    const expOk = o.exp + o.skew > 0;
+    add(expOk, 'Lifetime', o.exp > 0 ? 'valid for ' + o.exp + ' more min' : expOk ? 'expired ' + (-o.exp) + ' min ago, accepted within ' + o.skew + ' min clock skew' : 'expired ' + (-o.exp) + ' min ago' + (o.skew ? ' (beyond ' + o.skew + ' min skew)' : ' (no skew allowed)'));
+    if (fail) {
+      const desc = { Algorithm: 'The algorithm is not allowed', 'Signing key': 'The signature key was not found', Signature: 'The signature is invalid', Issuer: 'The issuer is invalid', Audience: 'The audience is invalid', Lifetime: 'The token expired' }[fail];
+      steps.push(['skip', 'Authorization', 'not reached']);
+      return { status: 401, steps, www: 'Bearer error="invalid_token", error_description="' + desc + '"', msg: 'Token rejected by the JWT bearer handler at “' + fail + '”. The user is anonymous, so the endpoint challenges with 401.' };
+    }
+    steps.push(['ok', 'Authenticated', 'HttpContext.User has claims: scp=' + ([o.read && 'orders.read', o.write && 'orders.write'].filter(Boolean).join(' ') || '(none)') + (o.admin ? ', roles=Orders.Admin' : '') + ', company_id=' + (o.co === 'c1' ? 'contoso' : 'fabrikam')]);
+    if (ep.fallback) { steps.push(['ok', 'Fallback policy', 'RequireAuthenticatedUser: satisfied']); return { status: 200, steps, msg: 'No explicit policy: the fallback policy only requires a valid user. Fine for “any signed-in user” endpoints; make sure that is intended.' }; }
+    const has = ep.need[0] === 'scp' ? (ep.need[1] === 'orders.read' ? o.read : o.write) : o.admin;
+    add(has, 'Policy “' + ep.policy + '”', (ep.need[0] === 'scp' ? 'requires scp ' : 'requires role ') + ep.need[1] + (has ? ': present' : ': missing'));
+    if (fail) return { status: 403, steps, msg: 'Authenticated but missing the ' + (ep.need[0] === 'scp' ? 'scope' : 'role') + ': 403 Forbidden. The client must request the right permission and the admin must grant it.' };
+    if (ep.owner) {
+      const same = o.co === 'c1';
+      add(same, 'Resource check “SameCompany”', 'order 17 belongs to contoso; user is ' + (same ? 'contoso' : 'fabrikam'));
+      if (fail) return { status: 403, steps, msg: 'The policy on the endpoint passed, but the data belongs to another company. Without this resource-based check the API would leak other customers’ orders (BOLA / IDOR). Some APIs return 404 here.' };
+    }
+    return { status: 200, steps, msg: 'Valid token, required permission present' + (ep.owner ? ', and the resource belongs to the caller’s company' : '') + '.' };
+  }
+  const b64 = s => btoa(unescape(encodeURIComponent(s))).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+  function render() {
+    const o = { send: $('au-send').checked, alg: $('au-alg').value, sig: $('au-sig').value, kid: $('au-kid').value, iss: $('au-iss').value, aud: $('au-aud').value, exp: +$('au-exp').value, skew: +$('au-skew').value, read: $('au-read').checked, write: $('au-write').checked, admin: $('au-admin').checked, co: $('au-co').value, ep: $('au-ep').value };
+    const header = { alg: o.alg, typ: 'JWT', kid: o.kid === 'known' ? 'k1' : o.kid === 'rotated' ? 'k2' : 'x9' };
+    const now = 1765000000;
+    const payload = { iss: 'https://login.microsoftonline.com/' + (o.iss === 'a' ? 'tenant-a' : 'tenant-b') + '/v2.0', aud: o.aud === 'orders' ? 'api://orders-api' : 'api://payments-api', exp: now + o.exp * 60, scp: [o.read && 'orders.read', o.write && 'orders.write'].filter(Boolean).join(' ') || undefined, roles: o.admin ? ['Orders.Admin'] : undefined, company_id: o.co === 'c1' ? 'contoso' : 'fabrikam', oid: '5d1c…' };
+    $('au-jwt').innerHTML = o.send ? 'Authorization: Bearer <span class="h">' + b64(JSON.stringify(header)) + '</span>.<span class="p">' + b64(JSON.stringify(payload)) + '</span>.<span class="s">' + (o.alg === 'none' ? '' : 'Xk2…' + (o.sig === 'ok' ? 'sig' : 'old')) + '</span>\n\nheader  ' + JSON.stringify(header) + '\npayload ' + JSON.stringify(payload) : '(no Authorization header)';
+    const r = evaluate(o);
+    $('au-steps').innerHTML = r.steps.map(s => '<div class="' + s[0] + '"><b>' + (s[0] === 'ok' ? '✔' : s[0] === 'fail' ? '✘' : '·') + '</b><b>' + s[1] + '</b><span>' + s[2] + '</span></div>').join('');
+    $('au-res').className = 'result ' + (r.status === 200 ? 'good' : r.status === 403 ? 'meh' : 'bad');
+    $('au-res').innerHTML = '<b>' + r.status + ' ' + { 200: 'OK', 401: 'Unauthorized', 403: 'Forbidden' }[r.status] + '</b>' + (r.www ? '<br><code>WWW-Authenticate: ' + r.www + '</code>' : '') + '<br>' + r.msg;
+    return r;
+  }
+  document.querySelectorAll('#sim select, #sim input').forEach(el => { el.onchange = render; });
+  render();
+
+  window.__authSim = { evaluate };
+})();
+</script>
+</body>
+</html>

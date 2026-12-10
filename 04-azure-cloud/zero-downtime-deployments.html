@@ -1,0 +1,670 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Zero-Downtime Deployments</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #059669; --c-soft: #d1fae5; --v1: #2563eb; --v2: #16a34a; --v2bad: #ea580c; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #064e3b; } }
+  /* traffic simulator */
+  .sim { border: 1px solid var(--border); border-radius: 14px; padding: 14px; background: var(--bg); margin-top: 10px; }
+  .podrow { display: flex; flex-wrap: wrap; gap: 8px; min-height: 64px; align-items: flex-start; }
+  .env { border: 1px dashed var(--border); border-radius: 10px; padding: 6px 8px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .env > b { width: 100%; font-size: .75rem; color: var(--muted); }
+  .pd { width: 64px; height: 44px; border-radius: 8px; display: grid; place-items: center; color: #fff; font-weight: 800; font-size: .85rem; animation: pop .35s ease; position: relative; }
+  .pd small { position: absolute; bottom: 2px; font-size: .58rem; font-weight: 600; opacity: .9; }
+  .pd.v1 { background: var(--v1); } .pd.v2 { background: var(--v2); } .pd.v2bad { background: var(--v2bad); }
+  .pd.start { background: repeating-linear-gradient(45deg, var(--v2), var(--v2) 6px, #4ade80 6px, #4ade80 12px); opacity: .75; }
+  .pd.start1 { background: repeating-linear-gradient(45deg, var(--v1), var(--v1) 6px, #60a5fa 6px, #60a5fa 12px); opacity: .75; }
+  .pd.term { background: #64748b; opacity: .55; text-decoration: line-through; }
+  .pd.idle { background: transparent; border: 2px dashed var(--idle); color: var(--muted); }
+  .traffic { display: flex; height: 28px; border-radius: 8px; overflow: hidden; margin: 12px 0 6px; border: 1px solid var(--border); }
+  .traffic div { display: grid; place-items: center; color: #fff; font-size: .78rem; font-weight: 700; transition: width .5s ease; white-space: nowrap; overflow: hidden; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .kpis > div { border: 1px solid var(--border); border-radius: 10px; padding: 6px 8px; text-align: center; font-size: .8rem; background: var(--card); }
+  .kpis b { display: block; font: 800 1.2rem Consolas, monospace; }
+  .tl { font: 12.5px/1.5 Consolas, monospace; background: var(--code-bg); color: var(--code-text); border-radius: 10px; padding: 8px 12px; height: 150px; overflow-y: auto; margin-top: 8px; }
+  .tl .r { color: #f87171; } .tl .g { color: #4ade80; } .tl .y2 { color: #fbbf24; }
+  /* expand/contract */
+  .ec { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 10px; }
+  .ec > * { min-width: 0; }
+  .schema { border: 2px solid var(--c); border-radius: 10px; overflow: hidden; background: var(--card); }
+  .schema .hd { background: var(--c); color: #fff; padding: 6px 10px; font-weight: 700; font-family: Consolas, monospace; }
+  .col { padding: 6px 10px; border-top: 1px solid var(--border); font-family: Consolas, monospace; font-size: .88rem; display: flex; justify-content: space-between; animation: pop .35s ease; }
+  .col.new { background: var(--ok-soft); } .col.dropped { background: var(--bad-soft); text-decoration: line-through; color: var(--muted); }
+  .apps { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+  .app { border-radius: 8px; padding: 6px 10px; color: #fff; font-size: .82rem; font-weight: 700; }
+  .compat { font-size: .85rem; }
+  .compat span { display: inline-block; margin: 2px 4px 2px 0; padding: 2px 8px; border-radius: 999px; font-weight: 700; font-size: .75rem; }
+  .compat .okc { background: var(--ok-soft); color: var(--ok); } .compat .badc { background: var(--bad-soft); color: var(--bad); }
+  @media (max-width: 860px) { .ec { grid-template-columns: 1fr; } .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#059669">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🚀 Zero-downtime deployments</h1>
+    <p>Rolling, blue-green, canary and feature flags; graceful pod termination; database migrations with expand/contract; API and message compatibility; rollbacks, on AKS and App Service</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. What causes deploy downtime</a>
+    <a href="#strategies">2. Strategies compared ▶</a>
+    <a href="#termination">3. Pod termination race</a>
+    <a href="#rolling">4. Rolling update done right</a>
+    <a href="#bluegreen">5. Blue-green (slots, AKS)</a>
+    <a href="#canary">6. Canary &amp; progressive delivery</a>
+    <a href="#db">7. DB migrations: expand/contract ▶</a>
+    <a href="#ef">8. EF Core migrations safely</a>
+    <a href="#contracts">9. API &amp; message compatibility</a>
+    <a href="#flags">10. Feature flags</a>
+    <a href="#state">11. State: sessions, keys, jobs</a>
+    <a href="#rollback">12. Rollback strategy</a>
+    <a href="#pipeline">13. The pipeline</a>
+    <a href="#incidents">14. Real-world incidents</a>
+    <a href="#qa">15. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. What actually causes downtime during a deploy</h2>
+    <p class="lead">"Zero downtime" isn't a single setting. Every one of these has to be handled.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Cause</th><th>Symptom</th><th>Covered in</th></tr>
+      <tr><td>All instances replaced at once</td><td>Total outage for the duration of startup</td><td>§2 strategies</td></tr>
+      <tr><td>Traffic hits pods that aren't ready, or that are shutting down</td><td>502/503 spikes during every rollout</td><td>§3, §4</td></tr>
+      <tr><td>Schema change incompatible with the running version</td><td>"Invalid column name" errors until the rollout finishes; failed rollback</td><td>§7, §8</td></tr>
+      <tr><td>Breaking API or message contract change</td><td>Clients or consumers fail while versions are mixed</td><td>§9</td></tr>
+      <tr><td>Lost in-memory state</td><td>Users logged out, carts emptied, duplicate background jobs</td><td>§11</td></tr>
+      <tr><td>Cold start</td><td>Latency spike after each deploy</td><td>§4 (startup probes, warm-up)</td></tr>
+      <tr><td>Bad release with no fast way back</td><td>A long outage while you "fix forward"</td><td>§6 canary, §12 rollback</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="strategies">
+    <h2>2. Deployment strategies compared ▶</h2>
+    <p class="lead">Pick a strategy and press <b>Deploy</b>. Then tick <b>"v2 has a bug"</b> and deploy again to see how far each strategy lets the damage spread.</p>
+    <div class="tabs" id="s-tabs">
+      <button class="on" data-s="recreate">Recreate</button>
+      <button data-s="rolling">Rolling update</button>
+      <button data-s="bluegreen">Blue-green</button>
+      <button data-s="canary">Canary</button>
+    </div>
+    <div class="row">
+      <button class="btn" id="s-deploy">🚀 Deploy v2</button>
+      <button class="btn sec" id="s-step">Step</button>
+      <button class="btn sec" id="s-reset">Reset</button>
+      <label><input type="checkbox" id="s-bug"> v2 has a bug (errors on 30% of its requests)</label>
+    </div>
+    <div class="sim">
+      <div class="podrow" id="s-pods"></div>
+      <div class="traffic" id="s-traffic"></div>
+      <div class="kpis">
+        <div>Users on v2<b id="k-v2">0%</b></div>
+        <div>Error rate<b id="k-err">0%</b></div>
+        <div>Downtime<b id="k-down">0s</b></div>
+        <div>Phase<b id="k-phase" style="font-size:.85rem">ready</b></div>
+      </div>
+      <div class="tl" id="s-log"></div>
+    </div>
+    <div class="tablewrap"><table>
+      <tr><th>Strategy</th><th>Downtime</th><th>Blast radius of a bad release</th><th>Rollback speed</th><th>Extra cost</th><th>Watch out for</th></tr>
+      <tr><td><b>Recreate</b></td><td class="n">Yes</td><td>100%</td><td>Slow (another recreate)</td><td>None</td><td>Only for dev, or apps that can't run two versions</td></tr>
+      <tr><td><b>Rolling</b></td><td class="y">No*</td><td>Grows as the rollout progresses</td><td>Medium (roll back pod by pod)</td><td>Small (surge)</td><td>Two versions run together, so they must be compatible</td></tr>
+      <tr><td><b>Blue-green</b></td><td class="y">No</td><td>100% after the switch, but brief</td><td><b>Instant</b> (switch back)</td><td>2× capacity during the deploy</td><td>Shared DB must suit both; warm-up before the switch</td></tr>
+      <tr><td><b>Canary</b></td><td class="y">No</td><td><b>Small</b> (1–10% first)</td><td>Fast, can be automated</td><td>Small</td><td>Needs good metrics and analysis; sticky users</td></tr>
+      <tr><td><b>Feature flag</b></td><td class="y">No</td><td>Chosen per user or segment</td><td><b>Instant</b> (toggle)</td><td>Code complexity</td><td>Flag debt; test both paths</td></tr>
+    </table></div>
+    <p class="muted">* Only with correct readiness, preStop and graceful shutdown (sections 3–4).</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="termination">
+    <h2>3. The pod termination race (why rolling updates still drop requests)</h2>
+    <p class="lead">When a pod is deleted, Kubernetes does two things <b>in parallel</b>: it sends SIGTERM to the container, and it removes the pod from the Service endpoints. The endpoint removal takes a few seconds to reach kube-proxy and the ingress. Requests that arrive in that gap hit a pod that has already stopped.</p>
+    <figure class="fig">
+      <svg viewBox="0 0 720 260" width="100%" role="img" aria-label="Timeline comparing pod shutdown with and without preStop sleep; without it there is a window where traffic reaches a stopped pod">
+        <g font-size="11.5">
+          <text x="0" y="16" font-weight="700" font-size="12.5" style="fill:#dc2626">❌ Without preStop</text>
+          <text x="0" y="44">Endpoints / ingress</text>
+          <rect x="150" y="30" width="230" height="22" rx="4" fill="#94a3b8"/><text x="160" y="45" style="fill:#fff">still routing to this pod (1–5 s propagation)</text>
+          <rect x="380" y="30" width="320" height="22" rx="4" fill="none" stroke="#94a3b8" stroke-dasharray="4 3"/><text x="390" y="45" style="fill:#64748b">removed</text>
+          <text x="0" y="78">Container</text>
+          <rect x="150" y="64" width="40" height="22" rx="4" fill="#d97706"/><text x="153" y="79" style="fill:#fff" font-size="10">SIGTERM</text>
+          <rect x="190" y="64" width="80" height="22" rx="4" fill="#0284c7"/><text x="196" y="79" style="fill:#fff" font-size="10">draining</text>
+          <rect x="270" y="64" width="430" height="22" rx="4" fill="#475569"/><text x="280" y="79" style="fill:#fff">stopped: connection refused</text>
+          <rect class="pulse" x="270" y="26" width="110" height="64" rx="4" fill="#dc2626" opacity=".25"/>
+          <text x="272" y="104" font-weight="700" style="fill:#dc2626">⚠ 502 window</text>
+
+          <text x="0" y="146" font-weight="700" font-size="12.5" style="fill:#16a34a">✅ With preStop sleep 10s</text>
+          <text x="0" y="174">Endpoints / ingress</text>
+          <rect x="150" y="160" width="230" height="22" rx="4" fill="#94a3b8"/><text x="160" y="175" style="fill:#fff">still routing (1–5 s)</text>
+          <rect x="380" y="160" width="320" height="22" rx="4" fill="none" stroke="#94a3b8" stroke-dasharray="4 3"/><text x="390" y="175" style="fill:#64748b">removed: no new requests</text>
+          <text x="0" y="208">Container</text>
+          <rect x="150" y="194" width="270" height="22" rx="4" fill="#16a34a"/><text x="160" y="209" style="fill:#fff">preStop: sleep 10, still serving normally</text>
+          <rect x="420" y="194" width="40" height="22" rx="4" fill="#d97706"/><text x="423" y="209" style="fill:#fff" font-size="10">SIGTERM</text>
+          <rect x="460" y="194" width="110" height="22" rx="4" fill="#0284c7"/><text x="466" y="209" style="fill:#fff" font-size="10">drain in-flight</text>
+          <rect x="570" y="194" width="130" height="22" rx="4" fill="#475569"/><text x="580" y="209" style="fill:#fff" font-size="10">exit 0, nobody routed</text>
+          <text x="150" y="244" style="fill:#64748b">t=0 delete →</text><text x="420" y="244" style="fill:#64748b">t=10s</text>
+          <text x="520" y="244" style="fill:#64748b">all within terminationGracePeriodSeconds</text>
+        </g>
+      </svg>
+    </figure>
+<pre class="yml">spec:
+  terminationGracePeriodSeconds: 45        # preStop (10) + app drain (≤ 30) + margin
+  containers:
+    - name: shop-api
+      lifecycle:
+        preStop:
+          sleep: { seconds: 10 }            # native sleep action (Kubernetes 1.30+); older: exec ["sh","-c","sleep 10"]</pre>
+<pre class="hl">// ASP.NET Core: drain in-flight requests on SIGTERM (Kestrel stops accepting, finishes active ones)
+builder.Services.Configure&lt;HostOptions&gt;(o =&gt; o.ShutdownTimeout = TimeSpan.FromSeconds(30));   // default 30s on .NET 8+
+
+// Stop background work cleanly too
+app.Lifetime.ApplicationStopping.Register(() =&gt; log.LogInformation("SIGTERM received, draining"));</pre>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="rolling">
+    <h2>4. Rolling update done right (AKS)</h2>
+<pre class="yml">apiVersion: apps/v1
+kind: Deployment
+metadata: { name: shop-api }
+spec:
+  replicas: 6
+  minReadySeconds: 10                     # a new pod must stay Ready 10s before it counts as available
+  progressDeadlineSeconds: 600            # rollout marked failed if stuck → pipeline can roll back
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%                       # extra pods allowed during the rollout
+      maxUnavailable: 0                   # never drop below desired capacity
+  template:
+    spec:
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - { maxSkew: 1, topologyKey: topology.kubernetes.io/zone, whenUnsatisfiable: ScheduleAnyway, labelSelector: { matchLabels: { app: shop-api } } }
+      containers:
+        - name: shop-api
+          image: contosoacr.azurecr.io/shop-api:3f9c2e1     # immutable tag = git SHA
+          resources: { requests: { cpu: 250m, memory: 512Mi }, limits: { memory: 1Gi } }
+          startupProbe:   { httpGet: { path: /health/live,  port: 8080 }, periodSeconds: 5, failureThreshold: 30 }
+          readinessProbe: { httpGet: { path: /health/ready, port: 8080 }, periodSeconds: 5 }
+          livenessProbe:  { httpGet: { path: /health/live,  port: 8080 }, periodSeconds: 15, failureThreshold: 4 }
+          lifecycle: { preStop: { sleep: { seconds: 10 } } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: shop-api }
+spec:
+  maxUnavailable: 1                       # node drains/upgrades take at most one pod at a time
+  selector: { matchLabels: { app: shop-api } }</pre>
+    <div class="two">
+      <div class="callout ok" style="margin:0"><b>Checklist</b>
+        <ul>
+          <li>Readiness and startup probes (no traffic before warm-up)</li>
+          <li>preStop sleep + graceful shutdown + enough grace period</li>
+          <li><code>maxUnavailable: 0</code> for user-facing services</li>
+          <li>PDB + 2 or more replicas spread across zones</li>
+          <li>Warm-up: prime caches and connections, run with ReadyToRun or tiered PGO, and only then report ready</li>
+        </ul></div>
+      <div class="callout warn" style="margin:0"><b>Remember</b>: during a rolling update, <b>v1 and v2 serve traffic at the same time</b>, sometimes for minutes. Everything they share has to work with both versions: database schema, cache formats, message contracts, and cookies or tokens.</div>
+    </div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="bluegreen">
+    <h2>5. Blue-green</h2>
+    <div class="two">
+      <div>
+        <h3>App Service deployment slots</h3>
+        <ol>
+          <li>Deploy v2 to the <b>staging</b> slot. It's a separate set of instances.</li>
+          <li>Run smoke tests against <code>https://app-staging.azurewebsites.net</code>.</li>
+          <li><b>Swap</b>: Azure warms up the staging instances (hitting the warm-up path), then switches routing with no cold start.</li>
+          <li>Something wrong? <b>Swap back</b>. The old version is still warm in the other slot.</li>
+        </ol>
+<pre class="sh">$ az webapp deployment slot swap -g rg-prod -n shop-web --slot staging --target-slot production
+# Warm-up control (app settings):
+#   WEBSITE_SWAP_WARMUP_PING_PATH=/health/ready
+#   WEBSITE_SWAP_WARMUP_PING_STATUSES=200</pre>
+        <p class="muted">Mark environment-specific settings (connection strings, feature-flag labels) as <b>deployment slot settings</b> ("sticky") so they don't move during the swap. Swap with preview applies the production settings to staging first, so you can validate it before completing the swap.</p>
+      </div>
+      <div>
+        <h3>AKS: two deployments + switch</h3>
+<pre class="yml"># Two deployments: shop-api-blue (v1), shop-api-green (v2)
+# The Service selects the "live" color; switching is one patch
+apiVersion: v1
+kind: Service
+metadata: { name: shop-api }
+spec:
+  selector: { app: shop-api, color: blue }   # → change to green to switch
+  ports: [{ port: 80, targetPort: 8080 }]</pre>
+<pre class="sh">$ kubectl patch svc shop-api -n shop -p '{"spec":{"selector":{"app":"shop-api","color":"green"}}}'
+# rollback = patch back to blue (keep blue running until you're confident)</pre>
+        <p class="muted">Alternatives: Front Door or App Gateway weighted backends (whole-cluster blue-green), or Argo Rollouts' <code>blueGreen</code> strategy with preview and active services.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="canary">
+    <h2>6. Canary &amp; progressive delivery</h2>
+    <p class="lead">Send a small slice of real traffic to v2, <b>measure</b> it, and only then increase the share. A good canary is driven by metrics, not by a timer.</p>
+    <div class="two">
+<pre class="yml"># NGINX ingress canary: a second Ingress for the v2 Service
+metadata:
+  name: shop-api-canary
+  annotations:
+    nginx.ingress.kubernetes.io/canary: "true"
+    nginx.ingress.kubernetes.io/canary-weight: "10"     # 10% of requests
+    # or target testers: canary-by-header: "X-Canary"</pre>
+<pre class="yml"># Argo Rollouts: automated steps + analysis
+strategy:
+  canary:
+    steps:
+      - setWeight: 5
+      - pause: { duration: 5m }
+      - analysis: { templates: [{ templateName: error-rate-and-p95 }] }
+      - setWeight: 25
+      - pause: { duration: 10m }
+      - setWeight: 50
+      - pause: { duration: 10m }
+    # analysis fails → automatic abort and rollback to stable</pre>
+    </div>
+    <div class="callout"><b>What to compare (canary vs stable, at the same time):</b> HTTP 5xx rate, p95/p99 latency, dependency failures, exceptions per request, and business KPIs (checkout success rate). Compare against the stable version, not against a fixed threshold. A traffic dip at 2 a.m. affects both.</div>
+    <ul>
+      <li><b>App Service</b>: "Traffic routing" percentage to a slot (testing in production).</li>
+      <li><b>Service mesh</b> (Istio add-on for AKS): weighted VirtualService routes, plus header or user-based routing.</li>
+      <li><b>Sticky canaries</b>: route a <i>user</i> consistently (cookie or header), so nobody flips between v1 and v2 UIs mid-session.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="db">
+    <h2>7. Database migrations: expand / contract ▶</h2>
+    <p class="lead">The app can be rolled back in seconds. The database can't. So <b>every schema change must work with both the old and the new app version</b>. Step through renaming <code>Customers.Name</code> to <code>FullName</code> the wrong way and the right way.</p>
+    <div class="tabs" id="e-tabs">
+      <button data-m="bad">❌ Rename in one release</button>
+      <button class="on" data-m="good">✅ Expand / contract</button>
+    </div>
+    <div class="ec">
+      <div>
+        <div class="schema"><div class="hd">dbo.Customers</div><div id="e-cols"></div></div>
+        <div class="apps" id="e-apps"></div>
+        <div class="compat" id="e-compat"></div>
+      </div>
+      <div>
+        <pre id="e-sql" style="min-height:150px"></pre>
+        <div class="simnote" id="e-note"></div>
+      </div>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button class="btn sec" id="e-prev">◀ Prev</button>
+      <button class="btn" id="e-next">Next ▶</button>
+      <span class="muted" id="e-count"></span>
+    </div>
+    <div class="tablewrap" style="margin-top:14px"><table>
+      <tr><th>Change</th><th>Safe approach</th></tr>
+      <tr><td>Add column</td><td>Nullable, or NOT NULL with a constant default (metadata-only on Azure SQL / SQL Server Enterprise). Then the code starts using it.</td></tr>
+      <tr><td>Rename column or table</td><td>Expand/contract: add the new one, dual-write, backfill, switch reads, stop the old writes, drop it later</td></tr>
+      <tr><td>Drop column</td><td>First release: the code stops using it (and EF stops mapping it). Next release: drop it.</td></tr>
+      <tr><td>Change a type, or make a column NOT NULL</td><td>New column plus backfill (like a rename), or validate the data first and apply the constraint in a later release</td></tr>
+      <tr><td>Add an index on a big table</td><td><code>CREATE INDEX … WITH (ONLINE = ON)</code>; schedule it off-peak; watch blocking</td></tr>
+      <tr><td>Large backfill</td><td>Batches (e.g. 5k rows) with a pause between them, idempotent and resumable. <b>Never</b> one giant UPDATE inside the deploy transaction.</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="ef">
+    <h2>8. EF Core migrations without downtime</h2>
+    <div class="two">
+      <div class="callout bad" style="margin:0"><b>Avoid: <code>db.Database.Migrate()</code> at app startup</b>
+        <ul>
+          <li>Six replicas start at once and race to migrate. EF Core 9+ takes a lock, but startup still blocks, and probes may kill the pods.</li>
+          <li>The app needs DDL permissions in production, which is a security smell.</li>
+          <li>A failed migration becomes a crash loop across every pod.</li>
+        </ul></div>
+      <div class="callout ok" style="margin:0"><b>Do: migrate as a separate pipeline step</b>, <b>before</b> deploying the app (expand), and contract in a later release
+<pre class="sh"># Build a self-contained migration executable
+$ dotnet ef migrations bundle --idempotent -o efbundle
+# Run it in the pipeline (or as a Kubernetes Job) with a DDL-capable identity
+$ ./efbundle --connection "$DB_CONN"
+# Review the SQL in the PR
+$ dotnet ef migrations script --idempotent -o migrate.sql</pre></div>
+    </div>
+    <p><b>Review every generated migration.</b> EF sometimes turns a property rename into a <b>drop plus add</b>, which loses data. Hand-edit it to <code>RenameColumn</code>, or better, split it with expand/contract. Watch for <code>AlterColumn</code> on large tables, because it can rebuild the table and hold locks.</p>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="contracts">
+    <h2>9. API &amp; message compatibility</h2>
+    <div class="two">
+      <div>
+        <h3>HTTP APIs</h3>
+        <ul>
+          <li><b>Additive changes only</b> within a version: new optional fields, new endpoints.</li>
+          <li><b>Tolerant reader</b>: clients ignore unknown fields, and servers accept missing optional fields.</li>
+          <li>Breaking change? Add a <b>new version</b> (<code>/v2</code>, or <code>Asp.Versioning</code>) and run both until clients migrate. Track usage before you remove the old one.</li>
+          <li><b>Consumer-driven contract tests</b> (Pact) in CI catch breaks before deploy.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Messages (Service Bus / Event Hubs)</h3>
+        <ul>
+          <li>Messages outlive deploys: queues, DLQ resubmits, and Event Hubs retention mean <b>old-format messages arrive after the new code ships</b>.</li>
+          <li>Order of rollout for a new field: <b>1) consumers</b> that accept both formats → <b>2) producers</b> that send the new format → 3) later, drop support for the old one.</li>
+          <li>Put a <b>schema version</b> or <b>type</b> in the message properties; never reuse a field with a new meaning.</li>
+          <li>See <a href="servicebus-deep-dive.html">Service Bus</a> and <a href="eventhub-consumer.html">Event Hubs</a>.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="flags">
+    <h2>10. Feature flags: separate deploy from release</h2>
+    <p class="lead">Deploy the code <b>dark</b> (switched off), then <b>release</b> it by turning on a flag, gradually and per segment. Rollback becomes a toggle, with no redeploy.</p>
+<pre class="hl">// Microsoft.FeatureManagement + Azure App Configuration
+builder.Configuration.AddAzureAppConfiguration(o =&gt; o
+    .Connect(new Uri("https://contoso-appcfg.azconfig.io"), new DefaultAzureCredential())
+    .UseFeatureFlags(f =&gt; f.SetRefreshInterval(TimeSpan.FromSeconds(30))));
+builder.Services.AddAzureAppConfiguration().AddFeatureManagement();
+app.UseAzureAppConfiguration();
+
+// In code
+if (await features.IsEnabledAsync("NewCheckout"))
+    return await newCheckout.PlaceOrderAsync(cart, ct);
+return await legacyCheckout.PlaceOrderAsync(cart, ct);
+
+// Or gate a whole endpoint
+[FeatureGate("NewCheckout")]
+public IActionResult CheckoutV2() =&gt; ...;</pre>
+    <ul>
+      <li><b>Targeting filter</b>: internal users first, then 5%, 25%, 100% (a canary at the feature level).</li>
+      <li><b>Kill switch</b>: every risky feature gets a flag ops can flip during an incident.</li>
+      <li><b>Flag debt</b>: give every flag an owner and an expiry date; remove the flag and the dead branch once it's at 100%.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="state">
+    <h2>11. State that breaks during deploys</h2>
+    <div class="tablewrap"><table>
+      <tr><th>State</th><th>What goes wrong</th><th>Fix</th></tr>
+      <tr><td><b>ASP.NET Core Data Protection keys</b></td><td>Each pod or version generates its own keys, so after a deploy <b>auth cookies and antiforgery tokens can't be decrypted</b> and every user is logged out</td><td><code>PersistKeysToAzureBlobStorage(...)</code> + <code>ProtectKeysWithAzureKeyVault(...)</code>, with the same app name across versions</td></tr>
+      <tr><td>In-memory sessions or carts</td><td>Lost when a pod is replaced</td><td>Distributed cache (Redis) or stateless tokens</td></tr>
+      <tr><td>Cache entries in a new format</td><td>v1 can't read what v2 wrote (or the reverse) in a shared Redis</td><td>Version the cache keys (<code>cart:v2:{id}</code>) or use tolerant serialization</td></tr>
+      <tr><td>Scheduled or background jobs</td><td>Run twice during overlap, or not at all if a pod dies mid-job</td><td>Leader election (Blob lease), idempotent jobs, graceful stop</td></tr>
+      <tr><td>WebSockets / SignalR connections</td><td>Dropped when their pod terminates</td><td>Client auto-reconnect; Azure SignalR Service; drain slowly</td></tr>
+      <tr><td>Message consumers</td><td>In-flight messages redelivered; partitions rebalanced</td><td>Graceful <code>StopProcessingAsync</code>; idempotent handlers</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="rollback">
+    <h2>12. Rollback strategy</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Decide the trigger before you deploy</b>: for example, 5xx above 1%, or p95 more than 30% above stable for 5 minutes, triggers an automatic rollback.</li>
+          <li><b>Rollback options</b>: <code>kubectl rollout undo</code> / redeploy the previous image SHA; swap the slots back; set the canary weight to 0; turn the flag off.</li>
+          <li><b>Expand/contract is what makes app rollback safe</b>: the previous app version still works with the current schema. Don't contract until the rollback window has passed.</li>
+          <li><b>Roll forward</b> only when it's a tiny, well-understood fix <i>and</i> rolling back is riskier, for example when data has already been written in a new format.</li>
+        </ul>
+      </div>
+<pre class="sh">$ kubectl rollout history deploy/shop-api -n shop
+REVISION  CHANGE-CAUSE
+41        image 8a1d7c0 (release 2026.12.01)
+42        image 3f9c2e1 (release 2026.12.08)
+
+$ kubectl rollout undo deploy/shop-api -n shop --to-revision=41
+$ kubectl rollout status deploy/shop-api -n shop
+# GitOps (Argo CD / Flux): revert the commit instead; the cluster follows git</pre>
+    </div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="pipeline">
+    <h2>13. The pipeline: putting it together</h2>
+    <figure class="fig">
+      <svg viewBox="0 0 720 140" width="100%" role="img" aria-label="Pipeline: build once, expand migration, deploy canary, analyze, promote, monitor, later contract migration">
+        <defs><marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#059669"/></marker></defs>
+        <g font-size="11" text-anchor="middle">
+          <rect x="0" y="30" width="88" height="52" rx="8" fill="#e2e8f0" stroke="#94a3b8"/><text x="44" y="52" font-weight="700" style="fill:#1e293b">Build once</text><text x="44" y="68" font-size="9.5" style="fill:#475569">image:sha, tests</text>
+          <rect x="104" y="30" width="88" height="52" rx="8" fill="#fef3c7" stroke="#d97706"/><text x="148" y="52" font-weight="700" style="fill:#1e293b">Migrate</text><text x="148" y="68" font-size="9.5" style="fill:#475569">EXPAND only</text>
+          <rect x="208" y="30" width="88" height="52" rx="8" fill="#e0f2fe" stroke="#0284c7"/><text x="252" y="52" font-weight="700" style="fill:#1e293b">Staging</text><text x="252" y="68" font-size="9.5" style="fill:#475569">same artifact</text>
+          <rect x="312" y="30" width="88" height="52" rx="8" fill="#d1fae5" stroke="#059669"/><text x="356" y="52" font-weight="700" style="fill:#1e293b">Canary 5%</text><text x="356" y="68" font-size="9.5" style="fill:#475569">prod traffic</text>
+          <rect x="416" y="30" width="88" height="52" rx="8" fill="#ede9fe" stroke="#7c3aed"/><text x="460" y="52" font-weight="700" style="fill:#1e293b">Analysis gate</text><text x="460" y="68" font-size="9.5" style="fill:#475569">errors · latency</text>
+          <rect x="520" y="30" width="88" height="52" rx="8" fill="#d1fae5" stroke="#059669"/><text x="564" y="52" font-weight="700" style="fill:#1e293b">Promote</text><text x="564" y="68" font-size="9.5" style="fill:#475569">25 → 50 → 100%</text>
+          <rect x="624" y="30" width="96" height="52" rx="8" fill="#fee2e2" stroke="#dc2626"/><text x="672" y="52" font-weight="700" style="fill:#1e293b">Next release</text><text x="672" y="68" font-size="9.5" style="fill:#475569">CONTRACT migration</text>
+        </g>
+        <g stroke="#059669" stroke-width="2" marker-end="url(#a4)"><path d="M88 56 H102"/><path d="M192 56 H206"/><path d="M296 56 H310"/><path d="M400 56 H414"/><path d="M504 56 H518"/><path d="M608 56 H622"/></g>
+        <path d="M460 82 C460 120 356 120 356 86" stroke="#dc2626" stroke-width="2" fill="none" stroke-dasharray="5 4" marker-end="url(#a4)"/>
+        <text x="408" y="128" font-size="10.5" text-anchor="middle" style="fill:#dc2626">fail → auto-rollback</text>
+      </svg>
+    </figure>
+    <ul>
+      <li><b>Build once, deploy the same artifact everywhere</b> (an image tagged by git SHA). Environments differ only in configuration.</li>
+      <li><b>Expand migrations go before the app; contract migrations go in a later release</b>, after the old version can no longer come back.</li>
+      <li>Deployment <b>gates</b> (Azure DevOps environments and checks, or GitHub environments) query Azure Monitor for the analysis step.</li>
+      <li>Avoid deploying at 5 p.m. on a Friday without on-call cover. Use deployment windows for high-risk changes.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 14 ============ -->
+  <section id="incidents">
+    <h2>14. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>A spike of 502s during every rollout</td><td>No readiness probe; no preStop, so the termination race</td><td>Probes, preStop sleep, graceful shutdown (§3–4)</td></tr>
+      <tr><td>Every user logged out after the deploy</td><td>Data Protection keys stored in the pod filesystem</td><td>Persist keys to Blob storage, protected with Key Vault</td></tr>
+      <tr><td>"Invalid column name" errors for 4 minutes</td><td>The migration renamed a column; v1 pods were still running during the rollout</td><td>Expand/contract</td></tr>
+      <tr><td>Rollback failed: the old version crashed on startup</td><td>The contract (drop column) shipped in the same release as the code change</td><td>Contract only in a later release</td></tr>
+      <tr><td>The deploy took the database down</td><td>Backfill UPDATE over 80M rows in one transaction: log growth and locks</td><td>Batched, resumable backfill outside the deploy</td></tr>
+      <tr><td>The canary looked fine but the full rollout failed</td><td>Canary analysis only checked HTTP 5xx; the bug was in a queue consumer</td><td>Include consumer and business metrics in the analysis</td></tr>
+      <tr><td>Consumers crashed after the producer deployed</td><td>The producer shipped a new message format before consumers could read it</td><td>Deploy consumers first; tolerant readers; versioned messages</td></tr>
+      <tr><td>The nightly job ran twice</td><td>Old and new pods both ran the scheduler during the overlap</td><td>Leader election / a distributed lock; idempotent jobs</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 15 ============ -->
+  <section id="qa">
+    <h2>15. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>How do you achieve zero-downtime deployments on AKS?</summary>A rolling update with maxUnavailable 0 and some surge; readiness and startup probes so pods only get traffic once warm; a preStop sleep plus graceful shutdown to cover the endpoint propagation race; a PDB and multiple replicas across zones; backward-compatible schema changes (expand/contract) and contracts, because two versions run at once; and externalized state (Data Protection keys, sessions). Add a canary or blue-green with automated rollback for risk reduction.</details>
+    <details><summary>Blue-green vs canary: when would you choose each?</summary>Blue-green: instant switch and instant rollback, simple to reason about, but 2× capacity and 100% exposure once switched. It suits App Service slots and releases that need atomic cutover. Canary: gradual exposure measured against stable, the smallest blast radius, and it can be automated. It suits high-traffic services with good metrics. Many teams use both: blue-green environments plus canary weights.</details>
+    <details><summary>How do you rename a column without downtime?</summary>Expand/contract. Add the new column (nullable); deploy code that writes both columns and reads new-with-fallback-to-old; backfill in batches; deploy code that reads and writes only the new column; and in a later release, once rollback to the dual-write version is no longer needed, drop the old column. At every step, the running and previous versions both work.</details>
+    <details><summary>Why do rolling updates still produce 502s, and how do you fix it?</summary>Pod deletion sends SIGTERM and removes the endpoint in parallel. Endpoint removal propagates to kube-proxy and the ingress asynchronously, so traffic still arrives after the app has stopped. Add a preStop sleep (5–15 s) so the pod keeps serving until it's removed, then drain gracefully on SIGTERM, with terminationGracePeriodSeconds covering both. Also make sure readiness gates new pods.</details>
+    <details><summary>Should the app run EF Core migrations on startup?</summary>Not in production at scale. Replicas race, startup is slowed or blocked, the app needs DDL permissions, and a failed migration becomes a crash loop. Generate an idempotent script or a migration bundle, review it, and run it as a pipeline step or job before the app deploy (expand), with contract migrations in a later release.</details>
+    <details><summary>What's the difference between deploy and release?</summary>Deploy puts new code into production. Release exposes the functionality to users. Feature flags separate the two: you deploy dark, release gradually (by user segment or percentage), and "roll back" by toggling, without redeploying. That lowers risk and allows trunk-based development.</details>
+    <details><summary>How do you roll back if the database has already changed?</summary>Design so you don't have to roll back the database. Expand-only changes are compatible with the previous app version, so you roll back only the app. Destructive (contract) changes happen in a later release, after the rollback window. If data has been written in a new format, you need a forward fix or a compensating data migration, which is why backward compatibility matters.</details>
+    <details><summary>Users got logged out after a deployment. Why?</summary>The ASP.NET Core Data Protection keys used to encrypt auth cookies were stored locally in each pod (or generated per instance or version). New pods can't decrypt the old cookies. Persist the key ring to shared storage (Blob storage), protect it with Key Vault, and keep the same application name across versions and instances.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · Azure · Zero-downtime deployments</footer>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= strategy simulator ================= */
+  // A frame: { pods: [{v:'v1'|'v2'|'start'|'term'|'start1'|'idle', env?}], t: {v1, v2, down}, phase, log: [cls, text], down: seconds added }
+  function F(pods, t, phase, log, down = 0) { return { pods, t, phase, log, down }; }
+  const P = (v, n, env) => Array.from({ length: n }, () => ({ v, env }));
+  function build(strategy, bug) {
+    const V2 = bug ? 'v2bad' : 'v2', fr = [];
+    if (strategy === 'recreate') {
+      fr.push(F(P('v1', 4), { v1: 100 }, 'stable', ['', 'Stable: 4 × v1']));
+      fr.push(F(P('term', 4), { down: 100 }, 'terminating', ['r', 'Recreate: ALL v1 pods terminated at once'], 8));
+      fr.push(F(P('start', 4), { down: 100 }, 'starting', ['r', 'v2 pods starting: no pod can serve → DOWNTIME'], 15));
+      fr.push(F(P(V2, 4), { v2: 100 }, bug ? 'bad release' : 'done', bug ? ['r', 'v2 live for 100% of users. The bug hits EVERYONE; rollback means another recreate (more downtime)'] : ['g', 'v2 live. Total downtime ~23s']));
+      if (bug) { fr.push(F(P('term', 4), { down: 100 }, 'rolling back', ['r', 'Rolling back = recreate again → downtime'], 8)); fr.push(F(P('start1', 4), { down: 100 }, 'rolling back', ['r', 'v1 starting…'], 15)); fr.push(F(P('v1', 4), { v1: 100 }, 'rolled back', ['y2', 'Back on v1 after two outages'])); }
+    }
+    if (strategy === 'rolling') {
+      let v1 = 4, v2 = 0;
+      const pods = () => [...P('v1', v1), ...P(V2, v2)];
+      fr.push(F(pods(), { v1: 100 }, 'stable', ['', 'Stable: 4 × v1 (maxSurge 1, maxUnavailable 0)']));
+      for (let k = 1; k <= 4; k++) {
+        fr.push(F([...pods(), { v: 'start' }], split(v1, v2), 'surge', ['', 'Surge: start v2 pod #' + k + ' (no traffic until Ready)']));
+        v2++;
+        fr.push(F([...P('v1', v1), ...P(V2, v2)], split(v1, v2), 'ready', [bug ? 'r' : 'g', 'v2 pod #' + k + ' Ready → receives ' + Math.round(v2 / (v1 + v2) * 100) + '% of traffic' + (bug ? ' (errors rising)' : '')]));
+        fr.push(F([...P('v1', v1 - 1), { v: 'term' }, ...P(V2, v2)], split(v1 - 1, v2), 'scale-in', ['', 'Old v1 pod: preStop → SIGTERM → drained']));
+        v1--;
+        if (bug && k === 2) {
+          fr.push(F([...P('v1', v1), ...P(V2, v2)], split(v1, v2), 'alert!', ['r', 'Alert: 5xx at ' + (v2 / (v1 + v2) * 30).toFixed(0) + '% of requests → kubectl rollout undo']));
+          fr.push(F([...P('v1', v1), ...P(V2, v2), { v: 'start1' }], split(v1, v2), 'rolling back', ['y2', 'Rollback is also rolling: v1 pods come back one by one']));
+          fr.push(F([...P('v1', v1 + 1), { v: 'term' }, ...P(V2, v2 - 1)], split(v1 + 1, v2 - 1), 'rolling back', ['y2', 'Removing a v2 pod']));
+          fr.push(F([...P('v1', 4)], { v1: 100 }, 'rolled back', ['y2', 'Back on v1. Up to 50% of users were exposed for the whole rollback']));
+          return fr;
+        }
+      }
+      fr.push(F(P(V2, 4), { v2: 100 }, 'done', ['g', 'Rollout complete with no downtime. v1 and v2 overlapped, so they had to be compatible']));
+    }
+    if (strategy === 'bluegreen') {
+      const blue = n => P('v1', n, 'blue'), green = v => P(v, 4, 'green');
+      fr.push(F([...blue(4), ...P('idle', 4, 'green')], { v1: 100 }, 'stable', ['', 'Blue (v1) is live; green is empty']));
+      fr.push(F([...blue(4), ...green('start')], { v1: 100 }, 'deploy green', ['', 'Deploy v2 to GREEN: 2× capacity, no user traffic']));
+      fr.push(F([...blue(4), ...green(V2)], { v1: 100 }, 'smoke tests', [bug ? 'y2' : 'g', 'Green warm. Smoke tests pass' + (bug ? ' (the bug only shows under real traffic)' : '')]));
+      fr.push(F([...blue(4), ...green(V2)], { v2: 100 }, 'switched', [bug ? 'r' : 'g', 'SWITCH: router → green. 100% on v2' + (bug ? ', errors appear immediately' : '')]));
+      if (bug) {
+        fr.push(F([...blue(4), ...green(V2)], { v1: 100 }, 'switched back', ['y2', 'Instant rollback: router → blue (still warm). Exposure: ~1 minute']));
+        fr.push(F([...blue(4), ...P('idle', 4, 'green')], { v1: 100 }, 'rolled back', ['', 'Green torn down for investigation']));
+      } else {
+        fr.push(F([...blue(4), ...green('v2')], { v2: 100 }, 'bake', ['', 'Keep blue running for the rollback window (e.g. 30 min)']));
+        fr.push(F([...P('idle', 4, 'blue'), ...green('v2')], { v2: 100 }, 'done', ['g', 'Blue decommissioned. Green is the new live environment']));
+      }
+    }
+    if (strategy === 'canary') {
+      fr.push(F(P('v1', 4), { v1: 100 }, 'stable', ['', 'Stable: 4 × v1']));
+      fr.push(F([...P('v1', 4), { v: 'start' }], { v1: 100 }, 'canary start', ['', 'Start 1 canary pod (v2)']));
+      fr.push(F([...P('v1', 4), { v: V2 }], { v1: 95, v2: 5 }, '5% + analysis', [bug ? 'r' : 'g', 'Weight 5% → analysis compares canary vs stable' + (bug ? ': canary 5xx 30% vs stable 0.1%' : ': error rate and p95 equal ✓')]));
+      if (bug) {
+        fr.push(F([...P('v1', 4), { v: 'term' }], { v1: 100 }, 'auto-abort', ['y2', 'Analysis FAILED → automatic abort, weight 0%, canary removed']));
+        fr.push(F(P('v1', 4), { v1: 100 }, 'rolled back', ['g', 'Only ~5% of users × 30% = 1.5% of requests ever failed']));
+      } else {
+        fr.push(F([...P('v1', 3), ...P('v2', 2)], { v1: 75, v2: 25 }, '25%', ['g', 'Weight 25% → analysis ✓']));
+        fr.push(F([...P('v1', 2), ...P('v2', 3)], { v1: 50, v2: 50 }, '50%', ['g', 'Weight 50% → analysis ✓']));
+        fr.push(F(P('v2', 4), { v2: 100 }, 'promoted', ['g', 'Promoted to 100%; v2 is the new stable']));
+      }
+    }
+    return fr;
+  }
+  function split(v1, v2) { const t = v1 + v2; return { v1: Math.round(v1 / t * 100), v2: Math.round(v2 / t * 100) }; }
+  let strat = 'recreate', frames = [], idx = -1, timer = null, downtime = 0;
+  function renderFrame(f) {
+    const bug = $('s-bug').checked;
+    const groups = {};
+    f.pods.forEach(p => { (groups[p.env || ''] = groups[p.env || ''] || []).push(p); });
+    $('s-pods').innerHTML = Object.entries(groups).map(([env, ps]) => {
+      const chips = ps.map(p => {
+        const label = { v1: 'v1', v2: 'v2', v2bad: 'v2', start: 'v2', start1: 'v1', term: 'old', idle: '–' }[p.v];
+        const sub = { start: 'starting', start1: 'starting', term: 'stopping', v2bad: 'buggy', idle: 'empty' }[p.v] || '';
+        return '<div class="pd ' + p.v + '">' + label + '<small>' + sub + '</small></div>';
+      }).join('');
+      return env ? '<div class="env"><b>' + (env === 'blue' ? '🔵 BLUE' : '🟢 GREEN') + '</b>' + chips + '</div>' : chips;
+    }).join('');
+    const t = f.t, v2col = bug ? 'var(--v2bad)' : 'var(--v2)';
+    $('s-traffic').innerHTML =
+      (t.v1 ? '<div style="width:' + t.v1 + '%;background:var(--v1)">v1 ' + t.v1 + '%</div>' : '') +
+      (t.v2 ? '<div style="width:' + t.v2 + '%;background:' + v2col + '">v2 ' + t.v2 + '%</div>' : '') +
+      (t.down ? '<div style="width:' + t.down + '%;background:var(--bad)">❌ no healthy pods: requests fail</div>' : '');
+    const err = (t.down || 0) + (bug ? (t.v2 || 0) * 0.3 : 0);
+    $('k-v2').textContent = (t.v2 || 0) + '%';
+    $('k-err').textContent = err.toFixed(1) + '%';
+    $('k-err').style.color = err > 1 ? 'var(--bad)' : 'var(--ok)';
+    $('k-down').textContent = downtime + 's';
+    $('k-down').style.color = downtime ? 'var(--bad)' : 'var(--ok)';
+    $('k-phase').textContent = f.phase;
+  }
+  function log([cls, text]) { const d = document.createElement('div'); d.className = cls; d.textContent = '› ' + text; $('s-log').appendChild(d); $('s-log').scrollTop = $('s-log').scrollHeight; }
+  function reset() {
+    clearInterval(timer); timer = null; idx = 0; downtime = 0;
+    frames = build(strat, $('s-bug').checked);
+    $('s-log').innerHTML = ''; renderFrame(frames[0]); log(frames[0].log);
+    $('s-deploy').disabled = false;
+  }
+  function step() {
+    if (idx >= frames.length - 1) { clearInterval(timer); timer = null; return false; }
+    idx++; downtime += frames[idx].down; renderFrame(frames[idx]); log(frames[idx].log); return true;
+  }
+  $('s-deploy').onclick = () => { if (idx >= frames.length - 1) reset(); $('s-deploy').disabled = true; timer = setInterval(() => { if (!step()) $('s-deploy').disabled = false; }, 1500); };
+  $('s-step').onclick = () => { clearInterval(timer); timer = null; $('s-deploy').disabled = false; step(); };
+  $('s-reset').onclick = reset; $('s-bug').onchange = reset;
+  document.querySelectorAll('#s-tabs button').forEach(b => b.onclick = () => {
+    document.querySelectorAll('#s-tabs button').forEach(x => x.classList.toggle('on', x === b));
+    strat = b.dataset.s; reset();
+  });
+  reset();
+
+  /* ================= expand / contract stepper ================= */
+  const C = (name, type, cls = '') => ({ name, type, cls });
+  const APP = (v, color, desc) => ({ v, color, desc });
+  const GOOD = [
+    { cols: [C('Id', 'int PK'), C('Name', 'nvarchar(200) NOT NULL'), C('Email', 'nvarchar(200)')], apps: [APP('v1', '#2563eb', 'reads/writes Name')],
+      sql: '-- Starting point\n-- Goal: rename Name → FullName with zero downtime', compat: [['v1', 1]],
+      note: '<b>Step 0.</b> v1 uses <code>Name</code>. We want <code>FullName</code>, but we can never break the version that\'s currently running.' },
+    { cols: [C('Id', 'int PK'), C('Name', 'nvarchar(200) NULL'), C('Email', 'nvarchar(200)'), C('FullName', 'nvarchar(200) NULL', 'new')], apps: [APP('v1', '#2563eb', 'reads/writes Name')],
+      sql: '-- Release N: EXPAND migration (runs BEFORE the app deploy)\nALTER TABLE dbo.Customers ADD FullName nvarchar(200) NULL;\nALTER TABLE dbo.Customers ALTER COLUMN Name nvarchar(200) NULL;\n-- both are additive / relaxing → v1 unaffected', compat: [['v1', 1]],
+      note: '<b>Step 1: Expand.</b> Add the new column as nullable and relax the old one, so a future version can stop writing it. v1 doesn\'t notice anything.' },
+    { cols: [C('Id', 'int PK'), C('Name', 'nvarchar(200) NULL'), C('Email', 'nvarchar(200)'), C('FullName', 'nvarchar(200) NULL', 'new')], apps: [APP('v1', '#2563eb', 'Name'), APP('v2', '#16a34a', 'writes BOTH, reads FullName ?? Name')],
+      sql: '// v2 (rolling deploy, v1 + v2 run together)\ncustomer.FullName = dto.FullName;\ncustomer.Name     = dto.FullName;      // dual-write keeps v1 working\nvar display = customer.FullName ?? customer.Name;', compat: [['v1', 1], ['v2', 1]],
+      note: '<b>Step 2: Dual-write.</b> v2 writes both columns and reads the new one with a fallback. During the rolling update v1 and v2 coexist safely, and <b>rolling back to v1 is safe</b>.' },
+    { cols: [C('Id', 'int PK'), C('Name', 'nvarchar(200) NULL'), C('Email', 'nvarchar(200)'), C('FullName', 'nvarchar(200) NULL ✔ filled', 'new')], apps: [APP('v2', '#16a34a', 'writes BOTH')],
+      sql: '-- Backfill in batches (job, off-peak, resumable)\nWHILE 1 = 1\nBEGIN\n  UPDATE TOP (5000) dbo.Customers\n     SET FullName = Name\n   WHERE FullName IS NULL AND Name IS NOT NULL;\n  IF @@ROWCOUNT = 0 BREAK;\n  WAITFOR DELAY \'00:00:01\';\nEND', compat: [['v1', 1], ['v2', 1]],
+      note: '<b>Step 3: Backfill.</b> Copy the old data in small batches, so there are no long locks and no huge transaction log. Now every row has <code>FullName</code>.' },
+    { cols: [C('Id', 'int PK'), C('Name', 'nvarchar(200) NULL (unused)'), C('Email', 'nvarchar(200)'), C('FullName', 'nvarchar(200) NULL', 'new')], apps: [APP('v2', '#16a34a', 'writes BOTH'), APP('v3', '#7c3aed', 'reads/writes FullName only')],
+      sql: '// v3: only FullName. EF mapping no longer includes Name\ncustomer.FullName = dto.FullName;\n// v2 still works (reads FullName, writes both)\n// v1 would NOT see new names → no rollback past v2', compat: [['v1', 0], ['v2', 1], ['v3', 1]],
+      note: '<b>Step 4: Switch.</b> v3 stops touching <code>Name</code>. v2 and v3 are compatible. Rollback target is now v2, not v1.' },
+    { cols: [C('Id', 'int PK'), C('Name', 'dropped', 'dropped'), C('Email', 'nvarchar(200)'), C('FullName', 'nvarchar(200) NOT NULL', 'new')], apps: [APP('v3', '#7c3aed', 'FullName only')],
+      sql: '-- Release N+2 (after the rollback window): CONTRACT\nALTER TABLE dbo.Customers DROP COLUMN Name;\nALTER TABLE dbo.Customers ALTER COLUMN FullName nvarchar(200) NOT NULL;', compat: [['v1', 0], ['v2', 0], ['v3', 1]],
+      note: '<b>Step 5: Contract.</b> Only once v2 can never come back, drop the old column and tighten constraints. That took three releases, with <b>zero downtime and a safe rollback at every step</b>.' },
+  ];
+  const BAD = [
+    { cols: [C('Id', 'int PK'), C('Name', 'nvarchar(200) NOT NULL'), C('Email', 'nvarchar(200)')], apps: [APP('v1', '#2563eb', 'reads/writes Name')],
+      sql: '-- Starting point', compat: [['v1', 1]], note: '<b>Step 0.</b> Same starting point.' },
+    { cols: [C('Id', 'int PK'), C('FullName', 'nvarchar(200) NOT NULL (renamed)', 'new'), C('Email', 'nvarchar(200)')], apps: [APP('v1 ×6', '#ea580c', 'SELECT Name … 💥')],
+      sql: "-- Migration runs, then the app deploy starts\nEXEC sp_rename 'dbo.Customers.Name', 'FullName', 'COLUMN';", compat: [['v1', 0]],
+      note: '<b>Migration runs first.</b> Every running v1 pod now fails: <code>Invalid column name \'Name\'</code>. <b>Outage starts.</b>' },
+    { cols: [C('Id', 'int PK'), C('FullName', 'nvarchar(200) NOT NULL', 'new'), C('Email', 'nvarchar(200)')], apps: [APP('v1 ×3', '#ea580c', 'errors 💥'), APP('v2 ×3', '#16a34a', 'uses FullName')],
+      sql: '-- Rolling update in progress…\n-- half the pods are still v1 → 50% of requests fail', compat: [['v1', 0], ['v2', 1]],
+      note: '<b>Mid-rollout.</b> v1 pods keep failing until they\'re all replaced. Users see errors for minutes.' },
+    { cols: [C('Id', 'int PK'), C('FullName', 'nvarchar(200) NOT NULL', 'new'), C('Email', 'nvarchar(200)')], apps: [APP('v2', '#ea580c', 'bug found! 🐞')],
+      sql: '-- v2 has an unrelated bug → roll back to v1?\n-- v1 expects Name → crashes on startup\n-- Rollback impossible without another schema change', compat: [['v1', 0], ['v2', 1]],
+      note: '<b>The trap.</b> You find a bug in v2 and want to roll back, but v1 can\'t run on the new schema. You\'re forced to <b>fix forward under pressure</b>. That\'s why schema changes must be backward-compatible.' },
+  ];
+  let em = 'good', ei = 0;
+  function renderEC() {
+    const S = em === 'good' ? GOOD : BAD, s = S[ei];
+    $('e-cols').innerHTML = s.cols.map(c => '<div class="col ' + c.cls + '"><span>' + c.name + '</span><span class="muted">' + c.type + '</span></div>').join('');
+    $('e-apps').innerHTML = s.apps.map(a => '<span class="app" style="background:' + a.color + '">' + a.v + ': ' + a.desc + '</span>').join('');
+    $('e-compat').innerHTML = 'Works with this schema: ' + s.compat.map(([v, ok]) => '<span class="' + (ok ? 'okc' : 'badc') + '">' + v + (ok ? ' ✓' : ' ✗') + '</span>').join('');
+    $('e-sql').textContent = s.sql;
+    $('e-note').innerHTML = s.note;
+    $('e-count').textContent = 'Step ' + ei + ' / ' + (S.length - 1);
+    $('e-prev').disabled = ei === 0; $('e-next').disabled = ei === S.length - 1;
+  }
+  $('e-next').onclick = () => { ei++; renderEC(); };
+  $('e-prev').onclick = () => { ei--; renderEC(); };
+  document.querySelectorAll('#e-tabs button').forEach(b => b.onclick = () => {
+    document.querySelectorAll('#e-tabs button').forEach(x => x.classList.toggle('on', x === b));
+    em = b.dataset.m; ei = 0; renderEC();
+  });
+  renderEC();
+})();
+</script>
+</body>
+</html>

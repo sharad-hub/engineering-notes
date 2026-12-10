@@ -1,0 +1,549 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kubernetes Networking &amp; Ingress</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #326ce5; --c-soft: #dbeafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #172554; } }
+  .chart { background: var(--bg); border: 1px solid var(--border); border-radius: 12px; padding: 6px; }
+  .chart svg { display: block; width: 100%; height: auto; }
+  .chart text { fill: var(--text); }
+  .net rect.box { fill: #326ce5; fill-opacity: .1; stroke: #326ce5; stroke-opacity: .45; transition: fill-opacity .25s; }
+  .net g.on rect.box { fill-opacity: .55; stroke-width: 2.5; }
+  .net g.on text { font-weight: 700; }
+  .net path.flow { fill: none; stroke: #dc2626; stroke-width: 3; stroke-dasharray: 8 5; opacity: 0; transition: opacity .25s; }
+  .net path.flow.on { opacity: 1; animation: dash 1s linear infinite; }
+  @keyframes dash { to { stroke-dashoffset: -26; } }
+  .sg-ctl { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  .hop { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
+  .hop > div { border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; background: var(--card); font-size: .88rem; }
+  .hop h4 { margin: 0 0 4px; font-size: .8rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  .dnsq { font: 12.5px/1.6 Consolas, monospace; border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; background: var(--card); }
+  .dnsq .nx { color: var(--bad); } .dnsq .ok { color: var(--ok); font-weight: 700; }
+  .ctl { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 16px; margin: 10px 0; font-size: .88rem; }
+  .ctl label { display: flex; flex-direction: column; gap: 3px; }
+  .pols { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 6px; margin: 10px 0; }
+  .pols label { display: flex; gap: 8px; align-items: flex-start; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; background: var(--card); font-size: .86rem; cursor: pointer; }
+  .pols label small { display: block; color: var(--muted); font-size: .76rem; }
+  .np td { font-size: .84rem; }
+  .np tr.bad td { background: var(--bad-soft); } .np tr.open td { background: var(--warn-soft); }
+  .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  @media (max-width: 860px) { .hop { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#326ce5">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Kubernetes &amp; Docker topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🌐 Kubernetes networking &amp; ingress</h1>
+    <p>Part 4 of the Kubernetes &amp; Docker series. The networking model, Services and kube-proxy, CNI choices on AKS and EKS, cluster DNS and the ndots trap, Ingress vs the Gateway API (and life after ingress-nginx), TLS with cert-manager, network policies, egress, and how to follow a packet when something breaks</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#model">1. The networking model</a>
+    <a href="#services">2. Services &amp; kube-proxy</a>
+    <a href="#paths">3. Packet path explorer ▶</a>
+    <a href="#cni">4. CNI on AKS &amp; EKS</a>
+    <a href="#dns">5. Cluster DNS &amp; ndots ▶</a>
+    <a href="#ingress">6. Ingress vs Gateway API</a>
+    <a href="#tls">7. TLS &amp; certificates</a>
+    <a href="#netpol">8. Network policy simulator ▶</a>
+    <a href="#egress">9. Egress &amp; private clusters</a>
+    <a href="#incidents">10. Real-world problems</a>
+    <a href="#qa">11. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="model">
+    <h2>1. The Kubernetes networking model</h2>
+    <p class="lead">Three rules every CNI must implement: <b>every pod gets its own IP</b>; <b>every pod can reach every other pod</b> without NAT; and <b>agents on a node can reach all pods on that node</b>. Everything else (Services, Ingress, policies) is built on top.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Layer</th><th>Object / component</th><th>Solves</th></tr>
+      <tr><td>Pod ↔ pod</td><td>CNI plugin (Azure CNI, VPC CNI, Cilium)</td><td>IP addressing and routing between nodes</td></tr>
+      <tr><td>Stable name + load balancing</td><td>Service + kube-proxy / eBPF + CoreDNS</td><td>Pods come and go; clients need one name and IP</td></tr>
+      <tr><td>Outside → in (L4)</td><td>Service <code>type: LoadBalancer</code></td><td>A cloud load balancer per Service (TCP/UDP)</td></tr>
+      <tr><td>Outside → in (L7)</td><td>Ingress / Gateway API + a controller</td><td>One entry point, host/path routing, TLS, canary splits</td></tr>
+      <tr><td>Who may talk to whom</td><td>NetworkPolicy (enforced by the CNI / policy engine)</td><td>Default is allow-all: zero isolation until you add policies</td></tr>
+      <tr><td>Inside → out</td><td>Egress: SNAT via node, NAT gateway, firewall</td><td>Reaching external APIs from a fixed IP, controlled</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="services">
+    <h2>2. Services &amp; kube-proxy</h2>
+    <div class="two">
+      <div class="tablewrap"><table>
+        <tr><th>Type</th><th>What you get</th><th>Use for</th></tr>
+        <tr><td><b>ClusterIP</b> (default)</td><td>Virtual IP reachable inside the cluster; DNS <code>orders-api.shop.svc.cluster.local</code></td><td>All internal service-to-service calls</td></tr>
+        <tr><td><b>Headless</b> (<code>clusterIP: None</code>)</td><td>DNS returns the pod IPs directly; no virtual IP</td><td>StatefulSets (<code>db-0.db</code>), client-side load balancing (gRPC)</td></tr>
+        <tr><td><b>NodePort</b></td><td>A port 30000–32767 on every node</td><td>Rarely directly; building block for LBs</td></tr>
+        <tr><td><b>LoadBalancer</b></td><td>A cloud L4 load balancer (Azure LB, AWS NLB) with a public or internal IP</td><td>Non-HTTP traffic; the entry point of the ingress controller itself</td></tr>
+        <tr><td><b>ExternalName</b></td><td>A DNS CNAME to an external name</td><td>Aliasing an external database during migrations</td></tr>
+      </table></div>
+      <div>
+        <ul>
+          <li>A Service's selector picks pods; the <b>EndpointSlice</b> lists the <i>Ready</i> pod IPs.</li>
+          <li><b>kube-proxy</b> on every node programs rules (iptables by default; nftables GA in 1.33; IPVS) that DNAT the ClusterIP to a random backend pod. Nothing listens on the ClusterIP: it only exists in those rules, which is why you can't ping it.</li>
+          <li><b>eBPF data planes</b> (Cilium: Azure CNI powered by Cilium, or Cilium on EKS) replace kube-proxy: faster at scale, better observability (Hubble), richer policies.</li>
+          <li>Load balancing is <b>per connection</b>, not per request. Long-lived HTTP/2 and gRPC connections pin a client to one pod: use client-side balancing with a headless Service or a mesh (see <a href="../05-microservices/service-communication.html">service communication</a>).</li>
+          <li><code>externalTrafficPolicy: Local</code> preserves the client source IP and avoids a second hop, but only nodes with a ready pod receive traffic, so distribution can be uneven.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="paths">
+    <h2>3. Packet path explorer ▶</h2>
+    <p class="lead">When "the network" is broken, walk the path hop by hop. Pick a flow and step through it; each hop shows what happens, what typically breaks, and the command that proves it.</p>
+    <div class="tabs" id="pp-flow">
+      <button class="on" data-f="in">User → app via ingress</button>
+      <button data-f="svc">Pod → Service → pod</button>
+      <button data-f="out">Pod → external API</button>
+      <button data-f="direct">Cloud LB → pod IP directly</button>
+    </div>
+    <div class="sg-ctl"><button class="btn sec" id="pp-prev">◀ Back</button><button class="btn" id="pp-next">Next hop ▶</button><b id="pp-title"></b></div>
+    <div class="chart">
+      <svg id="pp-svg" class="net" viewBox="0 0 740 330" role="img" aria-label="Network path through a Kubernetes cluster">
+        <g font-size="11" text-anchor="middle">
+          <rect x="190" y="70" width="540" height="250" rx="12" fill="none" stroke="#94a3b8" stroke-dasharray="5 4"/><text x="460" y="86" font-size="10" fill="#64748b">VNet / VPC · AKS or EKS cluster</text>
+          <rect x="205" y="100" width="245" height="200" rx="10" fill="none" stroke="#94a3b8"/><text x="327" y="115" font-size="10" fill="#64748b">node A</text>
+          <rect x="470" y="100" width="245" height="200" rx="10" fill="none" stroke="#94a3b8"/><text x="592" y="115" font-size="10" fill="#64748b">node B</text>
+          <g id="n-user"><rect class="box" x="10" y="20" width="110" height="40" rx="8"/><text x="65" y="44">User / browser</text></g>
+          <g id="n-pdns"><rect class="box" x="10" y="80" width="110" height="34" rx="8"/><text x="65" y="101">Public DNS</text></g>
+          <g id="n-lb"><rect class="box" x="10" y="150" width="140" height="46" rx="8"/><text x="80" y="170">Cloud load balancer</text><text x="80" y="185" font-size="9">Azure LB / NLB · AGC / ALB</text></g>
+          <g id="n-ext"><rect class="box" x="10" y="270" width="140" height="44" rx="8"/><text x="80" y="290">External API</text><text x="80" y="304" font-size="9">api.stripe.com</text></g>
+          <g id="n-nat"><rect class="box" x="10" y="215" width="140" height="40" rx="8"/><text x="80" y="232">NAT GW / Firewall</text><text x="80" y="246" font-size="9">SNAT · allowlist</text></g>
+          <g id="n-ingress"><rect class="box" x="220" y="130" width="110" height="44" rx="8"/><text x="275" y="149">Ingress / Gateway</text><text x="275" y="163" font-size="9">TLS · host/path</text></g>
+          <g id="n-proxyA"><rect class="box" x="345" y="130" width="95" height="44" rx="8"/><text x="392" y="149">kube-proxy</text><text x="392" y="163" font-size="9">or eBPF</text></g>
+          <g id="n-client"><rect class="box" x="220" y="200" width="110" height="40" rx="8"/><text x="275" y="224">web pod</text></g>
+          <g id="n-dns"><rect class="box" x="345" y="200" width="95" height="40" rx="8"/><text x="392" y="224">CoreDNS</text></g>
+          <g id="n-cni"><rect class="box" x="300" y="258" width="320" height="30" rx="8"/><text x="460" y="277">CNI routing (overlay or VPC-native IPs)</text></g>
+          <g id="n-proxyB"><rect class="box" x="485" y="130" width="95" height="44" rx="8"/><text x="532" y="149">kube-proxy</text><text x="532" y="163" font-size="9">or eBPF</text></g>
+          <g id="n-app"><rect class="box" x="600" y="130" width="105" height="44" rx="8"/><text x="652" y="149">orders-api pod</text><text x="652" y="163" font-size="9">:8080</text></g>
+          <g id="n-np"><rect class="box" x="600" y="200" width="105" height="40" rx="8"/><text x="652" y="217">NetworkPolicy</text><text x="652" y="231" font-size="9">enforced here</text></g>
+        </g>
+        <path class="flow" data-f="in"     d="M65,60 L65,80 M65,114 L80,150 M150,170 L220,152 M330,152 L345,152 M440,160 L460,272 M620,272 L652,240 M652,200 L652,174"/>
+        <path class="flow" data-f="svc"    d="M330,220 L345,220 M330,212 L392,174 M440,160 L460,272 M620,272 L652,240 M652,200 L652,174"/>
+        <path class="flow" data-f="out"    d="M330,220 L345,220 M275,240 L300,272 M300,280 L150,235 M80,255 L80,270"/>
+        <path class="flow" data-f="direct" d="M65,60 L65,80 M65,114 L80,150 M150,185 L300,270 M620,272 L652,240 M652,200 L652,174"/>
+      </svg>
+    </div>
+    <div class="hop">
+      <div><h4>What happens</h4><div id="pp-what"></div></div>
+      <div><h4>What breaks here · how to check</h4><div id="pp-break"></div></div>
+    </div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="cni">
+    <h2>4. CNI on AKS &amp; EKS</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Option</th><th>Pod IPs from</th><th>Pros</th><th>Watch out for</th></tr>
+      <tr><td><b>AKS: Azure CNI Overlay</b> (recommended default)</td><td>A private overlay CIDR, separate from the VNet</td><td>No VNet IP exhaustion; scales to large clusters; simple planning</td><td>Pods aren't directly addressable from outside the cluster (traffic is SNATed to node IPs when leaving)</td></tr>
+      <tr><td><b>AKS: Azure CNI (VNet / pod subnet)</b></td><td>VNet subnets (flat)</td><td>Pods directly routable from on-prem / peered VNets; App Gateway targets pod IPs</td><td>Subnet sizing: nodes × max pods IPs; "dynamic IP allocation" with a pod subnet helps</td></tr>
+      <tr><td><b>AKS: Azure CNI powered by Cilium</b></td><td>Overlay or VNet</td><td>eBPF data plane, high-performance policies, no kube-proxy, Hubble observability</td><td>The direction Microsoft is investing in; kubenet is being retired</td></tr>
+      <tr><td><b>EKS: Amazon VPC CNI</b> (default)</td><td>VPC subnets via ENIs on each node</td><td>VPC-native: security groups for pods, direct ALB/NLB IP targets</td><td><b>Max pods per node limited by ENIs × IPs</b> per instance type; subnet exhaustion. Fixes: prefix delegation (/28 per slot), custom networking with a secondary CIDR (100.64.0.0/10)</td></tr>
+      <tr><td><b>EKS: Cilium / Calico</b></td><td>Overlay or chaining with VPC CNI</td><td>Advanced policy (L7, FQDN), eBPF</td><td>You own the CNI lifecycle and support</td></tr>
+    </table></div>
+    <div class="callout warn"><b>IP planning is a day-0 decision that's very expensive to change later.</b> With VNet- or VPC-native pod IPs: 50 nodes × 30 pods = 1,500 IPs plus surge during upgrades and autoscaling. Running out shows up as pods stuck in <code>ContainerCreating</code> ("failed to assign an IP address"). Choose overlay (AKS) or prefix delegation / secondary CIDR (EKS) unless pods must be routable from outside.</div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="dns">
+    <h2>5. Cluster DNS &amp; the ndots trap ▶</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li>CoreDNS (a Deployment in <code>kube-system</code>) answers <code>&lt;service&gt;.&lt;namespace&gt;.svc.cluster.local</code> and forwards everything else upstream (Azure DNS 168.63.129.16, Route 53 Resolver).</li>
+          <li>Each pod's <code>/etc/resolv.conf</code> has <b>search domains</b> and <b><code>ndots:5</code></b>: any name with fewer than 5 dots is tried with each search suffix <i>first</i>.</li>
+          <li>So <code>api.stripe.com</code> (2 dots) produces a burst of failing lookups before the real one, for both A and AAAA records. At high request rates this overloads CoreDNS and adds latency.</li>
+          <li>Fixes: call external hosts with a <b>trailing dot</b> (<code>api.stripe.com.</code>), lower ndots via <code>dnsConfig</code>, connection pooling (fewer lookups: <code>SocketsHttpHandler.PooledConnectionLifetime</code>), and <b>NodeLocal DNSCache</b> (a per-node cache DaemonSet that also avoids the conntrack UDP race behind classic "5-second DNS delays").</li>
+        </ul>
+<pre class="yml">spec:
+  dnsConfig:
+    options:
+      - { name: ndots, value: "2" }   # internal short names still work: orders-api, orders-api.shop</pre>
+      </div>
+      <div>
+        <div class="ctl">
+          <label>Name the app looks up: <select id="dn-name">
+            <option value="orders-api">orders-api</option>
+            <option value="orders-api.shop">orders-api.shop</option>
+            <option value="payments.billing">payments.billing (other namespace)</option>
+            <option value="api.stripe.com">api.stripe.com</option>
+            <option value="api.stripe.com.">api.stripe.com. (trailing dot)</option>
+            <option value="myvault.vault.azure.net">myvault.vault.azure.net</option>
+          </select></label>
+          <label>ndots: <select id="dn-ndots"><option value="5">5 (default)</option><option value="2">2</option><option value="1">1</option></select></label>
+          <label>Cloud: <select id="dn-cloud"><option value="aks">AKS (node search domain)</option><option value="eks">EKS (us-east-1)</option></select></label>
+        </div>
+        <div class="dnsq" id="dn-out"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="ingress">
+    <h2>6. Ingress vs Gateway API</h2>
+    <div class="callout bad"><b>ingress-nginx is retired.</b> The Kubernetes community project <code>kubernetes/ingress-nginx</code> reached end of maintenance in March 2026: no more releases or security fixes. If you still run it, plan a migration: to a Gateway API implementation (Envoy Gateway, Istio, Cilium, NGINX Gateway Fabric, Traefik, kgateway), to Application Gateway for Containers on AKS, or to the AWS Load Balancer Controller on EKS. Vendor products with "NGINX" in the name (F5's NGINX Ingress Controller) and managed add-ons have their own support timelines, so check them. In an interview, knowing this is a strong signal that you're current.</div>
+    <div class="two">
+      <div>
+        <h3>Ingress (classic)</h3>
+<pre class="yml">apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  namespace: shop
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    # every controller has its own annotation dialect: not portable
+spec:
+  ingressClassName: alb            # or nginx, azure-application-gateway…
+  tls: [{ hosts: [shop.contoso.com], secretName: shop-tls }]
+  rules:
+    - host: shop.contoso.com
+      http:
+        paths:
+          - path: /api/orders
+            pathType: Prefix
+            backend: { service: { name: orders-api, port: { number: 80 } } }
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: web, port: { number: 80 } } }</pre>
+        <p class="sub">One resource mixes infrastructure (TLS, class) and app routing. Anything beyond host/path (header matching, traffic splitting, timeouts, rewrites) lives in controller-specific annotations.</p>
+      </div>
+      <div>
+        <h3>Gateway API (the successor, GA since v1.0)</h3>
+<pre class="yml">apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway                       # owned by the PLATFORM team
+metadata: { name: public, namespace: gateway-infra }
+spec:
+  gatewayClassName: azure-alb-external   # AGC; or eg (Envoy), istio, cilium…
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: "*.contoso.com"
+      tls: { mode: Terminate, certificateRefs: [{ name: wildcard-contoso }] }
+      allowedRoutes:
+        namespaces: { from: Selector, selector: { matchLabels: { gateway-access: "true" } } }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute                     # owned by the APP team, in its namespace
+metadata: { name: orders, namespace: shop }
+spec:
+  parentRefs: [{ name: public, namespace: gateway-infra }]
+  hostnames: ["shop.contoso.com"]
+  rules:
+    - matches: [{ path: { type: PathPrefix, value: /api/orders } }]
+      backendRefs:                  # weighted canary: built in, no annotations
+        - { name: orders-api, port: 80, weight: 90 }
+        - { name: orders-api-canary, port: 80, weight: 10 }</pre>
+      </div>
+    </div>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Ingress</th><th>Gateway API</th></tr>
+      <tr><td>Role separation</td><td>One object</td><td>GatewayClass (infra provider) → Gateway (platform team) → Routes (app teams), with cross-namespace permissions (ReferenceGrant)</td></tr>
+      <tr><td>Protocols</td><td>HTTP(S)</td><td>HTTPRoute, GRPCRoute, TLSRoute, TCP/UDP routes (some experimental)</td></tr>
+      <tr><td>Features</td><td>Host/path; the rest via annotations</td><td>Header/query matching, weighted splits, mirroring, redirects, rewrites, timeouts: portable spec</td></tr>
+      <tr><td>Mesh</td><td>No</td><td>Same API for east-west in meshes (GAMMA)</td></tr>
+      <tr><td>On AKS</td><td>AGIC (legacy), application routing add-on</td><td><b>Application Gateway for Containers</b>, Istio add-on, Cilium</td></tr>
+      <tr><td>On EKS</td><td>AWS Load Balancer Controller (ALB)</td><td>AWS Gateway API Controller (VPC Lattice), Envoy Gateway, Istio, Cilium behind an NLB</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="tls">
+    <h2>7. TLS &amp; certificates</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>cert-manager</b>: issues and renews certificates as Kubernetes Secrets, from Let's Encrypt (ACME HTTP-01 or DNS-01; DNS-01 with workload identity to Azure DNS / Route 53 for wildcards and private clusters), or an internal CA.</li>
+          <li><b>Cloud-managed</b>: Key Vault certificates with Application Gateway / AGC; ACM certificates on ALB/NLB (annotation or Gateway listener). The private key never enters the cluster.</li>
+          <li><b>Terminate where?</b> At the edge (Front Door / WAF / ALB) for public traffic; re-encrypt to the ingress when policy requires end-to-end TLS; <b>mTLS between services</b> via a mesh (Istio, Linkerd, Cilium) rather than hand-managed certificates.</li>
+          <li><b>Monitor expiry</b> anyway: alert at 21 days on <code>certmanager_certificate_expiration_timestamp_seconds</code>. Renewal fails silently when a DNS or HTTP challenge is blocked.</li>
+        </ul>
+      </div>
+<pre class="yml">apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata: { name: letsencrypt-prod }
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: platform-team@contoso.com
+    privateKeySecretRef: { name: le-prod-account }
+    solvers:
+      - dns01:
+          azureDNS:                         # workload identity: no client secret
+            subscriptionID: 00000000-0000-0000-0000-000000000000
+            resourceGroupName: rg-dns
+            hostedZoneName: contoso.com
+            environment: AzurePublicCloud
+            managedIdentity: { clientID: 11111111-2222-3333-4444-555555555555 }</pre>
+    </div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="netpol">
+    <h2>8. Network policy simulator ▶</h2>
+    <p class="lead">Kubernetes allows all traffic by default. Toggle policies in the <code>shop</code> namespace and see which of 11 required or forbidden connections work. Each "allow" toggle includes both the egress rule on the source and the ingress rule on the destination (both are needed once default-deny is on).</p>
+    <div class="tabs" id="np-pre">
+      <button class="on" data-p="none">No policies</button>
+      <button data-p="deny">Default deny only</button>
+      <button data-p="nodns">Deny + app rules, forgot DNS</button>
+      <button data-p="full">Complete</button>
+    </div>
+    <div class="pols" id="np-pols"></div>
+    <div class="kpis" id="np-kpis"></div>
+    <div class="tablewrap"><table class="np" id="np-table"></table></div>
+    <div class="callout info" id="np-story"></div>
+<pre class="yml">apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: default-deny, namespace: shop }
+spec:
+  podSelector: {}                      # every pod in the namespace
+  policyTypes: [Ingress, Egress]       # no rules → nothing allowed
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: allow-dns, namespace: shop }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }    # same list item → AND
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: orders-api-ingress, namespace: shop }
+spec:
+  podSelector: { matchLabels: { app: orders-api } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: ingress } }
+        - podSelector: { matchLabels: { app: web } }             # separate items → OR
+      ports: [{ protocol: TCP, port: 8080 }]</pre>
+    <div class="callout warn"><b>Classic gotchas:</b> policies are additive allow-lists (there's no "deny" rule in the core API); a policy with an empty <code>podSelector</code> selects every pod in its namespace; <code>namespaceSelector</code> and <code>podSelector</code> in the same list item mean AND, in separate items mean OR; forgetting DNS egress breaks everything that uses Service names; and policies only work if the CNI enforces them (on AKS choose a policy engine at creation: Cilium or Calico; on EKS enable VPC CNI network policy). Cilium adds FQDN-based egress (<code>toFQDNs: api.stripe.com</code>) and L7 rules.</div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="egress">
+    <h2>9. Egress &amp; private clusters</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Concern</th><th>AKS</th><th>EKS</th></tr>
+      <tr><td>Outbound path</td><td><code>outboundType</code>: loadBalancer (default), <b>managedNATGateway</b> / userAssignedNATGateway, or <b>userDefinedRouting</b> through Azure Firewall</td><td>NAT gateway per AZ in public subnets; or a central egress VPC with a firewall (Network Firewall)</td></tr>
+      <tr><td>Fixed outbound IP for partner allow-lists</td><td>NAT gateway public IP(s) / firewall IP</td><td>NAT gateway Elastic IPs</td></tr>
+      <tr><td>SNAT port exhaustion</td><td>Many short connections to one destination from the LB's limited SNAT ports: timeouts. Use a NAT gateway (64k ports per IP), connection pooling</td><td>NAT gateway limits per destination; reuse connections</td></tr>
+      <tr><td>Private API server</td><td>Private cluster (private endpoint) or API Server VNet Integration; access via jump host / Bastion / self-hosted agents</td><td>Private endpoint access; CI runners inside the VPC</td></tr>
+      <tr><td>Reaching PaaS privately</td><td>Private endpoints + private DNS zones linked to the VNet</td><td>VPC endpoints (interface / gateway)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="incidents">
+    <h2>10. Real-world problems</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>Intermittent 5 s delays on outbound calls</td><td>ndots:5 search-domain lookups (A + AAAA) plus the conntrack UDP race on DNS</td><td>NodeLocal DNSCache; trailing dots / lower ndots; reuse connections</td></tr>
+      <tr><td>New pods stuck in ContainerCreating during scale-out</td><td>Subnet out of IPs (Azure CNI flat / VPC CNI)</td><td>Overlay CNI or prefix delegation / secondary CIDR; bigger subnets</td></tr>
+      <tr><td>After enabling default-deny, every service returns 500</td><td>No DNS egress rule: Service names can't resolve</td><td>allow-dns policy first; roll out policies in audit mode (Cilium) or per namespace</td></tr>
+      <tr><td>One gRPC backend pod at 100% CPU, others idle</td><td>HTTP/2 connections pinned by L4 load balancing</td><td>Headless Service + client-side balancing, or a mesh / L7 proxy</td></tr>
+      <tr><td>Partner API calls time out under load from AKS</td><td>SNAT port exhaustion on the default load balancer outbound</td><td>NAT gateway; <code>IHttpClientFactory</code> connection pooling</td></tr>
+      <tr><td>Public site down: certificate expired</td><td>cert-manager DNS-01 challenge failing for 60 days after a DNS zone moved; nobody alerted</td><td>Alerts on certificate expiry and on failed CertificateRequests</td></tr>
+      <tr><td>Wrong client IP in logs (all from 10.x)</td><td>SNAT through nodes with <code>externalTrafficPolicy: Cluster</code></td><td><code>Local</code> policy, or read <code>X-Forwarded-For</code> via trusted ForwardedHeaders</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="qa">
+    <h2>11. Interview Q&amp;A</h2>
+    <details><summary>How does a request from the internet reach a pod?</summary>Public DNS resolves to the cloud load balancer's IP; the load balancer forwards to the ingress or gateway controller (through a NodePort on the nodes, or directly to pod IPs with VPC- or VNet-native networking). The controller terminates TLS, matches host and path, and picks a backend pod from the Service's EndpointSlices; the packet is routed to that pod's node by the CNI, NetworkPolicy is enforced, and the container receives it on its port. The reply follows the same connection back.</details>
+    <details><summary>What is a Service, and how does kube-proxy implement it?</summary>A stable virtual IP and DNS name for a set of pods chosen by a label selector. The EndpointSlice controller tracks the Ready pod IPs; kube-proxy on each node programs iptables / nftables / IPVS rules that DNAT connections to the ClusterIP to one of those pods (eBPF data planes like Cilium do the same without kube-proxy). Balancing is per connection, so long-lived HTTP/2 or gRPC connections need client-side or L7 balancing.</details>
+    <details><summary>Ingress vs Gateway API?</summary>Ingress is a single resource for HTTP host/path routing and TLS, with anything advanced expressed through controller-specific annotations. The Gateway API splits responsibilities (GatewayClass, Gateway, Routes), supports more protocols, and standardises header matching, traffic splitting, mirroring, rewrites and timeouts, with cross-namespace delegation. It's the strategic direction, especially since the community ingress-nginx controller was retired in March 2026.</details>
+    <details><summary>How do network policies work?</summary>They're namespace-scoped allow-lists enforced by the CNI. A pod is isolated for ingress or egress once any policy of that type selects it; then only traffic matching some policy's rules is allowed. Start with default-deny per namespace, allow DNS egress, then allow specific flows by pod and namespace labels and ports. Remember both directions, the AND/OR selector semantics, and that the CNI must support enforcement.</details>
+    <details><summary>Pods can't resolve external names, or DNS is slow. What do you check?</summary>CoreDNS pod health, logs and CPU; whether a NetworkPolicy blocks egress to kube-dns on 53 (UDP and TCP); the pod's resolv.conf (ndots and search domains causing extra lookups); upstream resolver reachability (custom DNS servers on the VNet/VPC, private DNS zones); conntrack drops. Fixes include NodeLocal DNSCache, scaling CoreDNS, trailing dots or lower ndots, and connection reuse.</details>
+    <details><summary>Azure CNI Overlay vs flat Azure CNI vs VPC CNI?</summary>Overlay gives pods IPs from a private CIDR separate from the VNet, avoiding IP exhaustion: the recommended default on AKS. Flat Azure CNI and AWS VPC CNI give pods real VNet/VPC IPs, so they're directly routable (useful for on-prem access and load balancers targeting pods) but consume subnet IPs quickly and, on EKS, cap pods per node by ENI limits (mitigated with prefix delegation or a secondary CIDR).</details>
+    <details><summary>How do you give a cluster a fixed outbound IP for a partner's allow-list?</summary>Route egress through a NAT gateway (AKS outboundType managedNATGateway or userAssignedNATGateway; on EKS, NAT gateways with Elastic IPs) or through a firewall with a known public IP. This also avoids SNAT port exhaustion compared to load-balancer outbound rules. For per-workload IPs, use a dedicated node pool / subnet with its own NAT, or an egress gateway (Istio, Cilium).</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= Packet path explorer ================= */
+  const PATHS = {
+    in: [
+      ['Public DNS', ['n-user', 'n-pdns'], '<code>shop.contoso.com</code> resolves (Azure DNS / Route 53, often via Front Door or CloudFront) to the public IP of the cloud load balancer in front of the ingress controller.', 'Stale or wrong record after a migration; TTL caching. <code>dig shop.contoso.com</code>, <code>nslookup</code> from several networks.'],
+      ['Cloud load balancer', ['n-lb'], 'An L4 load balancer (Service <code>type: LoadBalancer</code>) or an L7 one (App Gateway / AGC, ALB) receives the connection and picks a healthy backend: a node port, or the ingress pods\' IPs.', 'Health probes failing on all backends; NSG / security group blocking; <code>externalTrafficPolicy: Local</code> with no ingress pod on some nodes. Check the LB\'s backend health in the portal / console; <code>kubectl get svc -n ingress -o wide</code>.'],
+      ['Ingress / Gateway controller', ['n-ingress'], 'TLS is terminated (certificate from a Secret or Key Vault / ACM), the host and path are matched against Ingress / HTTPRoute rules, and a backend pod is chosen <b>directly from the EndpointSlice</b> (controllers usually bypass the ClusterIP).', '404 from wrong host/path rules or ingressClassName; 502 when no ready endpoints or the upstream closes connections; 503 rate limits; certificate errors. <code>kubectl describe ingress/httproute</code>, controller logs, <code>kubectl get endpointslices -l kubernetes.io/service-name=orders-api</code>.'],
+      ['Node routing', ['n-proxyA'], 'Traffic to a pod on another node leaves node A. With an L7 controller it goes straight to the pod IP; with a ClusterIP hop, kube-proxy / eBPF on node A performs the DNAT.', 'Stale iptables rules after kube-proxy problems; Cilium agent unhealthy. <code>kubectl -n kube-system get pods -l k8s-app=kube-proxy</code> / <code>cilium status</code>.'],
+      ['CNI', ['n-cni'], 'The CNI routes the packet to node B: encapsulated in an overlay, or natively through the VNet / VPC route tables.', 'Route table / UDR breaking pod CIDR routes; MTU mismatches (large responses hang); subnet or ENI IP exhaustion. Check node-to-node pod connectivity with a debug pod (<code>kubectl run -it netshoot --image=nicolaka/netshoot</code>).'],
+      ['NetworkPolicy', ['n-np'], 'The policy engine on node B checks ingress rules for the destination pod: is traffic from the ingress namespace on port 8080 allowed?', 'Default-deny without an allow from the ingress namespace; label typo. <code>kubectl get netpol -n shop</code>; Hubble / flow logs show dropped flows with the policy verdict.'],
+      ['The pod', ['n-app'], 'The container receives the request on <code>:8080</code>. Its reply returns over the same connection; conntrack reverses any NAT.', 'App listening on 127.0.0.1 instead of 0.0.0.0, or on a different port than the Service <code>targetPort</code>; readiness failing so it isn\'t an endpoint. <code>kubectl port-forward pod/x 8080</code>, <code>kubectl logs</code>.']
+    ],
+    svc: [
+      ['DNS lookup', ['n-client', 'n-dns'], 'The web pod calls <code>http://orders-api.shop</code>. The resolver uses the search domains and CoreDNS returns the Service\'s ClusterIP (e.g. 10.0.142.17).', 'NXDOMAIN: wrong namespace / name; timeouts: CoreDNS overloaded or DNS egress blocked by a policy. <code>kubectl exec web -- nslookup orders-api.shop</code>; CoreDNS logs.'],
+      ['ClusterIP → pod IP', ['n-client', 'n-proxyA'], 'The connection to 10.0.142.17:80 is intercepted by kube-proxy / eBPF on node A and DNATed to a random Ready pod, e.g. 10.244.3.21:8080.', 'Service selector doesn\'t match pod labels (no endpoints → connection refused); <code>targetPort</code> wrong; port name mismatch. <code>kubectl get endpointslices</code>, <code>kubectl describe svc</code>.'],
+      ['Across nodes', ['n-cni'], 'Packet routed to node B by the CNI.', 'Same as the ingress flow: routes, MTU, IP exhaustion, CNI agent health.'],
+      ['NetworkPolicy', ['n-np'], 'Ingress policy on orders-api must allow <code>app=web</code> on 8080 (and web\'s egress policy must allow it too, if web is isolated for egress).', 'Only one direction allowed. Use flow logs to see the drop.'],
+      ['Destination pod', ['n-app'], 'Request handled. Note: the connection stays pinned to this pod; with HTTP/2 / gRPC all requests on it go here.', 'Uneven load with long-lived connections; client keeps connections to terminated pods (set <code>PooledConnectionLifetime</code>).']
+    ],
+    out: [
+      ['DNS for an external name', ['n-client', 'n-dns'], 'The pod resolves <code>api.stripe.com</code>. With ndots:5 it first tries <code>api.stripe.com.shop.svc.cluster.local</code> etc. (see section 5), then CoreDNS forwards upstream.', 'Slow or failing lookups; private DNS zones not linked to the VNet for PaaS private endpoints. <code>kubectl exec -- cat /etc/resolv.conf</code>.'],
+      ['Leaves the node', ['n-client', 'n-cni'], 'Egress NetworkPolicy is checked, then the packet\'s source pod IP is SNATed to the node IP (overlay) or kept (VPC-native, until the NAT).', 'Egress policy blocks 443 to the internet; Cilium FQDN policy missing the name.'],
+      ['NAT gateway / firewall', ['n-nat'], 'The packet goes through the outbound path: NAT gateway (fixed public IP), Azure Firewall / AWS Network Firewall (FQDN allow-list), or load balancer outbound rules.', 'SNAT port exhaustion (timeouts under load); firewall denies the FQDN; partner allow-list doesn\'t include the NAT IP. Check NAT gateway SNAT metrics; firewall logs.'],
+      ['External API', ['n-ext'], 'The partner API receives the request from your egress IP and replies on the same connection.', 'Partner rate limits (429s) shared by all pods (see <a href="../05-microservices/rate-limiting-multitenancy.html">rate limiting</a>); TLS inspection breaking certificate validation.']
+    ],
+    direct: [
+      ['Public DNS', ['n-user', 'n-pdns'], 'Resolves to Application Gateway for Containers or an ALB / NLB in IP-target mode.', 'As before.'],
+      ['Load balancer → pod IP', ['n-lb', 'n-cni'], 'The load balancer\'s controller registers <b>pod IPs</b> as targets and sends traffic straight to them: no NodePort, no kube-proxy hop, real client IPs, better balancing.', 'Requires VNet/VPC-routable pod IPs (or the LB integrated with the overlay). Target registration lags pod changes: use readiness gates and a preStop sleep (<a href="pod-lifecycle.html">part 3</a>).'],
+      ['NetworkPolicy', ['n-np'], 'Traffic now comes from the load balancer\'s subnet, not the ingress namespace: policies must allow that CIDR.', 'Policies written for an in-cluster ingress namespace silently block the new path.'],
+      ['The pod', ['n-app'], 'Handled by the container.', 'Health checks from the LB hitting the wrong path or port → all targets unhealthy.']
+    ]
+  };
+  let flow = 'in', hop = 0;
+  function drawPath() {
+    const steps = PATHS[flow], [t, on, what, brk] = steps[hop];
+    document.querySelectorAll('#pp-svg g[id]').forEach(g => g.classList.toggle('on', on.includes(g.id)));
+    document.querySelectorAll('#pp-svg path.flow').forEach(p => p.classList.toggle('on', p.dataset.f === flow));
+    $('pp-title').textContent = 'Hop ' + (hop + 1) + ' / ' + steps.length + ': ' + t;
+    $('pp-what').innerHTML = what; $('pp-break').innerHTML = brk;
+    $('pp-prev').disabled = hop === 0; $('pp-next').disabled = hop === steps.length - 1;
+  }
+  document.querySelectorAll('#pp-flow button').forEach(b => b.onclick = () => {
+    flow = b.dataset.f; hop = 0; document.querySelectorAll('#pp-flow button').forEach(x => x.classList.toggle('on', x === b)); drawPath();
+  });
+  $('pp-prev').onclick = () => { if (hop > 0) { hop--; drawPath(); } };
+  $('pp-next').onclick = () => { if (hop < PATHS[flow].length - 1) { hop++; drawPath(); } };
+  drawPath();
+
+  /* ================= DNS ndots calculator ================= */
+  const CLUSTER_SVCS = ['orders-api.shop.svc.cluster.local', 'payments.billing.svc.cluster.local'];
+  const EXTERNAL = ['api.stripe.com', 'myvault.vault.azure.net'];
+  function dnsQueries(name, ndots, cloud) {
+    const search = ['shop.svc.cluster.local', 'svc.cluster.local', 'cluster.local', cloud === 'aks' ? 'xyz123.bx.internal.cloudapp.net' : 'ec2.internal'];
+    const exists = fq => CLUSTER_SVCS.includes(fq) || EXTERNAL.includes(fq);
+    const out = [];
+    if (name.endsWith('.')) { const fq = name.slice(0, -1); out.push([fq, exists(fq)]); return out; }
+    const dots = (name.match(/\./g) || []).length;
+    const cands = dots >= ndots ? [name, ...search.map(s => name + '.' + s)] : [...search.map(s => name + '.' + s), name];
+    for (const c of cands) { const ok = exists(c); out.push([c, ok]); if (ok) break; }
+    return out;
+  }
+  function renderDns() {
+    const name = $('dn-name').value, ndots = +$('dn-ndots').value, q = dnsQueries(name, ndots, $('dn-cloud').value);
+    const total = q.length * 2;
+    $('dn-out').innerHTML = q.map(([n, ok], i) => (i + 1) + '. ' + n + '  <span class="' + (ok ? 'ok' : 'nx') + '">' + (ok ? 'FOUND' : 'NXDOMAIN') + '</span>').join('<br>') +
+      '<br><br><b>' + total + ' DNS queries</b> (A + AAAA for each) for one lookup' + (total > 4 ? ': ' + (total - 2) + ' wasted. At 500 new connections/s that\'s ' + ((total - 2) * 500).toLocaleString() + ' extra queries/s on CoreDNS.' : '.');
+    return q;
+  }
+  ['dn-name', 'dn-ndots', 'dn-cloud'].forEach(id => $(id).onchange = renderDns);
+  renderDns();
+
+  /* ================= Network policy simulator ================= */
+  const SHOP = ['web', 'orders-api', 'payments', 'redis'];
+  const POL = [
+    { id: 'deny', label: 'default-deny (Ingress + Egress)', note: 'podSelector: {} in shop: isolates every pod both ways', sel: SHOP, types: ['in', 'out'], rules: [] },
+    { id: 'dns', label: 'allow-dns', note: 'all shop pods → kube-dns :53 (UDP+TCP)', sel: SHOP, types: ['out'], rules: [{ dir: 'out', from: SHOP, to: ['coredns'], port: 53 }] },
+    { id: 'ing', label: 'allow from ingress namespace', note: 'ingress controller → web, orders-api :8080', sel: ['web', 'orders-api'], types: ['in'], rules: [{ dir: 'in', from: ['gateway'], to: ['web', 'orders-api'], port: 8080 }] },
+    { id: 'web', label: 'web → orders-api', note: 'egress on web + ingress on orders-api :8080', sel: ['web', 'orders-api'], types: ['in', 'out'], rules: [{ dir: 'out', from: ['web'], to: ['orders-api'], port: 8080 }, { dir: 'in', from: ['web'], to: ['orders-api'], port: 8080 }] },
+    { id: 'pay', label: 'orders-api → payments', note: 'egress + ingress :8080', sel: ['orders-api', 'payments'], types: ['in', 'out'], rules: [{ dir: 'out', from: ['orders-api'], to: ['payments'], port: 8080 }, { dir: 'in', from: ['orders-api'], to: ['payments'], port: 8080 }] },
+    { id: 'redis', label: 'orders-api → redis', note: 'egress + ingress :6379', sel: ['orders-api', 'redis'], types: ['in', 'out'], rules: [{ dir: 'out', from: ['orders-api'], to: ['redis'], port: 6379 }, { dir: 'in', from: ['orders-api'], to: ['redis'], port: 6379 }] },
+    { id: 'stripe', label: 'payments → internet :443', note: 'ipBlock 0.0.0.0/0 except private ranges (or Cilium toFQDNs)', sel: ['payments'], types: ['out'], rules: [{ dir: 'out', from: ['payments'], to: ['internet'], port: 443 }] },
+    { id: 'prom', label: 'allow Prometheus scrape', note: 'monitoring/prometheus → shop pods :9090', sel: SHOP, types: ['in'], rules: [{ dir: 'in', from: ['prometheus'], to: SHOP, port: 9090 }] }
+  ];
+  const CONNS = [
+    ['gateway', 'web', 8080, true, 'Ingress controller → web'],
+    ['gateway', 'orders-api', 8080, true, 'Ingress controller → orders-api'],
+    ['web', 'orders-api', 8080, true, 'web → orders-api'],
+    ['orders-api', 'payments', 8080, true, 'orders-api → payments'],
+    ['orders-api', 'redis', 6379, true, 'orders-api → redis'],
+    ['web', 'redis', 6379, false, 'web → redis (should be blocked)'],
+    ['payments', 'internet', 443, true, 'payments → api.stripe.com'],
+    ['orders-api', 'internet', 443, false, 'orders-api → internet (should be blocked)'],
+    ['web', 'coredns', 53, true, 'web → CoreDNS'],
+    ['prometheus', 'orders-api', 9090, true, 'Prometheus → orders-api /metrics'],
+    ['redis', 'orders-api', 8080, false, 'redis → orders-api (should be blocked)']
+  ];
+  const PRE = { none: [], deny: ['deny'], nodns: ['deny', 'ing', 'web', 'pay', 'redis', 'stripe', 'prom'], full: ['deny', 'dns', 'ing', 'web', 'pay', 'redis', 'stripe', 'prom'] };
+  function evaluate(on) {
+    const pols = POL.filter(p => on.includes(p.id));
+    const isolated = (pod, dir) => pols.some(p => p.sel.includes(pod) && p.types.includes(dir));
+    const allowed = (dir, from, to, port) => pols.some(p => p.rules.some(r => r.dir === dir && r.from.includes(from) && r.to.includes(to) && r.port === port));
+    const check = (from, to, port) => {
+      const eg = !isolated(from, 'out') || allowed('out', from, to, port);
+      const ig = !SHOP.includes(to) || !isolated(to, 'in') || allowed('in', from, to, port);
+      return { eg, ig };
+    };
+    return CONNS.map(([from, to, port, want, label]) => {
+      let { eg, ig } = check(from, to, port), why;
+      let ok = eg && ig;
+      if (!eg) why = 'egress from ' + from + ' not allowed';
+      else if (!ig) why = 'ingress to ' + to + ' not allowed';
+      // calls by Service / DNS name need DNS first
+      const usesDns = SHOP.includes(from) && to !== 'coredns';
+      if (ok && usesDns) {
+        const d = check(from, 'coredns', 53);
+        if (!(d.eg && d.ig)) { ok = false; why = 'DNS lookup times out (no egress to kube-dns :53)'; }
+      }
+      if (ok) why = pols.length ? (isolated(from, 'out') || (SHOP.includes(to) && isolated(to, 'in')) ? 'allowed by policy' : 'allowed: pods not selected by any policy') : 'allowed: no policies (Kubernetes default)';
+      return { label, want, ok, why, status: ok === want ? 'good' : want ? 'bad' : 'open' };
+    });
+  }
+  const STORY = {
+    none: 'No policies: everything can talk to everything. The three connections that should be blocked are open: a compromised web pod can read Redis, and any pod can exfiltrate data to the internet.',
+    deny: 'Default deny with nothing else: isolation is perfect and the application is completely broken, including DNS. Always ship allow-dns together with default-deny.',
+    nodns: 'All the application rules are present, but DNS egress is missing, so every call by Service name fails at the lookup, even though the connection itself would be allowed. Only callers from outside the namespace (ingress, Prometheus) still work. This is the most common way a network-policy rollout causes an outage.',
+    full: 'Default deny + DNS + explicit flows: every required connection works, and everything else is blocked. This is a least-privilege network.'
+  };
+  let story = 'none';
+  function renderPols(on) {
+    $('np-pols').innerHTML = POL.map(p => '<label><input type="checkbox" data-id="' + p.id + '"' + (on.includes(p.id) ? ' checked' : '') + '><span><b>' + p.label + '</b><small>' + p.note + '</small></span></label>').join('');
+    document.querySelectorAll('#np-pols input').forEach(i => i.onchange = () => { story = null; document.querySelectorAll('#np-pre button').forEach(b => b.classList.remove('on')); renderNp(); });
+  }
+  const current = () => Array.from(document.querySelectorAll('#np-pols input')).filter(i => i.checked).map(i => i.dataset.id);
+  function renderNp(onArg) {
+    const on = onArg || current(), res = evaluate(on);
+    $('np-table').innerHTML = '<tr><th>Connection</th><th>Should be</th><th>Result</th><th>Why</th></tr>' + res.map(r =>
+      '<tr class="' + (r.status === 'good' ? '' : r.status) + '"><td>' + r.label + '</td><td>' + (r.want ? 'allowed' : 'blocked') + '</td><td>' + (r.ok ? '✅ connects' : '⛔ blocked') + (r.status === 'bad' ? ' ❌' : r.status === 'open' ? ' ⚠️' : '') + '</td><td>' + r.why + '</td></tr>').join('');
+    const broken = res.filter(r => r.status === 'bad').length, open = res.filter(r => r.status === 'open').length;
+    $('np-kpis').innerHTML = [['Correct', (res.length - broken - open) + ' / ' + res.length, broken + open ? 'meh' : 'good'], ['Broken (should work)', broken, broken ? 'bad' : 'good'], ['Open (should be blocked)', open, open ? 'meh' : 'good']]
+      .map(([l, v, c]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+    $('np-story').innerHTML = story ? STORY[story] : (broken ? 'Some required connections are blocked. Check both directions and DNS.' : open ? 'Everything works, but some connections that should be blocked are still open.' : 'All connections behave as intended.');
+    return res;
+  }
+  function presetNp(p) {
+    story = p; renderPols(PRE[p]);
+    document.querySelectorAll('#np-pre button').forEach(b => b.classList.toggle('on', b.dataset.p === p));
+    return renderNp(PRE[p]);
+  }
+  document.querySelectorAll('#np-pre button').forEach(b => b.onclick = () => presetNp(b.dataset.p));
+  presetNp('none');
+
+  window.__netSim = { evaluate, dnsQueries, PRE, PATHS };
+})();
+</script>
+</body>
+</html>

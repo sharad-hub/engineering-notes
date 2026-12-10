@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Design Typeahead / Autocomplete</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #b45309; --c-soft: #fef3c7; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #451a03; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select, .form input[type=text] { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .chart { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .path { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; font-size: .84rem; }
+  .path span { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); text-align: center; }
+  .path span small { display: block; color: var(--muted); font-size: .72rem; }
+  .path i { color: var(--muted); font-style: normal; }
+  .sugg { border: 1px solid var(--border); border-radius: 10px; background: var(--card); max-width: 420px; overflow: hidden; }
+  .sugg div { padding: 6px 10px; border-bottom: 1px solid var(--border); font-size: .9rem; display: flex; justify-content: space-between; }
+  .sugg div:last-child { border-bottom: 0; }
+  .sugg b { color: var(--c); }
+  .sugg small { color: var(--muted); font-family: Consolas, monospace; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#b45309">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>⌨️ Design typeahead / autocomplete</h1>
+    <p>Part 21 of the System Design series. Search-box suggestions in under 100 ms for billions of keystrokes a day: tries with precomputed top-k, the offline aggregation pipeline that ranks queries, serving and sharding, client-side debouncing and caching, freshness for trending queries, personalisation and filtering. With a trie playground and a keystroke-to-QPS calculator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#req">1. Requirements &amp; estimates</a>
+    <a href="#arch">2. Architecture</a>
+    <a href="#trie">3. Tries and top-k ▶</a>
+    <a href="#data">4. Building the data offline</a>
+    <a href="#serve">5. Serving and sharding</a>
+    <a href="#client">6. Client tricks and load ▶</a>
+    <a href="#fresh">7. Trending, personal, safe</a>
+    <a href="#alt">8. Alternatives to a custom trie</a>
+    <a href="#clouds">9. Azure &amp; AWS reference</a>
+    <a href="#incidents">10. Real-world incidents</a>
+    <a href="#qa">11. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="req">
+    <h2>1. Requirements &amp; estimates</h2>
+    <div class="two">
+      <div>
+        <h3>Functional</h3>
+        <ul>
+          <li>As the user types, show the top 5–10 completions for the prefix, ranked by popularity (and maybe personal history, location, freshness).</li>
+          <li>Tolerate small typos; support many languages.</li>
+          <li>Never suggest offensive, illegal or dangerous completions.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Non-functional</h3>
+        <ul>
+          <li><b>Latency</b>: results must appear before the next keystroke: &lt; 100 ms end to end, so server time is ~10–20 ms.</li>
+          <li><b>Load</b>: 5B searches/day × ~6 requests per search (one per keystroke) ≈ 350k QPS average, ~1M QPS peak, before client optimisations.</li>
+          <li>Suggestions may be slightly stale (minutes to hours) except for breaking news.</li>
+          <li>Highly available; degrade by showing nothing, never by blocking search.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="arch">
+    <h2>2. Architecture</h2>
+    <div class="path">
+      <span>Browser / app<small>debounce, local cache</small></span><i>→</i>
+      <span>CDN / edge cache<small>popular short prefixes</small></span><i>→</i>
+      <span>Suggest service<small>in-memory trie shards</small></span><i>→</i>
+      <span>Blender<small>+ personal, trending, filter</small></span>
+    </div>
+    <div class="path">
+      <span>Search logs</span><i>→ stream →</i>
+      <span>Aggregation<small>counts per query, time-decayed</small></span><i>→</i>
+      <span>Trie builder<small>top-k per node, filtered</small></span><i>→ snapshot →</i>
+      <span>Blob storage</span><i>→ loaded by →</i>
+      <span>Suggest servers</span>
+    </div>
+    <p>The key split: the <b>read path</b> is a pure in-memory lookup of precomputed answers; all the expensive ranking happens <b>offline</b> in a pipeline that publishes new immutable snapshots. Two paths, connected by versioned files.</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="trie">
+    <h2>3. Tries and top-k ▶</h2>
+    <p class="lead">A trie stores queries character by character; every prefix is a node. Answering "top 5 for <code>ca</code>" naively means walking the whole subtree under <code>ca</code> and sorting. Precomputing the top 5 at every node turns that into one lookup, at the cost of memory and build time. Type a prefix and compare.</p>
+    <div class="form">
+      <label><span>Prefix typed</span><input type="text" id="tr-q" value="ca" autocomplete="off"></label>
+      <label><span>Corpus size (distinct queries) <b id="tr-nv"></b></span><input type="range" id="tr-n" min="2" max="5" step="0.5" value="4"></label>
+      <label><span>Suggestions shown (k) <b id="tr-kv"></b></span><input type="range" id="tr-k" min="3" max="10" step="1" value="5"></label>
+    </div>
+    <div class="two">
+      <div>
+        <h3>Suggestions</h3>
+        <div class="sugg" id="tr-sugg"></div>
+      </div>
+      <div>
+        <div class="tablewrap"><table id="tr-table"></table></div>
+      </div>
+    </div>
+    <div class="callout info" id="tr-note"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="data">
+    <h2>4. Building the data offline</h2>
+    <div class="steps">
+      <div class="step"><b>Collect</b>Search logs (query, time, locale, whether results were clicked) streamed to a lake. Only queries that were actually <i>submitted</i> count, not every prefix typed.</div>
+      <div class="step"><b>Normalise and aggregate</b>Lower-case, trim, collapse whitespace, unicode-normalise; count per (query, locale) with exponential time decay so last week weighs more than last year.</div>
+      <div class="step"><b>Filter</b>Minimum count threshold (privacy: a query typed by 3 people must not leak; also removes the long tail of noise), blocklists, classifiers for hate / adult / violence, legal removals.</div>
+      <div class="step"><b>Build</b>Insert into a trie, compute top-k at each node bottom-up (merge children’s lists), serialise to a compact format (sorted arrays, FST, succinct tries).</div>
+      <div class="step"><b>Publish</b>Versioned snapshot to blob storage; servers load it in the background and swap atomically; keep the previous version for instant rollback.</div>
+    </div>
+    <div class="callout info">Count with Spark / Databricks / Flink jobs hourly or daily. For hot trending terms, a separate streaming layer (section 7) adds fresh candidates between full rebuilds.</div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="serve">
+    <h2>5. Serving and sharding</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Size</b>: 100M distinct queries × ~25 bytes, plus top-k lists at each node, is tens of GB in a naive trie, a few GB in a compact one. That fits in RAM on one large machine, so the first answer is <b>replicate, don't shard</b>: every server holds the full snapshot; add replicas for QPS.</li>
+          <li><b>Shard</b> when it no longer fits (many locales, personal data): by locale / language first, then by prefix range. Beware: prefix shards are skewed (far more queries start with "s" than "x"); split ranges by measured load, not by alphabet.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Cache</b>: the result for a prefix is the same for everyone (before personalisation), so 1–3-character prefixes are cached at the CDN with a TTL of minutes; they make up a large share of requests.</li>
+          <li><b>Response</b>: a tiny JSON list; HTTP/2 keep-alive; servers near users (multi-region).</li>
+          <li><b>Failure</b>: if suggest is slow, the client gives up after ~150 ms and shows nothing; search itself is unaffected.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="client">
+    <h2>6. Client tricks and load ▶</h2>
+    <p class="lead">Most of the load reduction happens in the client. Debounce waits for a pause in typing; a local cache reuses results (a response for "cat" also answers "cat " filtered); the CDN absorbs short prefixes.</p>
+    <div class="form">
+      <label><span>Searches per day <b id="cl-sv"></b></span><input type="range" id="cl-s" min="7" max="10" step="0.1" value="9.7"></label>
+      <label><span>Average query length (characters) <b id="cl-lv"></b></span><input type="range" id="cl-l" min="5" max="30" step="1" value="14"></label>
+      <label><span>Debounce delay <b id="cl-dv"></b></span><input type="range" id="cl-d" min="0" max="300" step="25" value="100"></label>
+      <label><span>Typing speed <b id="cl-tv"></b></span><input type="range" id="cl-t" min="80" max="300" step="20" value="180"></label>
+      <label><span>Client-side cache</span><select id="cl-c"><option value="0">None</option><option value="1" selected>Cache prefixes + filter locally</option></select></label>
+      <label><span>CDN caches prefixes up to <b id="cl-pv"></b></span><input type="range" id="cl-p" min="0" max="5" step="1" value="3"></label>
+    </div>
+    <div class="kpis" id="cl-kpis"></div>
+    <div class="tablewrap"><table id="cl-table"></table></div>
+    <div class="callout info" id="cl-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="fresh">
+    <h2>7. Trending, personal, safe</h2>
+    <div class="three">
+      <div>
+        <h3>Trending</h3>
+        <p>A streaming job (Flink / Kafka Streams) counts queries in sliding windows and compares to their baseline; queries whose rate jumps (an earthquake, a celebrity, a product launch) go into a small "fresh" index merged at serve time. Full rebuilds absorb them later.</p>
+      </div>
+      <div>
+        <h3>Personal</h3>
+        <p>The user’s recent searches (last N, stored per user in a key-value store or on the device) are matched against the prefix and boosted. Blend: global top-k from the trie plus personal matches, re-ranked. Keep it on device where possible for privacy.</p>
+      </div>
+      <div>
+        <h3>Safe</h3>
+        <p>Offline filters plus a real-time blocklist checked at serve time so a harmful suggestion can be killed in minutes without a rebuild. Sensitive patterns (names + crimes, medical) need policy review. A single bad suggestion is a headline.</p>
+      </div>
+    </div>
+    <ul>
+      <li><b>Context</b>: locale and language always; location for "restaurants near…"; device type; time of day.</li>
+      <li><b>Typos</b>: fuzzy prefix matching (edit distance 1 on the prefix via automata) or a spelling-correction layer; keyboard-adjacency models on mobile.</li>
+      <li><b>Learning to rank</b>: candidates from the trie, re-ranked by a model using click-through on suggestions. Log which suggestion was taken to train it.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="alt">
+    <h2>8. Alternatives to a custom trie</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Option</th><th>How</th><th>When</th></tr>
+      <tr><td>Search engine completion suggester</td><td>Elasticsearch / OpenSearch completion suggester (in-memory FST), edge n-gram fields, search-as-you-type</td><td>Product / document search, up to tens of millions of entries; easiest</td></tr>
+      <tr><td>Redis sorted sets</td><td>One ZSET per prefix with scores; or a lexicographic range on a single ZSET</td><td>Small to medium catalogues, simple updates</td></tr>
+      <tr><td>Database prefix index</td><td><code>LIKE 'abc%'</code> on a B-tree index, ordered by popularity</td><td>Small internal apps only</td></tr>
+      <tr><td>Custom in-memory trie / FST</td><td>As in this lesson</td><td>Web-scale query suggestions with strict latency</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="clouds">
+    <h2>9. Azure &amp; AWS reference</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Component</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Ready-made suggestions</td><td>Azure AI Search suggesters and autocomplete API</td><td>OpenSearch Service completion suggester</td></tr>
+      <tr><td>Log stream, trending</td><td>Event Hubs + Stream Analytics / Flink on HDInsight</td><td>Kinesis + Managed Service for Apache Flink</td></tr>
+      <tr><td>Batch aggregation, build</td><td>Databricks / Synapse Spark, Data Factory</td><td>EMR / Glue, Step Functions</td></tr>
+      <tr><td>Snapshot store</td><td>Blob Storage</td><td>S3</td></tr>
+      <tr><td>Serving</td><td>AKS / App Service with in-memory trie; Azure Cache for Redis</td><td>EKS / ECS; ElastiCache</td></tr>
+      <tr><td>Edge cache</td><td>Front Door</td><td>CloudFront</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="incidents">
+    <h2>10. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>Offensive completions made the news</td><td>Ranking purely by popularity; coordinated users pushed a phrase</td><td>Policy filters, real-time kill switch, anomaly detection on sudden spikes</td></tr>
+      <tr><td>Suggestions showed a private person’s name and address</td><td>Rare queries included without a frequency threshold</td><td>k-anonymity style minimum counts; PII detection</td></tr>
+      <tr><td>Suggest servers ran out of memory after a deploy</td><td>New snapshot loaded while the old one was still referenced: 2× memory</td><td>Memory budget for two versions, or memory-mapped files</td></tr>
+      <tr><td>Breaking news missing from suggestions for hours</td><td>Only a daily batch rebuild</td><td>Streaming trending layer merged at serve time</td></tr>
+      <tr><td>Backend saw 10× expected QPS</td><td>A mobile release removed debouncing</td><td>Rate-limit per client, server-side throttling, client config flags</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="qa">
+    <h2>11. Interview Q&amp;A</h2>
+    <details><summary>How do you get top-k suggestions in O(prefix length)?</summary>Precompute the top-k completions at every trie node during the offline build (merge children’s top-k lists bottom-up). At query time, walk down the prefix (O(L)) and return the stored list. The trade-off is memory (k entries per node, often stored as pointers or ids) and rebuild cost; updates happen by publishing new snapshots, not by in-place edits.</details>
+    <details><summary>How do you keep suggestions fresh?</summary>Two layers: a batch pipeline that rebuilds the full trie hourly or daily from decayed counts, and a streaming layer that detects queries with a sudden rate increase and serves them from a small fresh index merged at query time. Snapshots are versioned and swapped atomically.</details>
+    <details><summary>How do you reduce the request rate?</summary>Debounce on the client (send after ~100 ms pause), cancel in-flight requests when a newer keystroke arrives, cache responses locally and filter them for longer prefixes, cache short prefixes at the CDN, and skip requests after the user has typed something with no suggestions. These typically cut traffic several-fold.</details>
+    <details><summary>How would you shard the trie?</summary>First avoid it: compact tries fit in memory, so replicate. When necessary, shard by locale, then by prefix range with boundaries chosen from measured traffic (not alphabet letters), with a routing table in the gateway. Hot prefixes are additionally cached at the edge.</details>
+    <details><summary>How do you personalise without making it slow?</summary>Keep a short list of the user’s recent queries (on device or in a low-latency key-value store), fetch it in parallel with the global lookup, match it against the prefix and blend with a simple boost, or re-rank with a lightweight model. Never let personal lookup failures block the global suggestions.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+  /* ---------- 3. Trie ---------- */
+  const SEED = ['cat videos', 'cats', 'car rental', 'car insurance', 'cars for sale', 'cake recipe', 'calculator', 'calendar', 'canada', 'camera', 'cardio workout', 'carrot cake', 'capital one', 'cast iron pan', 'catalog', 'cave diving', 'weather', 'weather tomorrow', 'web design', 'news', 'netflix', 'new york', 'python', 'pizza near me', 'pizza hut', 'translate', 'train tickets', 'trains to london', 'amazon', 'apple', 'azure functions', 'aws lambda', 'kubernetes', 'docker compose', 'dotnet 9', 'system design'];
+  const WORDS = ['cheap', 'best', 'how', 'to', 'near', 'me', 'recipe', 'price', 'review', 'online', 'free', 'new', 'cat', 'car', 'cake', 'camera', 'cafe', 'card', 'case', 'care', 'map', 'music', 'movie', 'game', 'shoes', 'flight', 'hotel', 'jobs', 'book', 'weather', 'news', 'train', 'python', 'pizza', 'cloud', 'data', 'tax', 'bank', 'love', 'song'];
+  function corpus(n) {
+    const r = rng(11), out = new Map();
+    SEED.forEach((q, i) => out.set(q, Math.round(5e6 / Math.pow(i + 1, 0.8))));
+    let guard = 0;
+    while (out.size < n && guard++ < n * 20) {
+      const len = 1 + Math.floor(r() * 4);
+      let q = [];
+      for (let j = 0; j < len; j++) q.push(WORDS[Math.floor(Math.pow(r(), 1.6) * WORDS.length)]);
+      q = q.join(' ');
+      if (!out.has(q)) out.set(q, Math.max(1, Math.round(2e5 / Math.pow(out.size, 0.9) * (0.5 + r()))));
+    }
+    return [...out.entries()].map(([q, c]) => ({ q, c }));
+  }
+  function build(items, k) {
+    const root = { ch: {}, top: [] };
+    let nodes = 1;
+    items.forEach(it => { let n = root; for (const c of it.q) { if (!n.ch[c]) { n.ch[c] = { ch: {}, top: [] }; nodes++; } n = n.ch[c]; } n.end = it; });
+    (function post(n) {
+      let cand = n.end ? [n.end] : [];
+      for (const c in n.ch) cand = cand.concat(post(n.ch[c]));
+      cand.sort((a, b) => b.c - a.c);
+      n.top = cand.slice(0, k);
+      return n.top;
+    })(root);
+    return { root, nodes };
+  }
+  function walk(root, p) { let n = root; for (const c of p) { n = n.ch[c]; if (!n) return null; } return n; }
+  function dfsTop(node, k) {
+    let visited = 0; const found = [];
+    (function d(n) { visited++; if (n.end) found.push(n.end); for (const c in n.ch) d(n.ch[c]); })(node);
+    found.sort((a, b) => b.c - a.c);
+    return { top: found.slice(0, k), visited, matches: found.length };
+  }
+  let cache = { n: 0, k: 0, t: null, items: null };
+  function renderTr() {
+    const n = Math.round(Math.pow(10, +$('tr-n').value)), k = +$('tr-k').value;
+    const p = $('tr-q').value.toLowerCase().replace(/\s+/g, ' ').replace(/^ /, '');
+    $('tr-nv').textContent = n.toLocaleString(); $('tr-kv').textContent = k;
+    if (cache.n !== n || cache.k !== k) { const items = corpus(n); cache = { n, k, items, t: build(items, k) }; }
+    const node = walk(cache.t.root, p);
+    const d = node ? dfsTop(node, k) : { top: [], visited: 0, matches: 0 };
+    const pre = node ? node.top : [];
+    const same = d.top.length === pre.length && d.top.every((x, i) => x.q === pre[i].q);
+    $('tr-sugg').innerHTML = pre.length ? pre.map(x => '<div><span><b>' + p.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</b>' + x.q.slice(p.length).replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</span><small>' + x.c.toLocaleString() + '</small></div>').join('') : '<div><span>no suggestions</span></div>';
+    const memTop = cache.t.nodes * k * 4;
+    $('tr-table').innerHTML = '<tr><th></th><th>Walk subtree + sort</th><th>Precomputed top-k</th></tr>' +
+      '<tr><td>Nodes visited for "' + p.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '"</td><td class="' + (d.visited > 1000 ? 'bad' : d.visited > 100 ? 'meh' : 'good') + '">' + (p.length + d.visited).toLocaleString() + '</td><td class="good">' + (p.length + (node ? 1 : 0)) + '</td></tr>' +
+      '<tr><td>Candidates sorted</td><td>' + d.matches.toLocaleString() + '</td><td>0</td></tr>' +
+      '<tr><td>Trie nodes in total</td><td colspan="2">' + cache.t.nodes.toLocaleString() + ' for ' + cache.items.length.toLocaleString() + ' queries</td></tr>' +
+      '<tr><td>Extra memory for top-k lists</td><td>0</td><td>' + (memTop / 1e6).toFixed(1) + ' MB (' + k + ' × 4-byte ids per node)</td></tr>' +
+      '<tr><td>Same answer?</td><td colspan="2" class="' + (same ? 'good' : 'bad') + '">' + (same ? 'yes' : 'no') + '</td></tr>';
+    $('tr-note').innerHTML = !node ? 'No query in the corpus starts with this prefix: both approaches return nothing (the client can stop asking for longer prefixes).' :
+      p.length <= 1 ? 'Short prefixes are the expensive case for the naive approach: the subtree under "' + (p || '(empty)') + '" holds ' + d.matches.toLocaleString() + ' queries to collect and sort on every keystroke. Precomputed lists answer in ' + (p.length + 1) + ' steps; real systems also cache these prefixes at the CDN.' :
+      'The walk visits ' + d.visited.toLocaleString() + ' nodes below the prefix; the precomputed list is read directly. The cost difference grows with the corpus: try 100k queries and a 1-character prefix. Memory for top-k lists is the price (production tries store ids, compress, and keep k small).';
+    return { p, visited: d.visited, matches: d.matches, same, top: pre.map(x => x.q), nodes: cache.t.nodes };
+  }
+  $('tr-q').oninput = renderTr;
+  ['tr-n', 'tr-k'].forEach(id => { $(id).oninput = renderTr; });
+  renderTr();
+
+  /* ---------- 6. Client load ---------- */
+  function load(o) {
+    // per search: L keystrokes, gaps ~ exponential around typing interval; debounce suppresses requests if next key comes within d
+    const r = rng(5), sims = 2000;
+    let sent = 0, cdn = 0, origin = 0;
+    for (let s = 0; s < sims; s++) {
+      const L = Math.max(2, Math.round(o.len * (0.5 + r())));
+      if (o.cache && r() < 0.15) continue;                        // repeat of an earlier query this session: every prefix cached
+      let empty = false;
+      for (let i = 1; i <= L; i++) {
+        if (r() < 0.06) { if (o.debounce === 0 || r() < 0.5) { if (!o.cache) { sent++; if (i <= o.cdnLen) cdn++; else origin++; } } }  // typo + backspace back to a seen prefix
+        const gap = i === L ? 1e9 : -Math.log(1 - r()) * o.typeMs;  // last char: user pauses (submits)
+        if (o.debounce > 0 && gap < o.debounce) continue;
+        if (o.cache && empty) continue;
+        sent++;
+        if (i <= o.cdnLen) cdn++; else origin++;
+        if (o.cache && i >= 8 && r() < 0.15) empty = true;   // no suggestions beyond here: stop asking
+      }
+    }
+    const perSearch = sent / sims, avgL = o.len;
+    const qps = o.perDay * perSearch / 86400;
+    return { perSearch, noOpt: avgL, qps, peak: qps * 2.5, cdnShare: sent ? cdn / sent : 0, originQps: o.perDay * (origin / sims) / 86400 * 2.5, rawPeak: o.perDay * avgL / 86400 * 2.5 };
+  }
+  const big = v => v >= 1e9 ? (v / 1e9).toFixed(1) + 'B' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(0) + 'k' : v.toFixed(0);
+  function renderCl() {
+    const o = { perDay: Math.round(Math.pow(10, +$('cl-s').value)), len: +$('cl-l').value, debounce: +$('cl-d').value, typeMs: +$('cl-t').value, cache: $('cl-c').value === '1', cdnLen: +$('cl-p').value };
+    $('cl-sv').textContent = big(o.perDay); $('cl-lv').textContent = o.len; $('cl-dv').textContent = o.debounce + ' ms'; $('cl-tv').textContent = o.typeMs + ' ms/key'; $('cl-pv').textContent = o.cdnLen ? o.cdnLen + ' chars' : 'off';
+    const r = load(o);
+    const perServer = 20000, servers = Math.ceil(r.originQps / perServer * 1.5);
+    $('cl-kpis').innerHTML = [
+      ['Requests per search', r.perSearch.toFixed(1), r.perSearch > o.len * 0.7 ? 'bad' : r.perSearch > o.len * 0.35 ? 'meh' : 'good', 'vs ' + o.len + ' keystrokes'],
+      ['Peak requests', big(r.peak) + '/s', '', 'without any optimisation: ' + big(r.rawPeak) + '/s'],
+      ['Served by CDN', Math.round(r.cdnShare * 100) + '%', r.cdnShare > 0.3 ? 'good' : 'meh', 'prefixes up to ' + o.cdnLen + ' characters'],
+      ['Origin peak / servers', big(r.originQps) + '/s', '', '~' + servers + ' servers at 20k QPS each, 50% headroom']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const rows = [['No optimisation', { ...o, debounce: 0, cache: false, cdnLen: 0 }], ['+ debounce', { ...o, cache: false, cdnLen: 0 }], ['+ client cache', { ...o, cdnLen: 0 }], ['+ CDN for short prefixes', o]];
+    $('cl-table').innerHTML = '<tr><th>Step</th><th>Requests per search</th><th>Origin peak QPS</th></tr>' + rows.map(([n, oo]) => { const x = load(oo); return '<tr><td>' + n + '</td><td>' + x.perSearch.toFixed(1) + '</td><td>' + big(x.originQps) + '/s</td></tr>'; }).join('');
+    $('cl-note').innerHTML = 'Debounce trades a little latency for far fewer requests: with ' + o.typeMs + ' ms between keys, a ' + o.debounce + ' ms debounce ' + (o.debounce >= o.typeMs ? 'skips most intermediate prefixes, so suggestions only appear when the user pauses (too long feels sluggish).' : o.debounce ? 'skips the fastest bursts while still feeling instant.' : 'is off: every keystroke is a request.') + ' Keep it around 50–150 ms and cancel in-flight requests when a new key arrives so stale responses never overwrite fresh ones.';
+    return r;
+  }
+  ['cl-s', 'cl-l', 'cl-d', 'cl-t', 'cl-c', 'cl-p'].forEach(id => { $(id).oninput = renderCl; $(id).onchange = renderCl; });
+  renderCl();
+
+  window.__typeSim = { corpus, build, walk, dfsTop, load, renderTr };
+})();
+</script>
+</body>
+</html>

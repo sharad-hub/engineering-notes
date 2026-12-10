@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Design a Metrics and Alerting Platform</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #dc2626; --c-soft: #fee2e2; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #450a0a; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .chart { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .path { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; font-size: .84rem; }
+  .path span { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); text-align: center; }
+  .path span small { display: block; color: var(--muted); font-size: .72rem; }
+  .path i { color: var(--muted); font-style: normal; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#dc2626">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>📊 Design a metrics and alerting platform</h1>
+    <p>Part 25 of the System Design series. A Prometheus / Datadog / Azure Monitor-style system: the time-series data model, collection by pull and push, compressed time-series storage, downsampling and retention, the cardinality problem, querying, rule evaluation, alert routing and deduplication, and SLO burn-rate alerting that pages for real problems only. With a cardinality calculator and an alerting simulator over a week of traffic</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#req">1. Requirements &amp; estimates</a>
+    <a href="#model">2. Data model</a>
+    <a href="#collect">3. Collection: pull vs push</a>
+    <a href="#tsdb">4. Time-series storage</a>
+    <a href="#card">5. Cardinality calculator ▶</a>
+    <a href="#query">6. Querying &amp; dashboards</a>
+    <a href="#alerting">7. Alerting pipeline</a>
+    <a href="#slo">8. SLO burn-rate alerts</a>
+    <a href="#sim">9. Alerting simulator ▶</a>
+    <a href="#scale">10. Scaling &amp; reliability</a>
+    <a href="#clouds">11. Azure &amp; AWS reference</a>
+    <a href="#incidents">12. Real-world incidents</a>
+    <a href="#qa">13. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="req">
+    <h2>1. Requirements &amp; estimates</h2>
+    <div class="two">
+      <div>
+        <h3>Functional</h3>
+        <ul>
+          <li>Ingest numeric metrics (counters, gauges, histograms) from hosts, containers, services and cloud resources.</li>
+          <li>Query with aggregation over time and labels; dashboards refresh every 10–60 s.</li>
+          <li>Evaluate alert rules continuously; route notifications (pager, chat, email, tickets) with grouping and silencing.</li>
+          <li>Retain raw data for weeks, downsampled data for a year or more.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Numbers (large company)</h3>
+        <ul>
+          <li>10,000 hosts / 100,000 pods × ~1,000 series each = <b>100M active series</b>.</li>
+          <li>Scraped every 15 s → ~7M samples/s ingested.</li>
+          <li>Compressed ~1.5 bytes per sample → ~900 GB/day raw.</li>
+          <li><b>Writes dominate</b>; reads are bursty (dashboards, incident time). The monitoring system must be <b>more available than what it monitors</b>.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="model">
+    <h2>2. Data model</h2>
+<pre><span class="kw"># a series = metric name + label set; each series is a stream of (timestamp, value)</span>
+http_requests_total{service="orders", method="POST", route="/orders", status="500", pod="orders-7f9c"}  1734567890  18342
+http_request_duration_seconds_bucket{service="orders", le="0.25"}  1734567890  99121</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Type</th><th>Meaning</th><th>Query pattern</th></tr>
+      <tr><td>Counter</td><td>Monotonic total (requests, errors, bytes)</td><td><code>rate(x[5m])</code>: per-second increase, handles resets</td></tr>
+      <tr><td>Gauge</td><td>Current value (memory, queue depth, temperature)</td><td>avg / max over time</td></tr>
+      <tr><td>Histogram</td><td>Counts per bucket of observed values (latency)</td><td><code>histogram_quantile(0.99, …)</code>; aggregatable across pods</td></tr>
+      <tr><td>Summary</td><td>Client-computed quantiles</td><td>Cannot be aggregated across instances: prefer histograms</td></tr>
+    </table></div>
+    <div class="callout warn">Metrics are for aggregates. Per-request or per-user detail belongs in logs and traces (observability lesson); putting user ids into metric labels is the classic way to destroy a metrics system.</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="collect">
+    <h2>3. Collection: pull vs push</h2>
+    <div class="two">
+      <div>
+        <h3>Pull (Prometheus scraping)</h3>
+        <ul>
+          <li>Collector discovers targets (Kubernetes API, cloud APIs) and fetches <code>/metrics</code> every 15–60 s.</li>
+          <li>Knows when a target is down (scrape fails → <code>up == 0</code>); targets can’t flood the collector.</li>
+          <li>Needs network reachability to targets; awkward for short-lived jobs (use a push gateway) and serverless.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Push (OTLP, StatsD, agents)</h3>
+        <ul>
+          <li>Applications or agents send to a collector (OpenTelemetry Collector, Datadog agent, Azure Monitor agent).</li>
+          <li>Works through firewalls, for serverless and batch; natural for multi-tenant SaaS ingestion.</li>
+          <li>Needs rate limits and per-tenant quotas at ingestion; absence of data must be detected separately.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="path">
+      <span>Apps / exporters</span><i>→</i>
+      <span>Agent / collector<small>batch, relabel, drop</small></span><i>→ remote write →</i>
+      <span>Distributor<small>validate, quota, hash series</small></span><i>→</i>
+      <span>Ingesters<small>in-memory head, WAL, replicated ×3</small></span><i>→ blocks →</i>
+      <span>Object storage</span>
+    </div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="tsdb">
+    <h2>4. Time-series storage</h2>
+    <ul>
+      <li><b>Gorilla compression</b>: timestamps stored as delta-of-delta (regular scrapes compress to ~1 bit), values as XOR with the previous value. ~1.3–2 bytes per sample instead of 16.</li>
+      <li><b>Head block in memory</b> for the last ~2 hours with a write-ahead log for crash recovery; then cut into immutable blocks (index + chunks) and uploaded to object storage; blocks compacted into larger ones.</li>
+      <li><b>Inverted index</b>: label pair → list of series ids, intersected at query time (<code>service="orders" AND status="500"</code>).</li>
+      <li><b>Downsampling</b>: 5-minute and 1-hour aggregates (min, max, sum, count) for long ranges; raw retained 15–30 days, downsampled for a year+.</li>
+      <li>Alternatives: column stores (ClickHouse), Azure Data Explorer, InfluxDB, TimescaleDB; managed SaaS.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="card">
+    <h2>5. Cardinality calculator ▶</h2>
+    <p class="lead">Every unique combination of label values is a separate series with its own memory, index entries and cost. Labels multiply. Add a high-cardinality label and see what happens.</p>
+    <div class="form">
+      <label><span>Metric names (per service) <b id="cd-mv"></b></span><input type="range" id="cd-m" min="10" max="500" step="10" value="120"></label>
+      <label><span>Services <b id="cd-sv"></b></span><input type="range" id="cd-s" min="1" max="500" step="1" value="60"></label>
+      <label><span>Pods per service <b id="cd-pv"></b></span><input type="range" id="cd-p" min="1" max="100" step="1" value="12"></label>
+      <label><span>Routes × methods × status codes <b id="cd-rv"></b></span><input type="range" id="cd-r" min="1" max="200" step="1" value="30"></label>
+      <label><span>Share of metrics that carry route labels <b id="cd-hv"></b></span><input type="range" id="cd-h" min="0" max="100" step="5" value="25"></label>
+      <label><span>Extra label on those metrics</span><select id="cd-x"><option value="1" selected>None</option><option value="3">region (3 values)</option><option value="50">tenant id (50 tenants)</option><option value="10000">customer id (10k)</option><option value="1000000">user id (1M)</option></select></label>
+      <label><span>Scrape interval <b id="cd-iv"></b></span><input type="range" id="cd-i" min="5" max="120" step="5" value="30"></label>
+    </div>
+    <div class="kpis" id="cd-kpis"></div>
+    <div class="callout info" id="cd-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="query">
+    <h2>6. Querying &amp; dashboards</h2>
+<pre><span class="kw"># error ratio per service over 5 minutes</span>
+sum by (service) (rate(http_requests_total{status=~"5.."}[5m]))
+  / sum by (service) (rate(http_requests_total[5m]))
+
+<span class="kw"># p99 latency from histograms, aggregated across all pods</span>
+histogram_quantile(0.99, sum by (le, service) (rate(http_request_duration_seconds_bucket[5m])))</pre>
+    <ul>
+      <li><b>Recording rules</b> precompute expensive expressions every 30–60 s into new series, so dashboards and alerts read cheap pre-aggregated data.</li>
+      <li><b>Query fan-out</b>: a query frontend splits long ranges by day, caches results, queries recent data from ingesters and older data from blocks in object storage, then merges.</li>
+      <li>Limits per query (series touched, samples, time) protect the cluster from one bad dashboard.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="alerting">
+    <h2>7. Alerting pipeline</h2>
+    <div class="path">
+      <span>Rule evaluator<small>every 30–60 s, “for: 5m”</small></span><i>→ firing alerts →</i>
+      <span>Alert manager<small>dedupe HA pairs, group, inhibit, silence</small></span><i>→ route by labels →</i>
+      <span>PagerDuty / Opsgenie</span><span>Teams / Slack</span><span>Ticket</span>
+    </div>
+    <div class="three">
+      <div><h3>Group</h3><p>One notification for "40 pods of orders are failing", not 40 pages. Group by service / cluster with a short wait to collect related alerts.</p></div>
+      <div><h3>Inhibit</h3><p>If the whole cluster or region is down, suppress the hundreds of dependent alerts it causes.</p></div>
+      <div><h3>Route &amp; silence</h3><p>Severity and team labels decide who gets paged; silences for planned maintenance; escalation if not acknowledged.</p></div>
+    </div>
+    <div class="callout warn"><b>Alert on symptoms, not causes.</b> Page when users are hurt (errors, latency, freshness of data) rather than on CPU at 80%. Causes go on dashboards and in tickets. Every page must be actionable and urgent; everything else is a ticket or nothing.</div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="slo">
+    <h2>8. SLO burn-rate alerts</h2>
+    <p>With an SLO of 99.9% success over 30 days, the <b>error budget</b> is 0.1% of requests. The <b>burn rate</b> is the observed error ratio divided by 0.1%: burn rate 1 spends exactly the budget in 30 days; burn rate 14.4 spends 2% of the month’s budget in one hour.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Condition (both windows must exceed)</th><th>Burn rate</th><th>Budget spent when it fires</th><th>Action</th></tr>
+      <tr><td>1 hour and 5 minutes</td><td>14.4</td><td>2% in 1 h</td><td>Page</td></tr>
+      <tr><td>6 hours and 30 minutes</td><td>6</td><td>5% in 6 h</td><td>Page</td></tr>
+      <tr><td>3 days and 6 hours</td><td>1</td><td>10% in 3 days</td><td>Ticket</td></tr>
+    </table></div>
+    <p>The long window makes the alert significant (not a blip); the short window makes it reset quickly once the problem is fixed. This multiwindow, multi-burn-rate pattern (from the Google SRE workbook) catches both sudden outages and slow leaks with few false pages.</p>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="sim">
+    <h2>9. Alerting simulator ▶</h2>
+    <p class="lead">A week of per-minute error ratio for a service with a 99.9% SLO. It contains harmless 2-minute blips, a 12-minute hard outage, a 90-minute partial failure and a day-long slow leak at 0.4%. Which alert rules page for the right things?</p>
+    <div class="form">
+      <label><span>Rule set</span><select id="al-r"><option value="static">Static: error ratio &gt; threshold</option><option value="staticfor">Static + “for: 5m”</option><option value="burn" selected>SLO multiwindow burn rate</option></select></label>
+      <label><span>Static threshold <b id="al-tv"></b></span><input type="range" id="al-t" min="0.2" max="5" step="0.1" value="1"></label>
+      <label><span>Blips per week <b id="al-bv"></b></span><input type="range" id="al-b" min="0" max="30" step="1" value="8"></label>
+    </div>
+    <div class="kpis" id="al-kpis"></div>
+    <svg id="al-svg" class="chart" viewBox="0 0 760 250"></svg>
+    <div class="tablewrap"><table id="al-table"></table></div>
+    <div class="callout info" id="al-note"></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="scale">
+    <h2>10. Scaling &amp; reliability</h2>
+    <ul>
+      <li><b>Shard ingestion</b> by hash of (tenant, series labels) across ingesters with replication factor 3 (Cortex / Mimir / Thanos receive); queries merge and deduplicate.</li>
+      <li><b>HA pairs</b> of scrapers / rule evaluators scrape the same targets; the backend or Alertmanager deduplicates by replica label.</li>
+      <li><b>Per-tenant limits</b>: max active series, samples/s, labels per series, query cost. Reject (with a clear error) rather than fall over.</li>
+      <li><b>Meta-monitoring</b>: a separate, minimal system watches the monitoring system; a "dead man’s switch" alert that always fires and pages if it <i>stops</i> arriving.</li>
+      <li><b>Isolation</b>: alert evaluation must not depend on the same infrastructure it watches (different cluster / region, or a SaaS).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="clouds">
+    <h2>11. Azure &amp; AWS reference</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Component</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Prometheus-compatible store</td><td>Azure Monitor managed service for Prometheus (Azure Monitor workspace)</td><td>Amazon Managed Service for Prometheus</td></tr>
+      <tr><td>Platform metrics &amp; alerts</td><td>Azure Monitor metrics, metric alerts, action groups</td><td>CloudWatch metrics, alarms, SNS</td></tr>
+      <tr><td>Dashboards</td><td>Azure Managed Grafana, Workbooks</td><td>Amazon Managed Grafana, CloudWatch dashboards</td></tr>
+      <tr><td>Collection</td><td>Azure Monitor agent, OpenTelemetry, Container Insights</td><td>CloudWatch agent, ADOT (OpenTelemetry), Container Insights</td></tr>
+      <tr><td>SLOs</td><td>Prometheus recording rules / Grafana SLO; Application Insights availability</td><td>CloudWatch Application Signals SLOs</td></tr>
+      <tr><td>Logs at scale</td><td>Log Analytics, Azure Data Explorer</td><td>CloudWatch Logs, OpenSearch</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="incidents">
+    <h2>12. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>Prometheus OOM-killed, all dashboards blank during an outage</td><td>A deploy added a <code>request_id</code> label: millions of new series</td><td>Series limits per target, label allow-lists, cardinality dashboards</td></tr>
+      <tr><td>On-call ignored a real page</td><td>Hundreds of flapping CPU alerts per week trained people to ignore pages</td><td>Symptom-based SLO alerts; delete alerts nobody acts on</td></tr>
+      <tr><td>Outage went unnoticed for an hour</td><td>The service stopped emitting metrics; "error rate &gt; 1%" was simply empty</td><td>Alert on absent data and on <code>up == 0</code>; dead man’s switch</td></tr>
+      <tr><td>Monitoring down together with production</td><td>Monitoring ran in the same cluster and region</td><td>Run alerting outside the failure domain it watches</td></tr>
+      <tr><td>Bill jumped 5×</td><td>Scrape interval lowered from 60 s to 5 s across the fleet</td><td>Interval per job based on need; cost per team showback</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="qa">
+    <h2>13. Interview Q&amp;A</h2>
+    <details><summary>How would you store billions of data points efficiently?</summary>A time-series database: series identified by name and labels, an inverted index from labels to series, samples compressed with delta-of-delta timestamps and XOR-encoded values (~1.5 bytes per sample), recent data in memory with a WAL, older data in immutable compacted blocks on object storage, downsampled rollups for long ranges and retention tiers.</details>
+    <details><summary>What is cardinality and why does it matter?</summary>The number of unique series, i.e. the product of distinct values of every label on a metric. Each series costs memory, index space and money; unbounded labels (user id, request id, URL with ids) explode it and can take the system down. Keep labels bounded, put high-cardinality detail in logs or traces, and enforce limits at ingestion.</details>
+    <details><summary>Pull or push?</summary>Pull suits stable infrastructure: the collector controls load and knows when a target is down. Push suits short-lived jobs, serverless, firewalled environments and multi-tenant SaaS ingestion, but needs quotas and separate absence detection. Most modern setups mix both, usually through OpenTelemetry collectors that remote-write to a scalable backend.</details>
+    <details><summary>How do you avoid alert fatigue?</summary>Page only on user-facing symptoms tied to SLOs, using multiwindow burn-rate rules; group and inhibit related alerts; route causes and capacity warnings to tickets and dashboards; review every page in on-call handover and delete or fix alerts that were not actionable.</details>
+    <details><summary>How do you know your monitoring is working?</summary>Meta-monitoring from an independent system, a watchdog alert that must always arrive (and pages if it doesn’t), alerts on scrape failures and missing series, and running alert evaluation outside the failure domain it monitors. Regularly test paging paths end to end.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  const big = v => v >= 1e12 ? (v / 1e12).toFixed(1) + 'T' : v >= 1e9 ? (v / 1e9).toFixed(1) + 'B' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(1) + 'k' : v.toFixed(0);
+
+  /* ---------- 5. Cardinality ---------- */
+  function cardinality(o) {
+    const plain = o.metrics * (1 - o.share) * o.services * o.pods;
+    const routed = o.metrics * o.share * o.services * o.pods * o.routes * o.extra;
+    const series = plain + routed;
+    const memGB = series * 4096 / 1e9;                       // ~4 KB per active series in memory (head + index)
+    const samplesPerSec = series / o.interval;
+    const costMonth = samplesPerSec * 86400 * 30 / 1e7 * 0.16;   // illustrative: $0.16 per 10M samples ingested
+    const ingesters = Math.max(1, Math.ceil(series * 3 / 5e6)); // 5M series per ingester, replication 3
+    return { series, plain, routed, memGB, samplesPerSec, costMonth, ingesters };
+  }
+  function renderCd() {
+    const o = { metrics: +$('cd-m').value, services: +$('cd-s').value, pods: +$('cd-p').value, routes: +$('cd-r').value, share: +$('cd-h').value / 100, extra: +$('cd-x').value, interval: +$('cd-i').value };
+    $('cd-mv').textContent = o.metrics; $('cd-sv').textContent = o.services; $('cd-pv').textContent = o.pods; $('cd-rv').textContent = o.routes; $('cd-hv').textContent = Math.round(o.share * 100) + '%'; $('cd-iv').textContent = o.interval + ' s';
+    const r = cardinality(o), base = cardinality({ ...o, extra: 1 });
+    const cls = r.series > 5e7 ? 'bad' : r.series > 1e7 ? 'meh' : 'good';
+    $('cd-kpis').innerHTML = [
+      ['Active series', big(r.series), cls, Math.round(r.routed / r.series * 100) + '% from route-labelled metrics'],
+      ['Memory (head + index)', r.memGB >= 1000 ? (r.memGB / 1000).toFixed(1) + ' TB' : r.memGB.toFixed(0) + ' GB', cls, '~4 KB per series; ×3 with replication'],
+      ['Samples ingested / s', big(r.samplesPerSec), '', 'every ' + o.interval + ' s'],
+      ['Managed cost / month', '$' + big(r.costMonth), r.costMonth > 1e5 ? 'bad' : r.costMonth > 2e4 ? 'meh' : '', 'illustrative $0.16 per 10M samples']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('cd-note').innerHTML = o.extra >= 10000 ? 'Adding a ' + (o.extra === 1e6 ? 'user id' : 'customer id') + ' label multiplies route-labelled series by ' + big(o.extra) + ': from ' + big(base.series) + ' to ' + big(r.series) + ' series. No metrics backend survives this; most would reject the writes. Put per-user detail in logs or traces (with exemplars linking metrics to traces) instead.' :
+      o.extra > 1 ? 'A bounded label like this multiplies the affected series by ' + o.extra + ' (' + big(base.series) + ' → ' + big(r.series) + '). Fine if you actually query by it; otherwise aggregate it away with relabelling at the collector.' :
+      'Cardinality is the product of label values: services × pods × routes × methods × status codes. Pod labels churn on every deploy (new pod names create new series), so the number of series touched in a day can be several times the active count. Keep route labels templated (/orders/{id}, never raw paths).';
+    return r;
+  }
+  ['cd-m', 'cd-s', 'cd-p', 'cd-r', 'cd-h', 'cd-x', 'cd-i'].forEach(id => { $(id).oninput = renderCd; $(id).onchange = renderCd; });
+  renderCd();
+
+  /* ---------- 9. Alerting simulator ---------- */
+  const DAYS = 7, N = DAYS * 1440, BUDGET = 0.001;
+  const INCIDENTS = [
+    { name: 'Hard outage', start: 2 * 1440 + 600, len: 12, rate: 0.15 },
+    { name: 'Partial failure', start: 4 * 1440 + 900, len: 90, rate: 0.02 },
+    { name: 'Slow leak', start: 5 * 1440 + 120, len: 1440, rate: 0.004 }
+  ];
+  function series(blips) {
+    const r = rng(17), e = new Float64Array(N), bl = [];
+    for (let i = 0; i < N; i++) e[i] = 0.0002 + r() * 0.0004 + (r() < 0.01 ? r() * 0.004 : 0);
+    const rb = rng(99);
+    for (let k = 0; k < blips; k++) { const s = Math.floor(rb() * (N - 10)); bl.push(s); for (let j = 0; j < 2; j++) e[s + j] = 0.02 + rb() * 0.03; }
+    INCIDENTS.forEach(inc => { for (let j = 0; j < inc.len; j++) e[inc.start + j] = inc.rate * (0.8 + r() * 0.4); });
+    return { e, blips: bl };
+  }
+  function windows(e) {
+    const pre = new Float64Array(N + 1); for (let i = 0; i < N; i++) pre[i + 1] = pre[i] + e[i];
+    return m => i => { const a = Math.max(0, i - m + 1); return (pre[i + 1] - pre[a]) / (i - a + 1); };
+  }
+  function evaluate(rule, thr, blips) {
+    const { e } = series(blips), W = windows(e);
+    const w5 = W(5), w30 = W(30), w60 = W(60), w360 = W(360), w3d = W(4320);
+    const page = new Uint8Array(N), ticket = new Uint8Array(N);
+    let run = 0, lastPage = -1e9;
+    for (let i = 0; i < N; i++) {
+      if (rule === 'static') page[i] = e[i] > thr ? 1 : 0;
+      else if (rule === 'staticfor') { run = e[i] > thr ? run + 1 : 0; page[i] = run >= 5 ? 1 : 0; }
+      else {
+        const b = x => x / BUDGET;
+        page[i] = (b(w60(i)) > 14.4 && b(w5(i)) > 14.4) || (b(w360(i)) > 6 && b(w30(i)) > 6) ? 1 : 0;
+        if (page[i]) lastPage = i;
+        ticket[i] = !page[i] && i - lastPage > 360 && b(w3d(i)) > 1 && b(w360(i)) > 1 ? 1 : 0;   // inhibited for 6 h after a page
+      }
+    }
+    const episodes = (arr, kind) => { const out = []; let s = -1, last = -100; for (let i = 0; i < N; i++) { if (arr[i]) { if (s < 0 || i - last > 10) { if (s >= 0) out.push({ s, e: last, kind }); s = i; } last = i; } } if (s >= 0) out.push({ s, e: last, kind }); return out; };
+    const eps = episodes(page, 'page').concat(episodes(ticket, 'ticket'));
+    const real = ep => INCIDENTS.some(inc => ep.s <= inc.start + inc.len + 60 && ep.e >= inc.start);
+    const det = INCIDENTS.map(inc => {
+      const hits = eps.filter(ep => ep.s <= inc.start + inc.len + 60 && ep.e >= inc.start).sort((a, b) => a.s - b.s);
+      const first = hits.find(h => h.kind === 'page') || hits[0];
+      return { name: inc.name, found: !!first, kind: first ? first.kind : null, delay: first ? Math.max(0, first.s - inc.start) : null };
+    });
+    const pages = eps.filter(x => x.kind === 'page'), falsePages = pages.filter(x => !real(x)).length;
+    return { e, eps, det, pages: pages.length, tickets: eps.length - pages.length, falsePages };
+  }
+  const NAMES = { static: 'Static threshold', staticfor: 'Static + for: 5m', burn: 'SLO burn rate' };
+  const fmtDelay = d => d === null ? '—' : d < 60 ? d + ' min' : (d / 60).toFixed(1) + ' h';
+  function renderAl() {
+    const rule = $('al-r').value, thr = +$('al-t').value / 100, blips = +$('al-b').value;
+    $('al-tv').textContent = (thr * 100).toFixed(1) + '%'; $('al-bv').textContent = blips;
+    const r = evaluate(rule, thr, blips);
+    const found = r.det.filter(d => d.found).length;
+    $('al-kpis').innerHTML = [
+      ['Pages sent', r.pages, r.pages > 6 ? 'bad' : '', r.tickets ? '+ ' + r.tickets + ' ticket' + (r.tickets > 1 ? 's' : '') : 'no tickets'],
+      ['False pages', r.falsePages, r.falsePages ? 'bad' : 'good', 'woke someone for a blip'],
+      ['Real problems caught', found + ' of 3', found === 3 ? 'good' : 'bad', r.det.filter(d => !d.found).map(d => d.name).join(', ') || 'all detected'],
+      ['Outage detected after', fmtDelay(r.det[0].delay), r.det[0].delay !== null && r.det[0].delay <= 5 ? 'good' : 'meh', 'hard outage starts at 0']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    // chart: hourly max of error ratio, capped at 3%
+    const W = 760, H = 250, X0 = 46, Y0 = 14, PW = W - X0 - 12, PH = H - Y0 - 50, cap = 0.03;
+    const x = i => X0 + i / N * PW, y = v => Y0 + PH - Math.min(1, v / cap) * PH;
+    let s = '';
+    [0, 0.01, 0.02, 0.03].forEach(v => s += '<line x1="' + X0 + '" x2="' + (X0 + PW) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="var(--border)"/><text x="' + (X0 - 6) + '" y="' + (y(v) + 4) + '" font-size="10" text-anchor="end" fill="var(--muted)">' + (v * 100) + '%</text>');
+    for (let d = 0; d <= DAYS; d++) s += '<text x="' + x(d * 1440) + '" y="' + (Y0 + PH + 14) + '" font-size="10" text-anchor="middle" fill="var(--muted)">day ' + d + '</text>';
+    INCIDENTS.forEach(inc => s += '<rect x="' + x(inc.start) + '" y="' + Y0 + '" width="' + Math.max(2, x(inc.start + inc.len) - x(inc.start)) + '" height="' + PH + '" fill="var(--c)" opacity=".10"/><text x="' + (x(inc.start) + 3) + '" y="' + (Y0 + 10) + '" font-size="9" fill="var(--c)">' + inc.name + '</text>');
+    const step = 15, pts = [];
+    for (let i = 0; i < N; i += step) { let m = 0; for (let j = i; j < i + step && j < N; j++) m = Math.max(m, r.e[j]); pts.push(x(i).toFixed(1) + ',' + y(m).toFixed(1)); }
+    s += '<polyline fill="none" stroke="var(--muted)" stroke-width="1" points="' + pts.join(' ') + '"/>';
+    s += '<line x1="' + X0 + '" x2="' + (X0 + PW) + '" y1="' + y(BUDGET) + '" y2="' + y(BUDGET) + '" stroke="var(--ok)" stroke-dasharray="4 3"/><text x="' + (X0 + PW - 2) + '" y="' + (y(BUDGET) - 3) + '" font-size="9" text-anchor="end" fill="var(--ok)">SLO budget rate 0.1%</text>';
+    if (rule !== 'burn') s += '<line x1="' + X0 + '" x2="' + (X0 + PW) + '" y1="' + y(thr) + '" y2="' + y(thr) + '" stroke="var(--warn)" stroke-dasharray="6 4"/><text x="' + (X0 + 4) + '" y="' + (y(thr) - 3) + '" font-size="9" fill="var(--warn)">threshold</text>';
+    const ry = Y0 + PH + 22;
+    s += '<text x="' + (X0 - 6) + '" y="' + (ry + 8) + '" font-size="9" text-anchor="end" fill="var(--muted)">alerts</text>';
+    r.eps.forEach(ep => s += '<rect x="' + x(ep.s) + '" y="' + (ry + (ep.kind === 'page' ? 0 : 9)) + '" width="' + Math.max(3, x(ep.e + 1) - x(ep.s)) + '" height="8" rx="2" fill="' + (ep.kind === 'page' ? '#dc2626' : '#d97706') + '"/>');
+    s += '<text x="' + (X0 + PW) + '" y="' + (H - 4) + '" font-size="9" text-anchor="end" fill="var(--muted)">grey: error ratio (15-min max, capped at 3%) · red bars: pages · amber bars: tickets</text>';
+    $('al-svg').innerHTML = s;
+    $('al-table').innerHTML = '<tr><th>Rule set (same week)</th><th>Pages</th><th>False pages</th><th>Hard outage</th><th>Partial failure</th><th>Slow leak</th></tr>' + Object.keys(NAMES).map(k => {
+      const x2 = evaluate(k, thr, blips);
+      const cell = d => '<td class="' + (d.found ? 'good' : 'bad') + '">' + (d.found ? (d.kind === 'ticket' ? 'ticket after ' : 'page after ') + fmtDelay(d.delay) : 'missed') + '</td>';
+      return '<tr' + (k === rule ? ' style="font-weight:700"' : '') + '><td>' + NAMES[k] + '</td><td>' + x2.pages + '</td><td class="' + (x2.falsePages ? 'bad' : 'good') + '">' + x2.falsePages + '</td>' + x2.det.map(cell).join('') + '</tr>';
+    }).join('');
+    $('al-note').innerHTML = rule === 'static' ? 'A raw threshold pages for every blip (' + r.falsePages + ' false pages this week), and a threshold above 0.4% never sees the slow leak, which alone burns ~13% of the monthly error budget per day. Lower it to catch the leak and the noise explodes.' :
+      rule === 'staticfor' ? '“for: 5m” filters out short blips, but it still cannot see the slow leak unless the threshold is so low that normal noise trips it, and it adds 5 minutes to every detection.' :
+      'Burn-rate rules page quickly for the outage and the partial failure (they burn budget at 150× and 20×), ignore blips (they barely move the 1-hour window), and open a ticket for the slow leak once it has consumed a meaningful share of the 30-day budget. Pages map to user pain, not to noise.';
+    return r;
+  }
+  ['al-r', 'al-t', 'al-b'].forEach(id => { $(id).oninput = renderAl; $(id).onchange = renderAl; });
+  renderAl();
+
+  window.__metricsSim = { cardinality, series, evaluate, INCIDENTS };
+})();
+</script>
+</body>
+</html>

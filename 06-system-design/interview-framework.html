@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>System Design Interview: Framework, Requirements &amp; Estimation</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #dc2626; --c-soft: #fee2e2; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #450a0a; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form input, .form select { font: inherit; font-size: .9rem; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .work { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; font: .82rem/1.7 Consolas, monospace; white-space: pre-wrap; overflow-x: auto; }
+  .work b { color: var(--c); }
+  .chain { display: flex; flex-wrap: wrap; gap: 8px; align-items: stretch; margin: 10px 0; }
+  .comp { flex: 1 1 150px; border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); font-size: .84rem; }
+  .comp h4 { margin: 0 0 4px; font-size: .9rem; }
+  .comp select, .comp input { width: 100%; margin-top: 4px; font: inherit; font-size: .82rem; padding: 3px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); color: var(--text); }
+  .comp .a { font: 700 .9rem Consolas, monospace; margin-top: 6px; }
+  .comp.weak { border-color: var(--bad); box-shadow: 0 0 0 2px var(--bad-soft); }
+  .comp.off { opacity: .5; }
+  .timeline { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin: 12px 0; }
+  .timeline div { border-radius: 8px; padding: 8px; font-size: .8rem; background: var(--c-soft); border-top: 4px solid var(--c); }
+  .timeline b { display: block; font-size: .85rem; }
+  .timeline small { color: var(--muted); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } .timeline { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#dc2626">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🧭 The system design interview: framework, requirements &amp; estimation</h1>
+    <p>Part 1 of the System Design series. What interviewers actually assess, a time-boxed framework for 45–60 minutes, turning vague asks into functional and non-functional requirements, the numbers worth memorising, and how to estimate traffic, storage, bandwidth, servers and availability out loud, with an estimator and an availability calculator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#assess">1. What is being assessed</a>
+    <a href="#framework">2. A framework for the hour</a>
+    <a href="#requirements">3. Requirements: functional &amp; non-functional</a>
+    <a href="#numbers">4. Numbers worth memorising</a>
+    <a href="#estimator">5. Back-of-the-envelope estimator ▶</a>
+    <a href="#availability">6. Availability calculator ▶</a>
+    <a href="#api">7. API &amp; data model</a>
+    <a href="#deep">8. High-level design &amp; deep dives</a>
+    <a href="#tradeoffs">9. Trade-off vocabulary</a>
+    <a href="#example">10. Worked opening: the first 10 minutes</a>
+    <a href="#mistakes">11. Mistakes that sink candidates</a>
+    <a href="#qa">12. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="assess">
+    <h2>1. What is being assessed</h2>
+    <p class="lead">A system design interview is a simulation of a design review. There's no single right answer: the interviewer watches <b>how you get from an ambiguous problem to a defensible design</b>, and whether you'd be safe to trust with a real one.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Signal</th><th>What a strong candidate does</th><th>Senior vs staff / architect</th></tr>
+      <tr><td><b>Problem navigation</b></td><td>Clarifies scope, users, scale and what matters most before drawing anything</td><td>Staff: reframes the problem, spots the requirement that drives the whole design</td></tr>
+      <tr><td><b>Solution design</b></td><td>A working end-to-end design with sensible components and data flow</td><td>Staff: several options with costs, picks one and says when they'd switch</td></tr>
+      <tr><td><b>Technical depth</b></td><td>Goes deep on 1–2 hard parts (consistency, hot keys, fan-out, ordering) with mechanisms, not buzzwords</td><td>Staff: knows the failure modes and operational cost of each mechanism</td></tr>
+      <tr><td><b>Quantitative reasoning</b></td><td>Uses rough numbers to size things and to reject designs that can't work</td><td>Both: estimates decide architecture ("40k writes/s rules out a single primary")</td></tr>
+      <tr><td><b>Trade-offs</b></td><td>Names what each choice gives up</td><td>Staff: ties trade-offs to business impact, cost and team capability</td></tr>
+      <tr><td><b>Operability</b></td><td>Mentions monitoring, failure handling, deployments</td><td>Staff: designs for failure, migration, evolution and on-call from the start</td></tr>
+      <tr><td><b>Communication</b></td><td>Thinks out loud, structured, checks in with the interviewer</td><td>Staff: drives the session, adapts to hints, summarises decisions</td></tr>
+    </table></div>
+    <div class="callout info"><b>With 14 years of experience</b>, you'll usually be assessed at senior-to-staff level. That means fewer "what is a load balancer" moments and more "why this and not that, what breaks first, what does it cost, and how would you roll it out".</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="framework">
+    <h2>2. A framework for the hour</h2>
+    <p class="lead">A framework is not a script; it's a way to make sure you don't spend 30 minutes on the database schema and never discuss scale. Say the plan at the start ("I'll clarify requirements, estimate, sketch the API and data, draw the high level, then go deep where it's hardest") and keep an eye on the clock.</p>
+    <div class="timeline">
+      <div><b>Clarify</b><small>0–5 min</small><br>Users, features in scope, scale, NFRs</div>
+      <div><b>Estimate</b><small>5–8 min</small><br>QPS, storage, bandwidth: only what changes decisions</div>
+      <div><b>API</b><small>8–12 min</small><br>Core operations, request / response, sync vs async</div>
+      <div><b>Data</b><small>12–16 min</small><br>Entities, access patterns, store choice</div>
+      <div><b>High level</b><small>16–25 min</small><br>Components and the request path end to end</div>
+      <div><b>Deep dives</b><small>25–40 min</small><br>The 2–3 hardest parts, with numbers</div>
+      <div><b>Wrap up</b><small>40–45 min</small><br>Bottlenecks, failures, evolution, trade-offs</div>
+    </div>
+    <div class="two">
+      <div>
+        <h3>Behaviours that score</h3>
+        <ul>
+          <li>Write requirements and numbers on the board; refer back to them when choosing.</li>
+          <li>Start simple (one region, one database) and evolve the design as numbers demand. Say why each new box exists.</li>
+          <li>Trace one request through the design end to end, then one failure.</li>
+          <li>Offer options before choosing: "Two ways: push or pull. Given 200M users and celebrity accounts, I'd do hybrid because…"</li>
+          <li>Check in: "Do you want me to go deeper on the feed generation or on storage?"</li>
+        </ul>
+      </div>
+      <div>
+        <h3>How it differs at 60 minutes and in take-homes</h3>
+        <ul>
+          <li><b>60 minutes</b>: same shape, longer deep dives (two to three), more on operations and evolution.</li>
+          <li><b>Interviewer-led</b>: some interviewers steer early to a deep dive. Follow; the framework is a safety net, not a contract.</li>
+          <li><b>Architecture take-home / case study</b>: add context, assumptions, alternatives considered, risks, cost and a migration plan, like an ADR.</li>
+          <li><b>AI-assisted loops</b>: when tools are allowed, the bar moves to judgement: validating generated designs, spotting what's missing, and explaining trade-offs.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="requirements">
+    <h2>3. Requirements: functional &amp; non-functional</h2>
+    <p class="lead"><b>Functional</b> requirements are what the system does (users can shorten a URL, follow people, send a message). <b>Non-functional</b> requirements (NFRs) are how well it does it, and they drive the architecture. Turn every NFR into a number.</p>
+    <div class="two">
+      <div>
+        <h3>Clarifying questions that pay off</h3>
+        <ul>
+          <li><b>Who and how many?</b> Consumers or internal users, DAU, geography, growth.</li>
+          <li><b>Which features are in scope?</b> Pick 3–4 core ones and say what you're leaving out.</li>
+          <li><b>Read / write shape?</b> Read-heavy, write-heavy, bursty (sales, live events)?</li>
+          <li><b>How fresh / consistent?</b> Must a user see their own write immediately? Can others see it seconds later?</li>
+          <li><b>How bad is loss or duplication?</b> Payments vs likes.</li>
+          <li><b>Latency target and where?</b> p99 for the main operation, mobile networks?</li>
+          <li><b>Constraints</b>: existing stack (Azure / AWS), compliance (GDPR, PCI, data residency), budget, team.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Phrase NFRs as numbers</h3>
+        <pre class="sh"># Weak
+"It should be fast, scalable and highly available."
+
+# Strong
+- 50M DAU, 10:1 read:write, peaks 3x average
+- Redirect p99 under 50 ms within a region
+- 99.99% availability for redirects, 99.9% for creating links
+- A created link works globally within 5 s (eventual consistency ok)
+- Links are never lost (durable), never reassigned
+- EU users' data stays in the EU</pre>
+      </div>
+    </div>
+    <div class="tablewrap"><table>
+      <tr><th>NFR</th><th>Ask / measure</th><th>Design levers</th></tr>
+      <tr><td><b>Availability</b></td><td>Target nines per operation (read path often stricter than write)</td><td>Redundancy, no single points of failure, multi-zone / region, graceful degradation</td></tr>
+      <tr><td><b>Latency</b></td><td>p50 / p99 for the critical path, from where</td><td>Caching, CDN, data locality, async work off the request path, fewer hops</td></tr>
+      <tr><td><b>Throughput</b></td><td>Peak requests or events per second</td><td>Horizontal scaling, partitioning, batching, queues</td></tr>
+      <tr><td><b>Consistency</b></td><td>Strong, read-your-writes, eventual; per operation</td><td>Single leader, quorums, consensus, idempotency, versioning</td></tr>
+      <tr><td><b>Durability</b></td><td>Acceptable data loss (RPO), retention</td><td>Replication, backups, write-ahead logs, multi-region copies</td></tr>
+      <tr><td><b>Scalability</b></td><td>Growth over 2–5 years, burst factor</td><td>Stateless tiers, sharding, autoscaling, capacity planning</td></tr>
+      <tr><td><b>Cost</b></td><td>Budget or cost per user / request</td><td>Right storage tiers, caching, reserved capacity, avoiding over-engineering</td></tr>
+      <tr><td><b>Security &amp; compliance</b></td><td>Data sensitivity, regulations, tenancy</td><td>Encryption, identity, isolation, residency, audit</td></tr>
+      <tr><td><b>Operability</b></td><td>Deploy frequency, on-call, recovery time (RTO)</td><td>Observability, automation, runbooks, simple designs</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="numbers">
+    <h2>4. Numbers worth memorising</h2>
+    <p class="lead">Orders of magnitude, not benchmarks: they let you say "that's 100 ms of disk seeks per request, so it won't meet a 50 ms p99" in the interview. Always add "we'd load-test to confirm".</p>
+    <div class="two">
+      <div class="tablewrap"><table>
+        <tr><th>Latency (order of magnitude)</th><th>Time</th></tr>
+        <tr><td>L1 cache / main memory reference</td><td>~1 ns / ~100 ns</td></tr>
+        <tr><td>Read 1 MB sequentially from memory</td><td>~10–50 µs</td></tr>
+        <tr><td>NVMe SSD random read (4 KB)</td><td>~20–100 µs</td></tr>
+        <tr><td>Read 1 MB sequentially from NVMe SSD</td><td>~0.3–1 ms</td></tr>
+        <tr><td>Round trip within an availability zone</td><td>~0.1–0.5 ms</td></tr>
+        <tr><td>Round trip across zones in a region</td><td>~1–2 ms</td></tr>
+        <tr><td>Redis / Memcached GET (same zone, incl. network)</td><td>~0.3–1 ms</td></tr>
+        <tr><td>Indexed point query in SQL (warm)</td><td>~1–5 ms</td></tr>
+        <tr><td>HDD seek</td><td>~5–10 ms</td></tr>
+        <tr><td>Round trip within a continent</td><td>~10–40 ms</td></tr>
+        <tr><td>Round trip Europe ↔ US East</td><td>~70–90 ms</td></tr>
+        <tr><td>Round trip Europe ↔ Asia / Australia</td><td>~150–300 ms</td></tr>
+        <tr><td>New TLS connection (extra round trips)</td><td>1–2 RTTs on top of TCP</td></tr>
+      </table></div>
+      <div>
+        <div class="tablewrap"><table>
+          <tr><th>Throughput rules of thumb</th><th>Roughly</th></tr>
+          <tr><td>Stateless API instance (4 vCPU, simple JSON)</td><td>1k–10k req/s</td></tr>
+          <tr><td>Relational primary: simple point reads</td><td>10k–50k /s</td></tr>
+          <tr><td>Relational primary: durable writes</td><td>1k–10k /s (depends on fsync, indexes)</td></tr>
+          <tr><td>Redis, one shard</td><td>~100k ops/s</td></tr>
+          <tr><td>Kafka partition</td><td>~10 MB/s (plan on a few MB/s)</td></tr>
+          <tr><td>Event Hubs throughput unit</td><td>1 MB/s or 1,000 events/s ingress</td></tr>
+          <tr><td>Cosmos DB 1 KB point read / write</td><td>1 RU / ~5 RU</td></tr>
+          <tr><td>S3 per prefix</td><td>3,500 writes, 5,500 reads /s</td></tr>
+          <tr><td>10 Gbps network interface</td><td>~1.25 GB/s</td></tr>
+          <tr><td>WebSocket connections per tuned server</td><td>~100k–1M (memory bound)</td></tr>
+        </table></div>
+        <div class="callout info"><b>Conversion shortcuts</b>: a day is 86,400 s ≈ 10<sup>5</sup>. 1M per day ≈ 12/s. 1B per day ≈ 12k/s. A year ≈ 3.15 × 10<sup>7</sup> s. 1 KB × 1B = 1 TB. Peak is typically 2–5× average (10× for flash sales and live events).</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="estimator">
+    <h2>5. Back-of-the-envelope estimator ▶</h2>
+    <p class="lead">Estimate only what changes a decision: is this read-heavy enough for a cache, does storage need sharding, does egress need a CDN, how many servers. Pick a preset or type your own assumptions; the working below is what you'd say out loud.</p>
+    <div class="tabs" id="e-pre">
+      <button class="on" data-p="short">URL shortener</button>
+      <button data-p="feed">Social feed</button>
+      <button data-p="chat">Chat app</button>
+      <button data-p="video">Video platform</button>
+    </div>
+    <div class="form" id="e-form">
+      <label>Daily active users <input type="number" id="e-dau" min="1000" step="1000"></label>
+      <label>Writes per user per day <input type="number" id="e-w" min="0" step="0.01"></label>
+      <label>Reads per user per day <input type="number" id="e-r" min="0" step="0.1"></label>
+      <label>Bytes stored per write <input type="number" id="e-ws" min="1"></label>
+      <label>Bytes returned per read <input type="number" id="e-rs" min="1"></label>
+      <label>Retention (years) <input type="number" id="e-y" min="0.1" step="0.5"></label>
+      <label>Replication factor <input type="number" id="e-rf" min="1" max="6"></label>
+      <label>Peak ÷ average <input type="number" id="e-pk" min="1" max="20" step="0.5"></label>
+      <label>Requests/s one app server handles <input type="number" id="e-srv" min="50" step="50"></label>
+    </div>
+    <div class="kpis" id="e-kpis"></div>
+    <div class="work" id="e-work"></div>
+    <div class="callout warn" id="e-notes"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="availability">
+    <h2>6. Availability calculator ▶</h2>
+    <p class="lead">Components a request <b>must</b> pass through multiply: five 99.9% components in series give ~99.5%. Redundant copies in parallel fail only together: 1 − (1 − a)<sup>n</sup>. Toggle redundancy, make the cache or the external API a soft dependency, add a second region, and watch the weakest link.</p>
+    <div class="chain" id="a-chain"></div>
+    <div class="kpis" id="a-kpis"></div>
+    <div class="callout info" id="a-story"></div>
+    <div class="tablewrap"><table>
+      <tr><th>Availability</th><th>Downtime per year</th><th>Per month</th><th>Typical for</th></tr>
+      <tr><td>99%</td><td>3.65 days</td><td>7.3 h</td><td>Internal tools, batch</td></tr>
+      <tr><td>99.9%</td><td>8.8 h</td><td>43.8 min</td><td>Many single-region services, single VM SLAs</td></tr>
+      <tr><td>99.95%</td><td>4.4 h</td><td>21.9 min</td><td>Zone-redundant managed services</td></tr>
+      <tr><td>99.99%</td><td>52.6 min</td><td>4.4 min</td><td>Critical user-facing paths, multi-zone done well</td></tr>
+      <tr><td>99.999%</td><td>5.3 min</td><td>26 s</td><td>Multi-region, automated failover, very mature operations</td></tr>
+    </table></div>
+    <div class="callout warn"><b>The maths assumes independent failures.</b> Real outages are correlated: a bad deploy hits every instance, a region-wide dependency fails both "redundant" copies, failover itself takes minutes. Each extra nine needs operational maturity (safe deploys, fast detection, practised failover) as much as more boxes.</div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="api">
+    <h2>7. API &amp; data model</h2>
+    <p class="lead">Define the handful of operations the requirements need, then the data that serves them. Design the data from <b>access patterns</b> ("get a user's latest 20 posts", "look up a code"), not from entities alone.</p>
+    <div class="two">
+      <pre class="sh"># Public API sketch (REST, versioned, authenticated)
+POST /v1/links                 { "url": "...", "alias": "opt" }
+     Idempotency-Key: 7d1f...  → 201 { "code": "x7Kp2", "short": "..." }
+GET  /{code}                   → 301/302 Location: original URL
+GET  /v1/links?cursor=...&amp;limit=50   # cursor pagination, not offset
+DELETE /v1/links/{code}
+
+# Long-running work: accept, then poll or get notified
+POST /v1/exports               → 202 { "id": "exp_9", "status": "queued" }
+GET  /v1/exports/exp_9         → { "status": "done", "url": "..." }</pre>
+      <div>
+        <ul>
+          <li><b>Idempotency keys</b> on create / pay / send operations so client retries don't duplicate.</li>
+          <li><b>Cursor pagination</b> for feeds and lists (stable under inserts, cheap at depth).</li>
+          <li><b>Async (202 + status)</b> for slow work: uploads, transcoding, exports.</li>
+          <li><b>Internal</b> service-to-service: gRPC or events. <b>Real-time</b> to clients: WebSockets / SSE.</li>
+          <li><b>Rate limits</b> and auth belong in the design (API gateway).</li>
+        </ul>
+        <div class="tablewrap"><table>
+          <tr><th>Access pattern</th><th>Points to</th></tr>
+          <tr><td>Key → value at huge scale</td><td>Key-value / wide-column (DynamoDB, Cosmos DB, Cassandra) or sharded SQL</td></tr>
+          <tr><td>Relations, transactions, ad-hoc queries</td><td>Relational (PostgreSQL, Azure SQL)</td></tr>
+          <tr><td>Time-ordered per entity (messages, events)</td><td>Partition by entity, sort by time (wide-column, Cosmos, Kafka)</td></tr>
+          <tr><td>Full-text, relevance, facets</td><td>Search index (Elasticsearch / OpenSearch, Azure AI Search)</td></tr>
+          <tr><td>Large binary objects</td><td>Blob / object storage + CDN, metadata in a database</td></tr>
+          <tr><td>Graph traversals</td><td>Graph store, or precomputed adjacency in KV</td></tr>
+        </table></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="deep">
+    <h2>8. High-level design &amp; deep dives</h2>
+    <div class="two">
+      <div>
+        <h3>The high-level diagram</h3>
+        <ol>
+          <li>Clients → DNS / CDN → API gateway / load balancer.</li>
+          <li>Stateless services for each core operation.</li>
+          <li>Data stores chosen per access pattern, plus cache.</li>
+          <li>Async path: queue / stream → workers for slow or fan-out work.</li>
+          <li>Cross-cutting: identity, observability, config, secrets.</li>
+        </ol>
+        <p>Walk one <b>write</b> and one <b>read</b> through it, then ask yourself where it breaks at 10× load.</p>
+      </div>
+      <div>
+        <h3>Picking deep dives</h3>
+        <p>Choose the parts where the requirements are hardest to meet. Typical candidates:</p>
+        <ul>
+          <li><b>Hot spots</b>: celebrity accounts, viral links, hot partitions.</li>
+          <li><b>Fan-out</b>: one write that must reach millions (feeds, notifications).</li>
+          <li><b>Consistency &amp; ordering</b>: payments, inventory, chat order.</li>
+          <li><b>Exactly-once effects</b>: idempotency, outbox, deduplication.</li>
+          <li><b>Latency</b>: caching strategy, geo-distribution, precomputation.</li>
+          <li><b>Failure</b>: what happens when the DB primary, a region or a dependency fails.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="tradeoffs">
+    <h2>9. Trade-off vocabulary</h2>
+    <p class="lead">Every choice gives something up. Say both halves, then tie the choice to a requirement.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Choice</th><th>You gain</th><th>You pay</th><th>Choose when</th></tr>
+      <tr><td>Strong vs eventual consistency</td><td>Simple reasoning, no stale reads</td><td>Latency, availability during partitions, cross-region cost</td><td>Money, inventory, uniqueness; eventual for feeds, counters, search</td></tr>
+      <tr><td>Push (fan-out on write) vs pull (on read)</td><td>Fast reads</td><td>Write amplification, wasted work for inactive users</td><td>Push for most users, pull for celebrities (hybrid)</td></tr>
+      <tr><td>Normalise vs denormalise</td><td>Single source of truth, easy updates</td><td>Joins at read time</td><td>Denormalise read models for hot paths, keep a normalised source</td></tr>
+      <tr><td>Sync vs async</td><td>Immediate result, simpler flow</td><td>Coupled availability and latency</td><td>Async for slow, retryable or fan-out work</td></tr>
+      <tr><td>Cache vs no cache</td><td>Latency, database offload</td><td>Staleness, invalidation, stampedes, cost</td><td>High read:write ratio with tolerable staleness</td></tr>
+      <tr><td>SQL vs NoSQL</td><td>Transactions, flexible queries</td><td>Harder horizontal write scaling</td><td>SQL by default; NoSQL for massive key-based access or flexible schema</td></tr>
+      <tr><td>Build vs buy (managed)</td><td>Control, possibly lower unit cost at scale</td><td>Operational burden, time</td><td>Managed by default; build when it's your differentiator or costs explode</td></tr>
+      <tr><td>Single vs multi-region</td><td>Simplicity, lower cost</td><td>Regional outage risk, distant users' latency</td><td>Multi-region when the SLA, latency or residency demands it</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="example">
+    <h2>10. Worked opening: the first 10 minutes</h2>
+    <p class="lead">"Design a URL shortener." Here's how the opening sounds when done well. The full design is a later lesson.</p>
+    <div class="steps">
+      <div class="step"><h3>Scope</h3>"Core: create a short link, redirect, optional custom alias and expiry. Out of scope for now: analytics dashboards, user management beyond API keys. Is that OK?"</div>
+      <div class="step"><h3>Scale and NFRs</h3>"Assume 1M new links a day and 100:1 reads to writes, global users. Redirects need p99 under ~50 ms and higher availability than creation; a new link may take a few seconds to work everywhere. Links must never collide or be lost."</div>
+      <div class="step"><h3>Numbers that matter</h3>"1M/day ≈ 12 writes/s, so writes are tiny. Reads ≈ 1,200/s average, ~6k/s peak: one well-cached tier handles it. Storage: 500 B × 1M × 365 × 5 years ≈ 0.9 TB, ~2.7 TB with 3 replicas: fits in one database, no sharding needed on day one. The interesting problems are code generation without collisions and fast global redirects."</div>
+      <div class="step"><h3>API and data</h3>"POST /links with an idempotency key, GET /{code} returns 301 or 302 depending on whether we need analytics. Table: code (PK), url, owner, created, expires. Access is by code only: a key-value pattern."</div>
+      <div class="step"><h3>Plan the rest</h3>"High level next, then I'd go deep on ID generation and on caching / CDN for redirects. Sound good?"</div>
+    </div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="mistakes">
+    <h2>11. Mistakes that sink candidates</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Mistake</th><th>Why it hurts</th><th>Instead</th></tr>
+      <tr><td>Jumping to technologies ("Kafka, Redis, Cassandra…")</td><td>Signals pattern-matching, not reasoning</td><td>Requirement → mechanism → then a product that implements it</td></tr>
+      <tr><td>No numbers, or 10 minutes of arithmetic</td><td>Can't justify choices / runs out of time</td><td>Three or four numbers that drive decisions, rounded generously</td></tr>
+      <tr><td>Over-engineering from minute one</td><td>Complexity without need; misses the core problem</td><td>Start simple, scale the parts the numbers say will break</td></tr>
+      <tr><td>Everything strongly consistent, everywhere</td><td>Latency and availability costs nobody asked for</td><td>Consistency per operation</td></tr>
+      <tr><td>Ignoring failure</td><td>Designs that only work on a sunny day</td><td>For each component: what if it's slow, down, or returns garbage?</td></tr>
+      <tr><td>Silent drawing</td><td>The interviewer can't follow your reasoning</td><td>Narrate, and check in at each stage</td></tr>
+      <tr><td>Defending the first idea</td><td>Looks rigid</td><td>Treat hints as new requirements and adapt openly</td></tr>
+      <tr><td>Hand-waving the hard part ("we'll use a cache")</td><td>Depth is the main senior signal</td><td>Explain how: keys, TTLs, invalidation, stampedes, hit ratio</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="qa">
+    <h2>12. Interview Q&amp;A</h2>
+    <details><summary>How do you start a system design interview?</summary>Restate the problem, ask clarifying questions about users, scope, scale and the most important qualities (latency, consistency, availability), agree on 3–4 core features, write down numeric NFRs, and state the plan for the session. Only then estimate and design.</details>
+    <details><summary>Why do back-of-the-envelope estimates matter if they're rough?</summary>Because order-of-magnitude differences change architecture. 12 writes/s and 12,000 writes/s are different systems; 1 TB fits on one database node, 1 PB doesn't; 50 Gbps of egress needs a CDN. Estimates also show you can reason quantitatively and reject designs that can't meet the target.</details>
+    <details><summary>How do you estimate QPS from daily active users?</summary>Requests per day = DAU × actions per user per day. Divide by ~10<sup>5</sup> (86,400) for average per second, then multiply by a peak factor (2–5×, more for events). Separate reads and writes because they scale differently.</details>
+    <details><summary>What's the difference between availability and durability?</summary>Availability is whether the system answers requests now; durability is whether data, once acknowledged, survives. A system can be unavailable but durable (data safe during an outage) or available but not durable (accepts writes it later loses). They're designed with different mechanisms: redundancy and failover vs replication, logs and backups.</details>
+    <details><summary>How do you get from 99.9% to 99.99%?</summary>Remove single points of failure on the critical path (zone redundancy, multiple instances, database HA), make non-critical dependencies soft (fallbacks, caches, queues), reduce change risk (progressive deploys, fast rollback), detect and mitigate faster (SLO alerts, automation), and consider multi-region for the most critical path. Account for correlated failures; the multiplication maths assumes independence.</details>
+    <details><summary>What are good non-functional requirements for a design question?</summary>Numeric and per operation: scale (DAU, QPS, peak), latency percentiles for the main paths, availability per path, consistency per operation (e.g. read-your-writes for profile edits, eventual for counters), durability / RPO, retention, cost and compliance constraints.</details>
+    <details><summary>How deep should you go into one component?</summary>Deep enough to show the mechanism and its failure modes: data structures, algorithms, consistency, capacity, and what happens on failure. Two or three deep dives in a 45-minute interview. Let the interviewer steer if they have a preference, and stop when you've made the key trade-off clear.</details>
+    <details><summary>The interviewer says "assume infinite scale". What do you do?</summary>Pick a concrete large number anyway (e.g. 1B DAU, 1M writes/s) and design for it, because "infinite" can't be sized. Point out what changes at each order of magnitude and design the parts that need partitioning, caching and async processing accordingly.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const num = n => n >= 1e12 ? (n / 1e12).toFixed(1) + 'T' : n >= 1e9 ? (n / 1e9).toFixed(1) + 'B' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : n >= 10 ? Math.round(n) + '' : n.toFixed(1);
+  const bytes = n => { const u = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB']; let i = 0; while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; } return (n >= 100 ? Math.round(n) : n.toFixed(1)) + ' ' + u[i]; };
+  const bits = bps => { const b = bps * 8; return b >= 1e12 ? (b / 1e12).toFixed(1) + ' Tbps' : b >= 1e9 ? (b / 1e9).toFixed(1) + ' Gbps' : b >= 1e6 ? (b / 1e6).toFixed(1) + ' Mbps' : (b / 1e3).toFixed(1) + ' kbps'; };
+
+  /* ---------- 5. Estimator ---------- */
+  const PRESETS = {
+    short: { dau: 10e6, w: 0.1, r: 10, ws: 500, rs: 500, y: 5, rf: 3, pk: 5, srv: 5000 },
+    feed: { dau: 200e6, w: 0.5, r: 10, ws: 1000, rs: 20000, y: 5, rf: 3, pk: 3, srv: 2000 },
+    chat: { dau: 500e6, w: 40, r: 40, ws: 200, rs: 200, y: 2, rf: 3, pk: 2, srv: 5000 },
+    video: { dau: 100e6, w: 0.005, r: 3, ws: 300e6, rs: 150e6, y: 10, rf: 3, pk: 3, srv: 1000 }
+  };
+  const NOTES = {
+    short: 'Tiny write rate, read-heavy: the design is about <b>fast lookups</b> (cache, CDN edge redirects) and <b>collision-free codes</b>, not raw scale. Storage fits one database for years.',
+    feed: 'Read-heavy with large responses: <b>precompute timelines</b> (fan-out) and cache them; posts and media live in separate stores; egress for media goes through a CDN.',
+    chat: 'Huge message volume but tiny messages: the hard parts are <b>persistent connections</b> (hundreds of millions of WebSockets), ordering per conversation, and partitioned storage.',
+    video: 'Storage and egress dominate everything: petabytes per year (more with renditions) and terabits of egress. <b>Blob storage + CDN</b> are the system; the API servers are a rounding error.'
+  };
+  const IDS = ['dau', 'w', 'r', 'ws', 'rs', 'y', 'rf', 'pk', 'srv'];
+  function estimate(o) {
+    const wDay = o.dau * o.w, rDay = o.dau * o.r;
+    const wQps = wDay / 86400, rQps = rDay / 86400;
+    const wPeak = wQps * o.pk, rPeak = rQps * o.pk;
+    const storeDay = wDay * o.ws, storeTotal = storeDay * 365 * o.y * o.rf;
+    const ingress = wPeak * o.ws, egress = rPeak * o.rs;
+    const servers = Math.max(2, Math.ceil((wPeak + rPeak) / (o.srv * 0.7)));
+    const cache = rDay * o.rs * 0.2;
+    return { wDay, rDay, wQps, rQps, wPeak, rPeak, storeDay, storeTotal, ingress, egress, servers, cache, ratio: o.w ? o.r / o.w : Infinity };
+  }
+  function readForm() { const o = {}; IDS.forEach(k => { o[k] = Math.max(0, parseFloat($('e-' + k).value) || 0); }); o.rf = Math.max(1, o.rf); o.pk = Math.max(1, o.pk); o.srv = Math.max(1, o.srv); return o; }
+  let preset = 'short';
+  function renderE() {
+    const o = readForm(), r = estimate(o);
+    $('e-kpis').innerHTML = [
+      ['Writes/s (avg → peak)', num(r.wQps) + ' → ' + num(r.wPeak), r.wPeak > 20000 ? 'bad' : r.wPeak > 2000 ? 'meh' : 'good', r.wPeak > 20000 ? 'beyond one primary: partition' : r.wPeak > 2000 ? 'one primary, watch it' : 'one database is fine'],
+      ['Reads/s (avg → peak)', num(r.rQps) + ' → ' + num(r.rPeak), r.rPeak > 100000 ? 'meh' : 'good', 'read:write ' + (isFinite(r.ratio) ? Math.round(r.ratio) + ':1' : 'reads only')],
+      ['Storage', bytes(r.storeDay) + '/day', r.storeTotal > 1e15 ? 'bad' : r.storeTotal > 5e12 ? 'meh' : 'good', bytes(r.storeTotal) + ' over ' + o.y + ' y × ' + o.rf + ' replicas'],
+      ['Peak egress', bits(r.egress), r.egress * 8 > 10e9 ? 'bad' : r.egress * 8 > 1e9 ? 'meh' : 'good', r.egress * 8 > 10e9 ? 'needs a CDN' : 'ingress ' + bits(r.ingress)],
+      ['App servers (70% target)', r.servers, r.servers > 200 ? 'meh' : 'good', 'at ' + num(o.srv) + ' req/s each, + spread across zones'],
+      ['Cache for hot reads', bytes(r.cache), r.cache > 2e12 ? 'meh' : 'good', '20% of a day\'s read bytes'],
+      ['Requests per day', num(r.wDay + r.rDay), 'good', num(r.wDay) + ' writes, ' + num(r.rDay) + ' reads'],
+      ['Storage per year', bytes(r.storeDay * 365), 'good', 'before replication']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    $('e-work').innerHTML =
+      '<b>Writes</b>  ' + num(o.dau) + ' users × ' + o.w + ' = ' + num(r.wDay) + '/day ÷ 86,400 ≈ ' + num(r.wQps) + '/s, × ' + o.pk + ' peak ≈ ' + num(r.wPeak) + '/s\n' +
+      '<b>Reads</b>   ' + num(o.dau) + ' × ' + o.r + ' = ' + num(r.rDay) + '/day ≈ ' + num(r.rQps) + '/s, peak ≈ ' + num(r.rPeak) + '/s\n' +
+      '<b>Storage</b> ' + num(r.wDay) + ' × ' + bytes(o.ws) + ' = ' + bytes(r.storeDay) + '/day × 365 × ' + o.y + ' y × ' + o.rf + ' replicas ≈ ' + bytes(r.storeTotal) + '\n' +
+      '<b>Egress</b>  ' + num(r.rPeak) + ' reads/s × ' + bytes(o.rs) + ' ≈ ' + bytes(r.egress) + '/s ≈ ' + bits(r.egress) + ' at peak\n' +
+      '<b>Servers</b> ' + num(r.wPeak + r.rPeak) + ' req/s ÷ (' + num(o.srv) + ' × 0.7) ≈ ' + r.servers + ' (min 2)\n' +
+      '<b>Cache</b>   20% × ' + num(r.rDay) + ' × ' + bytes(o.rs) + ' ≈ ' + bytes(r.cache);
+    $('e-notes').innerHTML = preset ? NOTES[preset] : 'Custom assumptions. Look for the number that is orders of magnitude bigger than the rest: that is where the design effort goes.';
+    return r;
+  }
+  function setPreset(p) {
+    preset = p; const v = PRESETS[p];
+    IDS.forEach(k => { $('e-' + k).value = v[k]; });
+    document.querySelectorAll('#e-pre button').forEach(b => b.classList.toggle('on', b.dataset.p === p));
+    return renderE();
+  }
+  document.querySelectorAll('#e-pre button').forEach(b => b.onclick = () => setPreset(b.dataset.p));
+  IDS.forEach(k => $('e-' + k).addEventListener('input', () => { preset = null; document.querySelectorAll('#e-pre button').forEach(b => b.classList.remove('on')); renderE(); }));
+  setPreset('short');
+
+  /* ---------- 6. Availability ---------- */
+  const COMP = [
+    { id: 'edge', name: 'CDN / front door', opts: [['on', 'In path', 0.9999], ['off', 'Not used', null]] },
+    { id: 'lb', name: 'Load balancer', opts: [['zr', 'Zone-redundant', 0.9999], ['single', 'Single instance', 0.999]] },
+    { id: 'app', name: 'App instances', count: true, per: 0.995 },
+    { id: 'cache', name: 'Cache', opts: [['hard', 'Hard dependency', 0.999], ['soft', 'Soft (fall back to DB)', null], ['none', 'No cache', null]] },
+    { id: 'db', name: 'Database', opts: [['single', 'Single node', 0.999], ['ha', 'Zone-redundant HA', 0.9999], ['hadr', 'HA + geo-replica (manual failover)', 0.9999]] },
+    { id: 'ext', name: 'External API (e.g. payments)', opts: [['hard', 'Hard dependency', 0.999], ['soft', 'Soft (queue / degrade)', null], ['none', 'Not needed', null]] }
+  ];
+  let A = { edge: 'on', lb: 'zr', app: 3, cache: 'soft', db: 'ha', ext: 'hard', regions: 1 };
+  function avail(o) {
+    const parts = [];
+    COMP.forEach(c => {
+      if (c.count) parts.push({ id: c.id, name: c.name, a: 1 - Math.pow(1 - c.per, o[c.id]) });
+      else { const opt = c.opts.find(x => x[0] === o[c.id]); if (opt[2] !== null) parts.push({ id: c.id, name: c.name, a: opt[2] }); }
+    });
+    const region = parts.reduce((p, x) => p * x.a, 1);
+    const total = o.regions > 1 ? 1 - Math.pow(1 - region, o.regions) : region;
+    const weakest = parts.reduce((w, x) => x.a < w.a ? x : w, parts[0]);
+    return { parts, region, total, weakest, downYear: (1 - total) * 525960, downMonth: (1 - total) * 43830 };
+  }
+  const pct = a => { const d = a >= 1 ? 2 : Math.min(8, Math.max(2, Math.ceil(-Math.log10(1 - a)))); return (a * 100).toFixed(d).replace(/0+$/, '').replace(/\.$/, '') + '%'; };
+  const dur = m => m >= 1440 ? (m / 1440).toFixed(1) + ' days' : m >= 60 ? (m / 60).toFixed(1) + ' h' : m >= 1 ? m.toFixed(1) + ' min' : Math.round(m * 60) + ' s';
+  function renderA() {
+    const r = avail(A);
+    $('a-chain').innerHTML = COMP.map(c => {
+      const p = r.parts.find(x => x.id === c.id);
+      const ctl = c.count ? '<input type="number" min="1" max="8" value="' + A.app + '" data-c="app"><small>' + (c.per * 100) + '% each, in parallel</small>'
+        : '<select data-c="' + c.id + '">' + c.opts.map(o => '<option value="' + o[0] + '"' + (A[c.id] === o[0] ? ' selected' : '') + '>' + o[1] + '</option>').join('') + '</select>';
+      return '<div class="comp' + (p ? (r.weakest && p.id === r.weakest.id ? ' weak' : '') : ' off') + '"><h4>' + c.name + '</h4>' + ctl + '<div class="a">' + (p ? pct(p.a) : 'not on the critical path') + '</div></div>';
+    }).join('') + '<div class="comp"><h4>Regions</h4><select data-c="regions"><option value="1"' + (A.regions === 1 ? ' selected' : '') + '>Single region</option><option value="2"' + (A.regions === 2 ? ' selected' : '') + '>Two regions, active-active</option></select><div class="a">' + (A.regions > 1 ? '1 − (1 − ' + pct(r.region) + ')²' : '×1') + '</div></div>';
+    document.querySelectorAll('#a-chain [data-c]').forEach(el => el.onchange = () => {
+      const k = el.dataset.c; A[k] = k === 'app' ? Math.max(1, Math.min(8, +el.value || 1)) : k === 'regions' ? +el.value : el.value;
+      renderA();
+    });
+    const nines = -Math.log10(1 - r.total);
+    $('a-kpis').innerHTML = [
+      ['End-to-end availability', pct(r.total), nines >= 4 ? 'good' : nines >= 3 ? 'meh' : 'bad'],
+      ['Downtime per year', dur(r.downYear), nines >= 4 ? 'good' : nines >= 3 ? 'meh' : 'bad'],
+      ['Downtime per month', dur(r.downMonth), nines >= 4 ? 'good' : nines >= 3 ? 'meh' : 'bad'],
+      ['Weakest link', r.weakest ? r.weakest.name : '—', 'meh']
+    ].map(([l, v, c]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+    let s = 'One region: ' + r.parts.map(p => pct(p.a)).join(' × ') + ' = <b>' + pct(r.region) + '</b>. ';
+    if (A.app === 1) s += 'A single app instance (99.5%) dominates everything: two or three instances across zones fix it cheaply. ';
+    if (A.cache === 'hard') s += 'Making the cache a hard dependency adds a component to the chain; a cache that falls back to the database removes it. ';
+    if (A.ext === 'hard') s += 'A synchronous external API caps you at its SLA; queue the call or degrade gracefully where the business allows. ';
+    if (A.db === 'single') s += 'A single database node is usually the weakest link: use zone-redundant HA. ';
+    if (A.regions > 1) s += 'Two active-active regions look spectacular on paper, but only if failures are independent, failover is automatic and fast, and data replication works under failure.';
+    else if (r.total >= 0.9995) s += 'To go beyond this, the next step is multi-region, plus the operational discipline that makes the maths true.';
+    $('a-story').innerHTML = s;
+    return r;
+  }
+  renderA();
+
+  window.__sdFramework = { estimate, avail, PRESETS };
+})();
+</script>
+</body>
+</html>

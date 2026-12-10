@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>.NET Production Scenarios: Starvation, Latency, Captive Dependencies</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #a16207; --c-soft: #fef9c3; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #422006; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  svg.chart { width: 100%; height: 190px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; }
+  svg.chart text { font: 11px "Segoe UI", sans-serif; fill: var(--muted); }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: .78rem; color: var(--muted); margin-top: 4px; }
+  .legend i { display: inline-block; width: 12px; height: 3px; margin-right: 4px; vertical-align: middle; }
+  .case { border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; margin: 10px 0; background: var(--card); }
+  .case h4 { margin: 0 0 6px; }
+  .case .clues { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 10px; }
+  .case .clues span { background: var(--c-soft); border-radius: 999px; padding: 2px 10px; font-size: .8rem; }
+  .case .opts { display: grid; gap: 6px; }
+  .case .opts button { text-align: left; font: inherit; font-size: .88rem; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); cursor: pointer; }
+  .case .opts button.right { border-color: var(--ok); background: color-mix(in srgb, var(--ok) 15%, transparent); }
+  .case .opts button.wrong { border-color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
+  .case .why { margin-top: 8px; font-size: .88rem; display: none; }
+  .case.done .why { display: block; }
+  #sc-score { font-weight: 700; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#a16207">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← .NET / C# topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🩺 .NET production scenarios</h1>
+    <p>Part 13 of the .NET / C# series. How to investigate the classic production incidents interviewers ask about: thread pool starvation, latency jumping after a release, captive dependencies, high GC, port exhaustion and slow queries, plus tuning a high-throughput API. With a thread pool starvation simulator and a diagnosis drill</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#method">1. How to approach an incident</a>
+    <a href="#tools">2. The diagnostics toolbox</a>
+    <a href="#starve">3. Thread pool starvation</a>
+    <a href="#sim">4. Starvation simulator ▶</a>
+    <a href="#latency">5. Latency 200 ms → 3 s after a release</a>
+    <a href="#captive">6. Captive dependency</a>
+    <a href="#throughput">7. High-throughput API tuning</a>
+    <a href="#drill">8. Diagnosis drill ▶</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="method">
+    <h2>1. How to approach an incident</h2>
+    <ol>
+      <li><b>Mitigate first</b>: roll back the release, scale out, fail over, shed load. Diagnose with the pressure off when possible.</li>
+      <li><b>Scope it</b>: which endpoints, instances, regions, tenants? Since when? What changed (deploy, config, traffic, dependency)?</li>
+      <li><b>Read the golden signals</b>: rate, errors, duration per endpoint and per dependency; saturation (CPU, thread pool queue, GC %, connection pools).</li>
+      <li><b>Form a hypothesis and prove it</b> with runtime data: counters, a trace, a dump of a bad instance. Don’t guess from code alone.</li>
+      <li><b>Fix, verify, prevent</b>: a regression test, an alert on the leading indicator, a post-incident review.</li>
+    </ol>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="tools">
+    <h2>2. The diagnostics toolbox</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Tool</th><th>Shows</th><th>Use for</th></tr>
+      <tr><td><code>dotnet-counters monitor</code></td><td>CPU, GC heap, % time in GC, allocation rate, <b>thread pool thread count and queue length</b>, lock contention, exceptions/s</td><td>First look, live, low overhead</td></tr>
+      <tr><td><code>dotnet-stack report</code></td><td>Managed stacks of all threads right now</td><td>"What are all threads doing?" (hundreds in <code>Task.Wait</code> = starvation)</td></tr>
+      <tr><td><code>dotnet-trace collect</code></td><td>CPU samples, events, allocations</td><td>Hot paths, where time goes, open in PerfView / VS / speedscope</td></tr>
+      <tr><td><code>dotnet-dump collect / analyze</code></td><td>Heap and threads: <code>clrstack -all</code>, <code>dumpheap -stat</code>, <code>gcroot</code>, <code>syncblk</code></td><td>Leaks, deadlocks, offline analysis</td></tr>
+      <tr><td>OpenTelemetry / App Insights</td><td>Distributed traces, dependency calls, exceptions per request</td><td>Which dependency got slow, N+1 patterns</td></tr>
+    </table></div>
+    <p>In Kubernetes, add the tools to a debug sidecar or use <code>kubectl debug</code> with an image that has them, sharing the process namespace; or enable <code>DOTNET_DbgEnableMiniDump</code> for dumps on crash.</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="starve">
+    <h2>3. Thread pool starvation</h2>
+<pre><span class="kw">// the bug: sync over async in a request path</span>
+public IActionResult Get(int id)
+{
+    var product = _client.GetProductAsync(id).Result;   <span class="kw">// blocks a thread pool thread for the whole call</span>
+    return Ok(product);
+}</pre>
+    <ul>
+      <li>Each blocked request holds a thread while waiting. The completion of the awaited task <b>also needs a thread pool thread</b> to run its continuation, and that work item waits in the same queue behind new requests.</li>
+      <li>The pool creates threads immediately up to the <b>minimum</b> (= number of cores), then injects new ones slowly (roughly one or two per second, by hill climbing). Under load, the queue grows faster than threads are added.</li>
+      <li>Symptoms: latency rises to seconds, <b>CPU stays low</b>, thread count climbs steadily, thread pool queue length is high, health checks time out and pods restart. It often appears only above a certain load.</li>
+      <li><b>Fix</b>: async all the way (<code>await</code>, no <code>.Result</code> / <code>.Wait()</code> / <code>GetAwaiter().GetResult()</code>), avoid sync I/O. <code>ThreadPool.SetMinThreads</code> only buys time.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="sim">
+    <h2>4. Starvation simulator ▶</h2>
+    <p class="lead">A 30-second simulation of the thread pool in a 4-core service. Each request does a little CPU work and calls a downstream service. Compare blocking (sync over async) with real async.</p>
+    <div class="form">
+      <label><span>Requests per second <b id="tp-rv"></b></span><input type="range" id="tp-r" min="10" max="600" step="10" value="150"></label>
+      <label><span>Downstream latency <b id="tp-dv"></b></span><input type="range" id="tp-d" min="10" max="500" step="10" value="100"></label>
+      <label><span>CPU per request <b id="tp-cv"></b></span><input type="range" id="tp-c" min="0.5" max="10" step="0.5" value="2"></label>
+      <label><span>Code</span><select id="tp-m"><option value="sync" selected>.Result (sync over async)</option><option value="async">await (async all the way)</option></select></label>
+      <label><span>Min threads (SetMinThreads) <b id="tp-minv"></b></span><input type="range" id="tp-min" min="4" max="200" step="4" value="4"></label>
+    </div>
+    <svg class="chart" id="tp-chart" viewBox="0 0 600 190" preserveAspectRatio="none"></svg>
+    <div class="legend"><span><i style="background:#2563eb"></i>threads</span><span><i style="background:#dc2626"></i>queue length</span><span><i style="background:#a16207"></i>p99 latency of completed requests (right axis)</span></div>
+    <div class="kpis" id="tp-kpis"></div>
+    <div class="callout info" id="tp-note"></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="latency">
+    <h2>5. Latency 200 ms → 3 s after a release</h2>
+    <ol>
+      <li><b>Roll back</b> if the correlation with the deploy is clear; then investigate the diff on a canary.</li>
+      <li><b>Where is the time?</b> Traces: is it in our code or in a dependency span? One endpoint or all?</li>
+      <li>If <b>all endpoints</b> slow and CPU is low: thread pool starvation (new sync-over-async, a lock, sync I/O), connection pool exhaustion (a leaked connection, a missing <code>using</code>), or a slow shared dependency.</li>
+      <li>If <b>CPU is high</b>: a hot loop, a regex with backtracking, serialization of a much larger payload, GC pressure (check % time in GC and allocation rate).</li>
+      <li>If <b>one endpoint</b>: new N+1 or a query without an index (look at the DB spans), a new remote call in a loop, missing cache.</li>
+      <li>Config changes count too: log level set to Debug, a new middleware, a retry policy without a timeout multiplying slow calls.</li>
+    </ol>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="captive">
+    <h2>6. Captive dependency</h2>
+<pre>builder.Services.AddSingleton&lt;PriceCache&gt;();          <span class="kw">// lives forever</span>
+builder.Services.AddScoped&lt;AppDbContext&gt;();          <span class="kw">// should live for one request</span>
+
+public class PriceCache(AppDbContext db) { … }         <span class="kw">// the singleton captures ONE DbContext for the whole app</span></pre>
+    <ul>
+      <li>A longer-lived service holding a shorter-lived one keeps it alive forever: here one <code>DbContext</code> is shared by all requests. Symptoms: "A second operation was started on this context instance", stale data, memory growth from tracked entities, random failures only under concurrency.</li>
+      <li>Same issue: a singleton holding an <code>HttpClient</code> created by a scoped handler, or a transient <code>IDisposable</code> resolved from the root provider.</li>
+      <li><b>Detect</b>: scope validation (<code>ValidateScopes</code> and <code>ValidateOnBuild</code>, on by default in Development) throws at startup. Keep it enabled in tests.</li>
+      <li><b>Fix</b>: make the consumer scoped, or inject <code>IServiceScopeFactory</code> / <code>IDbContextFactory&lt;T&gt;</code> and create a short-lived scope per operation.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="throughput">
+    <h2>7. High-throughput API tuning</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Area</th><th>What to do</th></tr>
+      <tr><td>Async</td><td>No blocking calls, no sync I/O (<code>AllowSynchronousIO</code> stays false), <code>CancellationToken</code> passed everywhere</td></tr>
+      <tr><td>Kestrel</td><td>Limits: <code>MaxConcurrentConnections</code>, <code>MaxRequestBodySize</code>, HTTP/2 streams per connection, keep-alive and header timeouts; usually the defaults are fine behind a proxy</td></tr>
+      <tr><td>Connection pools</td><td>DB <code>Max Pool Size</code> sized for concurrency, always dispose connections; <code>IHttpClientFactory</code> / <code>SocketsHttpHandler</code> with <code>PooledConnectionLifetime</code> and <code>MaxConnectionsPerServer</code></td></tr>
+      <tr><td>Allocations</td><td>Source-generated JSON, pooled buffers, avoid LINQ and string building on hot paths (high-performance lesson)</td></tr>
+      <tr><td>Caching</td><td>Output caching, <code>IMemoryCache</code> / Redis with stampede protection (HybridCache), ETags</td></tr>
+      <tr><td>Payloads</td><td>Pagination, projections, response compression (Brotli) where CPU allows, HTTP/2 or HTTP/3</td></tr>
+      <tr><td>Runtime</td><td>Server GC / DATAS, ReadyToRun, up-to-date .NET (each release brings free performance)</td></tr>
+      <tr><td>Proof</td><td>Load test (k6, Azure Load Testing, NBomber) with production-like data, then watch p99, not averages</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="drill">
+    <h2>8. Diagnosis drill ▶</h2>
+    <p class="lead">For each incident, pick the most likely root cause. Score: <span id="sc-score">0 / 0</span></p>
+    <div id="sc-cases"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>How do you confirm thread pool starvation?</summary>dotnet-counters shows the thread pool queue length high and the thread count rising slowly (about one or two per second) while CPU is low. A dump or dotnet-stack shows many threads blocked in Task.Wait, .Result, Monitor.Enter or sync I/O, with the same call stack. Then find and remove the blocking call; raising min threads is only a stopgap.</details>
+    <details><summary>Why does sync over async starve the pool even with enough CPU?</summary>The blocked thread waits for a task whose continuation must run on another thread pool thread. With every thread blocked, the continuations sit in the queue behind new requests, and the pool adds threads only slowly. Throughput collapses to the thread injection rate while CPU is idle.</details>
+    <details><summary>What is a captive dependency and how do you prevent it?</summary>A service with a longer lifetime holding a dependency with a shorter one, like a singleton holding a scoped DbContext. The short-lived service effectively becomes a singleton, causing concurrency bugs and stale state. Prevent with scope validation (ValidateScopes, ValidateOnBuild) and by using IServiceScopeFactory or factories inside singletons.</details>
+    <details><summary>Latency doubled after a release, nothing obvious in logs. Steps?</summary>Roll back or compare canary vs stable. Use traces to see which span grew (our code vs a dependency) and for which endpoints. Check saturation metrics: thread pool queue, GC % and allocation rate, connection pool usage, CPU. Profile the slow path with dotnet-trace on one instance. Then diff the release for the suspect: new blocking call, query change, serialization change, a new middleware, a log level.</details>
+    <details><summary>How do you tune an ASP.NET Core API for high throughput?</summary>Remove blocking and sync I/O, reuse connections (HttpClientFactory, DB pooling), reduce allocations (source-generated JSON, pooling), cache (output caching, HybridCache), keep payloads small, use Server GC and a current runtime, set sensible Kestrel limits, and validate with load tests looking at p99 and saturation metrics rather than averages.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 4. Starvation simulation ---------- */
+  function simulate(o) {
+    const DT = 2, END = 30000, CORES = 4, INJECT_MS = 500, MAXT = 1000;
+    const q = []; let qh = 0;                       // FIFO work queue (head index)
+    const timers = []; let th = 0;                  // downstream completions (FIFO: constant latency)
+    let threads = o.min, busy = [], free = o.min;   // busy: running or blocked jobs
+    let acc = 0, lastInject = 0, done = 0;
+    const lat = [], samples = [];
+    let window = [];
+    for (let now = DT; now <= END; now += DT) {
+      acc += o.rate * DT / 1000;
+      while (acc >= 1) { acc -= 1; q.push({ k: 'req', req: { t0: now } }); }
+      while (th < timers.length && timers[th].t <= now) { q.push({ k: 'cont', req: timers[th].req }); th++; }
+      // run CPU on active (non-blocked) jobs, shared across cores
+      const active = busy.filter(j => !j.blocked);
+      const speed = active.length > CORES ? CORES / active.length : 1;
+      const still = [];
+      for (const j of busy) {
+        if (j.blocked) { still.push(j); continue; }
+        j.rem -= DT * speed;
+        if (j.rem > 0) { still.push(j); continue; }
+        if (j.k === 'req') {
+          timers.push({ t: now + o.down, req: j.req });
+          if (o.mode === 'sync') { j.blocked = true; j.req.job = j; still.push(j); } else free++;
+        } else if (j.k === 'cont') {
+          if (o.mode === 'sync') { const b = j.req.job; b.blocked = false; b.k = 'finish'; b.rem = o.cpu / 2; }
+          else { lat.push([j.req.t0, now - j.req.t0]); done++; }
+          free++;
+        } else { lat.push([j.req.t0, now - j.req.t0]); done++; free++; }   // finish of a sync request
+      }
+      busy = still;
+      while (free > 0 && qh < q.length) {
+        const it = q[qh++]; free--;
+        busy.push({ k: it.k, req: it.req, rem: it.k === 'req' ? o.cpu / 2 : o.mode === 'sync' ? 0.05 : o.cpu / 2, blocked: false });
+      }
+      const qlen = q.length - qh;
+      if (qlen > 0 && free === 0 && threads < MAXT && now - lastInject >= INJECT_MS) { threads++; free++; lastInject = now; }
+      if (now % 250 === 0) {
+        window = lat.filter(l => l[0] + l[1] > now - 1000).map(l => l[1]).sort((a, b) => a - b);
+        samples.push({ t: now, threads, q: qlen, p99: window.length ? window[Math.floor(window.length * 0.99)] : null });
+      }
+      if (qh > 50000) { q.splice(0, qh); qh = 0; }
+    }
+    const last = lat.filter(l => l[0] >= 10000).map(l => l[1]).sort((a, b) => a - b);
+    const pct = p => last.length ? last[Math.min(last.length - 1, Math.floor(last.length * p))] : null;
+    const arrivedLate = Math.round(o.rate * 20);
+    return { samples, threads, done, p50: pct(0.5), p99: pct(0.99), throughput: last.length / 20, backlog: q.length - qh, arrivedLate, completedLate: last.length };
+  }
+  const fms = v => v == null ? '—' : v >= 1000 ? (v / 1000).toFixed(1) + ' s' : Math.round(v) + ' ms';
+  function draw(r) {
+    const W = 600, H = 190, P = 28;
+    const mx1 = Math.max(10, ...r.samples.map(s => Math.max(s.threads, s.q)));
+    const mx2 = Math.max(100, ...r.samples.map(s => s.p99 || 0));
+    const x = t => P + (t / 30000) * (W - 2 * P), y1 = v => H - 18 - v / mx1 * (H - 34), y2 = v => H - 18 - v / mx2 * (H - 34);
+    const line = (f, c) => '<polyline fill="none" stroke="' + c + '" stroke-width="2" points="' + r.samples.filter(s => f(s) != null).map(s => x(s.t).toFixed(1) + ',' + f(s).toFixed(1)).join(' ') + '"/>';
+    $('tp-chart').innerHTML = '<line x1="' + P + '" y1="' + (H - 18) + '" x2="' + (W - P) + '" y2="' + (H - 18) + '" stroke="currentColor" opacity=".2"/>' +
+      line(s => y1(s.threads), '#2563eb') + line(s => y1(s.q), '#dc2626') + line(s => s.p99 == null ? null : y2(s.p99), '#a16207') +
+      '<text x="2" y="14">' + Math.round(mx1) + '</text><text x="' + (W - P + 2) + '" y="14">' + fms(mx2) + '</text>' +
+      [0, 10, 20, 30].map(s => '<text x="' + (x(s * 1000) - 6) + '" y="' + (H - 4) + '">' + s + 's</text>').join('');
+  }
+  function render() {
+    const o = { rate: +$('tp-r').value, down: +$('tp-d').value, cpu: +$('tp-c').value, mode: $('tp-m').value, min: +$('tp-min').value };
+    $('tp-rv').textContent = o.rate; $('tp-dv').textContent = o.down + ' ms'; $('tp-cv').textContent = o.cpu + ' ms'; $('tp-minv').textContent = o.min;
+    const r = simulate(o);
+    draw(r);
+    const ideal = o.down + o.cpu;
+    const cpuLoad = o.rate * o.cpu / 4000;
+    const kept = r.throughput / o.rate;
+    $('tp-kpis').innerHTML = [['Throughput (10–30 s)', Math.round(r.throughput) + '/s', kept > 0.97 ? 'good' : kept > 0.7 ? 'meh' : 'bad', 'of ' + o.rate + '/s offered'], ['p50 / p99 latency', r.p50 == null ? 'stuck' : fms(r.p50) + ' / ' + fms(r.p99), r.p99 != null && r.p99 < ideal * 2 ? 'good' : r.p99 != null && r.p99 < 1000 ? 'meh' : 'bad', 'ideal ≈ ' + fms(ideal)], ['Threads at 30 s', r.threads, r.threads > 60 ? 'bad' : r.threads > 16 ? 'meh' : 'good', 'started at ' + o.min], ['CPU needed', Math.min(100, Math.round(cpuLoad * 100)) + '%', cpuLoad > 0.9 ? 'bad' : 'good', 'of 4 cores']]
+      .map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const needed = Math.ceil(o.rate * (o.down + o.cpu) / 1000) + 2;   // + threads to run the continuations
+    $('tp-note').innerHTML = cpuLoad > 0.95 ? 'The CPU itself is saturated: this is a capacity problem, not starvation. Scale out or reduce CPU per request.' :
+      o.mode === 'async' ? 'With <code>await</code>, a thread is used only for the ' + o.cpu + ' ms of CPU work; while waiting on the downstream call no thread is held, so ' + r.threads + ' threads serve ' + o.rate + ' req/s. This is why async scales.' :
+      kept < 0.97 || (r.p99 || 0) > ideal * 3 ? 'Blocking needs about ' + needed + ' threads (rate × latency) but the pool had ' + o.min + ' and adds about 2 per second. New requests and the continuations that would unblock them wait in the same queue, so latency climbs while CPU stays at ' + Math.round(cpuLoad * 100) + '%. ' + (o.min < needed ? 'Raising min threads to ' + needed + '+ hides it; awaiting fixes it.' : '') :
+      'At this load the pool keeps up' + (o.min >= needed ? ' because min threads (' + o.min + ') covers the ' + needed + ' blocked threads needed' : '') + '. Push the rate or latency up: the same code collapses suddenly once demand passes what the pool can inject.';
+    return r;
+  }
+  ['tp-r', 'tp-d', 'tp-c', 'tp-min'].forEach(id => { $(id).onchange = render; });
+  $('tp-m').onchange = render;
+  render();
+
+  /* ---------- 8. Drill ---------- */
+  const CASES = [
+    { t: 'p99 from 200 ms to 3 s after a release', clues: ['CPU 15%', 'thread count +2/s', 'ThreadPool queue 4,000', 'health checks time out'], opts: ['Database missing an index', 'New sync-over-async call (.Result) blocking thread pool threads', 'Gen2 GC pauses', 'Not enough pods'], a: 1, why: 'Low CPU with a growing queue and slowly rising thread count is the signature of starvation. A DB index issue would show slow DB spans, GC would show high % time in GC.' },
+    { t: 'Random “A second operation was started on this context instance” errors', clues: ['only under concurrent load', 'stale prices served', 'memory slowly grows'], opts: ['EF Core bug, upgrade', 'DbContext captured by a singleton (captive dependency)', 'SQL Server deadlocks', 'Connection string missing MARS'], a: 1, why: 'One DbContext shared across requests by a singleton: concurrent use, stale tracked entities and growing memory. Fix lifetimes; enable ValidateScopes.' },
+    { t: 'Pods restarting every few hours with OOMKilled', clues: ['GC heap grows steadily', 'gen2 count rising', 'dump: 2M OrderUpdated handler delegates'], opts: ['Limit too low, add memory', 'Event subscriptions to a static/singleton publisher never removed', 'LOH fragmentation', 'Thread stacks'], a: 1, why: 'Delegates kept by a long-lived publisher keep every subscriber alive: a classic event-handler leak (memory leaks lesson). gcroot on one instance confirms the path.' },
+    { t: 'Outbound calls failing with SocketException under load', clues: ['thousands of TIME_WAIT sockets', 'new HttpClient() in a repository', 'works in dev'], opts: ['Downstream service down', 'Port exhaustion from creating and disposing HttpClient per call', 'DNS outage', 'TLS certificate expired'], a: 1, why: 'Each disposed HttpClient leaves its socket in TIME_WAIT; under load the ephemeral ports run out. Use IHttpClientFactory or one shared client with PooledConnectionLifetime.' },
+    { t: 'Order list endpoint: 80 ms locally, 4 s in Azure', clues: ['401 SQL queries per request', 'each query 2 ms', 'DB CPU low'], opts: ['Azure SQL tier too small', 'N+1 from lazy loading, multiplied by network round trips', 'Missing output cache', 'JSON serialization'], a: 1, why: 'Hundreds of small queries are cheap on localhost and expensive with cloud latency. Use a projection or Include / AsSplitQuery (EF Core lesson).' },
+    { t: 'CPU at 90%, latency spikes every few seconds', clues: ['% time in GC 35%', 'allocation rate 2.5 GB/s', 'LOH size swinging'], opts: ['Need more cores', 'Large temporary buffers (request bodies to byte[]) churning the LOH and gen2', 'Thread pool starvation', 'Lock contention'], a: 1, why: 'High allocation of large buffers triggers gen2 GCs. Stream or pool buffers (ArrayPool, RecyclableMemoryStream), avoid ToArray on big streams.' }
+  ];
+  CASES.forEach((c, i) => { const k = (i * 3) % 4; c.opts = c.opts.slice(k).concat(c.opts.slice(0, k)); c.a = (c.a - k + 4) % 4; });   // vary answer positions
+  let score = 0, answered = 0;
+  function grade(i, choice) { return { right: CASES[i].a === choice, why: CASES[i].why }; }
+  $('sc-cases').innerHTML = CASES.map((c, i) => '<div class="case" id="sc' + i + '"><h4>' + (i + 1) + '. ' + c.t + '</h4><div class="clues">' + c.clues.map(x => '<span>' + x + '</span>').join('') + '</div><div class="opts">' + c.opts.map((o, j) => '<button data-i="' + i + '" data-j="' + j + '">' + o + '</button>').join('') + '</div><div class="why">' + c.why + '</div></div>').join('');
+  $('sc-cases').addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    const i = +b.dataset.i, j = +b.dataset.j, box = $('sc' + i);
+    if (box.classList.contains('done')) return;
+    const g = grade(i, j);
+    box.classList.add('done'); answered++; if (g.right) score++;
+    box.querySelectorAll('button').forEach((x, k) => { if (k === CASES[i].a) x.classList.add('right'); else if (k === j) x.classList.add('wrong'); });
+    $('sc-score').textContent = score + ' / ' + answered;
+  });
+
+  window.__scenSim = { simulate, grade, CASES };
+})();
+</script>
+</body>
+</html>

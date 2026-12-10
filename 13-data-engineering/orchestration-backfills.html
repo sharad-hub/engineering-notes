@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Orchestration &amp; Backfills: Airflow, ADF, Databricks Jobs, Step Functions, Idempotent Pipelines, Safe Backfills</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #9333ea; --c-soft: #f3e8ff; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #3b0764; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .code { font: .84rem/1.5 Consolas, monospace; background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 8px 12px; margin: 8px 0; white-space: pre; overflow-x: auto; }
+  .waves { display: flex; gap: 1px; height: 26px; margin: 8px 0 2px; border-radius: 6px; overflow: hidden; }
+  .waves div { flex: 1; background: var(--c); opacity: .85; }
+  .waves div.alt { opacity: .45; }
+  .waves div.daily { background: var(--warn); opacity: 1; }
+  .cap { display: flex; justify-content: space-between; font-size: .74rem; color: var(--muted); }
+  .runs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+  .runs button { font: inherit; font-size: .82rem; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--c); background: var(--card); color: var(--text); cursor: pointer; }
+  .runs button.reset { border-color: var(--border); color: var(--muted); }
+  table.tgt td.bad { color: var(--bad); font-weight: 700; } table.tgt td.ok { color: var(--ok); font-weight: 700; }
+  .dag { font: .8rem/1.6 Consolas, monospace; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; white-space: pre; overflow-x: auto; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#9333ea">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Data Engineering topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🎛️ Orchestration &amp; backfills</h1>
+    <p>Part 13 of the Data Engineering series. What an orchestrator does, Airflow’s architecture and its data intervals, catchup and asset-driven scheduling, Azure Data Factory, Databricks Jobs, Step Functions and other options, designing idempotent tasks, retries and SLAs, and planning a multi-year backfill without breaking production. With an idempotency simulator and a backfill planner</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#what">1. What orchestration is for</a>
+    <a href="#airflow">2. Airflow</a>
+    <a href="#others">3. ADF, Jobs, Step Functions &amp; co.</a>
+    <a href="#idem">4. Idempotent tasks</a>
+    <a href="#idemsim">5. Rerun simulator ▶</a>
+    <a href="#backfill">6. Planning a backfill</a>
+    <a href="#sim">7. Backfill planner ▶</a>
+    <a href="#ops">8. Operating pipelines</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="what">
+    <h2>1. What orchestration is for</h2>
+    <ul>
+      <li>An orchestrator <b>decides when and in what order</b> work runs and <b>tracks its state</b>: dependencies between tasks and pipelines, schedules and event triggers, retries, timeouts, alerts, run history, parameters, and reruns of a specific date.</li>
+      <li>It should <b>not do the heavy lifting</b>: tasks call Spark, SQL warehouses, dbt or containers. A worker that pulls millions of rows into Python memory is a design smell.</li>
+      <li>Good pipelines are <b>partitioned by time</b> (each run owns one interval of data), <b>idempotent</b> (rerunning gives the same result) and <b>observable</b> (you can tell what ran, for which interval, with which code version).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="airflow">
+    <h2>2. Airflow</h2>
+<pre>from airflow.sdk import dag, task                     <span class="kw"># Airflow 3 task SDK (airflow.decorators in Airflow 2)</span>
+from pendulum import datetime
+
+@dag(schedule="@daily", start_date=datetime(2025, 1, 1), catchup=False,
+     max_active_runs=3, default_args={"retries": 3, "retry_delay": 300}, tags=["orders"])
+def orders_daily():
+    @task
+    def extract(data_interval_start=None, data_interval_end=None):
+        <span class="kw"># each run owns [start, end): never use "now()" inside a task</span>
+        return run_spark("extract_orders.py", start=data_interval_start, end=data_interval_end)
+
+    @task
+    def transform(path: str): return run_spark("transform_orders.py", input=path)
+
+    @task
+    def publish(): refresh_semantic_model("sales")
+
+    transform(extract()) &gt;&gt; publish()
+
+orders_daily()</pre>
+    <ul>
+      <li><b>Components</b>: scheduler (creates DAG runs and queues tasks), executor (Celery, Kubernetes, local), workers, a metadata database, the web UI / API server, and in Airflow 3 a DAG processor. Managed: Amazon MWAA, Astronomer, Google Cloud Composer, and Apache Airflow jobs in Microsoft Fabric / ADF Workflow Orchestration Manager.</li>
+      <li><b>Data intervals</b>: a daily run for 2026-12-09 covers [12-09 00:00, 12-10 00:00) and starts after the interval ends. Tasks should read <code>data_interval_start/end</code> (or the logical date) instead of the wall clock, which is what makes reruns and backfills correct.</li>
+      <li><b>catchup</b>: when true, the scheduler creates runs for every missed interval since <code>start_date</code>; most teams set it false and run backfills explicitly.</li>
+      <li><b>Asset (dataset) scheduling</b>: a DAG can run when upstream tasks update an asset (<code>schedule=[Asset("s3://lake/silver/orders")]</code>) instead of on a clock: cross-team dependencies without sensors.</li>
+      <li><b>Dynamic task mapping</b>: <code>process.expand(file=list_files())</code> creates one task per item at runtime.</li>
+      <li>Keep XCom for small values (paths, counts), use pools to limit concurrency against fragile systems, and avoid heavy top-level code in DAG files (the processor parses them constantly).</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="others">
+    <h2>3. ADF, Jobs, Step Functions &amp; co.</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Tool</th><th>Strengths</th><th>Watch out for</th></tr>
+      <tr><td><b>Azure Data Factory</b> / Fabric Data Factory pipelines</td><td>90+ connectors, Copy activity, self-hosted integration runtime for on-prem, schedule / <b>tumbling window</b> (per-interval, with dependencies and retries) / storage-event triggers, managed identity</td><td>Logic in JSON and expressions is hard to test; ForEach concurrency limits; costs per activity run and data movement hours</td></tr>
+      <tr><td><b>Databricks Jobs</b></td><td>Native for notebooks, wheels, SQL, dbt and pipelines; table-update and file-arrival triggers; repair runs that rerun only failed tasks</td><td>Orchestrating non-Databricks systems is limited</td></tr>
+      <tr><td><b>AWS Step Functions</b></td><td>Serverless state machines with retries/catch, direct integrations with Glue, EMR, Lambda, ECS, Athena; Map state for fan-out</td><td>Not time-interval aware: you pass dates yourself</td></tr>
+      <tr><td><b>MWAA / Airflow</b></td><td>Python DAGs, huge provider ecosystem, backfills and data intervals built in</td><td>You operate it (or pay for managed); scheduler latency</td></tr>
+      <tr><td><b>Glue workflows / triggers</b></td><td>Simple chains of Glue jobs and crawlers</td><td>Limited branching and observability</td></tr>
+      <tr><td><b>Dagster / Prefect</b></td><td>Asset-centric modelling, strong local testing, typed I/O</td><td>Smaller enterprise footprint than Airflow / ADF</td></tr>
+    </table></div>
+    <p>A common split: ADF or Lakeflow Connect for ingestion from sources, Databricks Jobs or dbt for transformation, and one top-level orchestrator (Airflow, ADF or Jobs) owning cross-system dependencies.</p>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="idem">
+    <h2>4. Idempotent tasks</h2>
+<pre><span class="kw"># BAD: rerunning 12-09 appends the same rows again</span>
+df.write.mode("append").saveAsTable("silver.orders")
+
+<span class="kw"># GOOD: the run replaces exactly the interval it owns</span>
+(df.write.mode("overwrite")
+   .option("replaceWhere", f"order_date &gt;= '{start}' AND order_date &lt; '{end}'")
+   .saveAsTable("silver.orders"))
+
+<span class="kw"># GOOD: keyed upsert; replays update rows to the same values</span>
+target.alias("t").merge(df.alias("s"), "t.order_id = s.order_id").whenMatchedUpdateAll().whenNotMatchedInsertAll().execute()</pre>
+    <ul>
+      <li><b>Deterministic inputs</b>: the run’s interval comes from parameters, not <code>now()</code>; source reads are bounded by that interval (or by a recorded offset/version).</li>
+      <li><b>Deterministic outputs</b>: overwrite the partition or interval the run owns (<code>replaceWhere</code>, dynamic partition overwrite, <code>INSERT OVERWRITE</code>), or MERGE by business key.</li>
+      <li><b>Atomic publish</b>: write to a staging location and swap, or rely on table-format commits, so readers never see half a run.</li>
+      <li>Side effects (emails, API calls, Kafka messages) need their own idempotency keys or a “sent” ledger.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="idemsim">
+    <h2>5. Rerun simulator ▶</h2>
+    <p class="lead">A daily task loads 1,000 orders per day into <code>silver.orders</code>. Run days, rerun them, and crash a run halfway, then compare the table with the truth.</p>
+    <div class="form">
+      <label><span>Write strategy</span><select id="ri-m"><option value="append" selected>append</option><option value="overwrite_all">overwrite whole table</option><option value="replace">overwrite the run’s day (replaceWhere)</option><option value="merge">MERGE on order_id</option></select></label>
+      <label><span>Interval source</span><select id="ri-i"><option value="param" selected>data_interval_start (parameter)</option><option value="now">date.today() - 1 inside the task</option></select></label>
+    </div>
+    <div class="runs" id="ri-runs"></div>
+    <div class="tablewrap" id="ri-table"></div>
+    <div class="callout info" id="ri-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="backfill">
+    <h2>6. Planning a backfill</h2>
+    <ol>
+      <li><b>Why and what</b>: new column, bug fix, new source? Define exactly which tables and date range change, and which downstream tables must be recomputed in turn.</li>
+      <li><b>Make the job interval-driven and idempotent</b> first; test it on one day and compare with the current output.</li>
+      <li><b>Chunk</b> the range (day, week or month per run) to balance overhead against blast radius and retry cost.</li>
+      <li><b>Limit concurrency</b> (max_active_runs, pools, ForEach batch count) to protect source systems, quotas and shared clusters; use separate job compute so daily runs aren’t starved.</li>
+      <li><b>Order</b>: oldest first when later data depends on earlier state (SCD2, running totals); newest first when recent data matters most to users.</li>
+      <li><b>Isolate</b>: write to a shadow table or branch, validate row counts, sums and key uniqueness against the old table, then swap, rather than overwriting live data in place for weeks.</li>
+      <li><b>Coordinate</b> with the daily schedule (avoid both writing the same partitions), with consumers (dashboards will change), and with storage maintenance (OPTIMIZE / VACUUM afterwards).</li>
+    </ol>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="sim">
+    <h2>7. Backfill planner ▶</h2>
+    <p class="lead">Plan a backfill of a daily table. See how many runs, how long it takes, what it costs and what could go wrong.</p>
+    <div class="form">
+      <label><span>Days to backfill <b id="bf-dv"></b></span><input type="range" id="bf-d" min="7" max="1095" step="1" value="730"></label>
+      <label><span>Data per day <b id="bf-gv"></b></span><input type="range" id="bf-g" min="0" max="3" step="0.05" value="1.3"></label>
+      <label><span>Chunk per run</span><select id="bf-c"><option value="1">1 day</option><option value="7" selected>1 week</option><option value="30">1 month</option><option value="365">1 year</option></select></label>
+      <label><span>Max concurrent runs <b id="bf-pv"></b></span><input type="range" id="bf-p" min="1" max="32" step="1" value="4"></label>
+      <label><span>Cluster per run</span><select id="bf-k"><option value="small">small: 4 workers, ~200 GB/h, $6/h</option><option value="medium" selected>medium: 8 workers, ~400 GB/h, $12/h</option><option value="large">large: 16 workers, ~800 GB/h, $24/h</option></select></label>
+      <label><span>Write mode</span><select id="bf-w"><option value="replace" selected>replaceWhere per chunk</option><option value="merge">MERGE</option><option value="append">append</option></select></label>
+      <label><span>Target</span><select id="bf-t"><option value="shadow" selected>shadow table, then swap</option><option value="live">live table in place</option></select></label>
+      <label class="ck"><input type="checkbox" id="bf-src"> Source is an operational database (max 4 concurrent queries)</label>
+      <label class="ck"><input type="checkbox" id="bf-scd"> Table is SCD2 / depends on previous days</label>
+    </div>
+    <div class="waves" id="bf-waves"></div>
+    <div class="cap"><span id="bf-cap1"></span><span id="bf-cap2"></span></div>
+    <div class="kpis" id="bf-kpis"></div>
+    <div class="code" id="bf-code"></div>
+    <div class="callout info" id="bf-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="ops">
+    <h2>8. Operating pipelines</h2>
+    <ul>
+      <li><b>Retries</b> with backoff for transient failures (throttling, spot loss); no retries for deterministic failures (bad schema), so they alert quickly.</li>
+      <li><b>Timeouts and SLAs</b>: a task that normally takes 10 minutes should time out at 60; alert when the gold table isn’t fresh by 07:00, not only when a task fails.</li>
+      <li><b>Sensors</b> waiting on files or upstream tasks should use deferrable / reschedule mode so they don’t hold worker slots, or be replaced by event and asset triggers.</li>
+      <li><b>Repair</b>: rerun only failed tasks and their downstream (Databricks repair run, Airflow clear with downstream, ADF rerun from failed activity).</li>
+      <li><b>CI/CD</b>: DAGs and pipeline definitions in Git, tested (DAG import tests, unit tests for transformations), deployed per environment with parameters, never edited in production.</li>
+      <li><b>Lineage and run metadata</b>: OpenLineage events from Airflow, Spark and dbt feed catalogs (Unity Catalog, Purview, Marquez) so you can answer “what breaks if this fails?”.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>What makes a pipeline idempotent?</summary>Each run processes a fixed, parameterized slice of input (an interval, offset range or table version) and writes its output so that repeating it produces the same state: overwrite the partition or interval it owns, or MERGE by business key, inside an atomic commit. It never derives its interval from the current time, and side effects carry idempotency keys.</details>
+    <details><summary>How would you backfill two years of data safely?</summary>Make the job interval-driven and idempotent, test one day against current output, then run in weekly or monthly chunks with limited concurrency on separate job compute, oldest first if there is state between days. Write to a shadow table or branch, validate counts, sums and key uniqueness per chunk, then swap atomically and recompute dependent tables. Pause conflicting daily writes or make them target the same idempotent partitions, and run OPTIMIZE and statistics afterwards.</details>
+    <details><summary>Explain Airflow’s logical date and data interval.</summary>Each DAG run represents a data interval. For a daily schedule, the run with logical date 2026-12-09 covers [2026-12-09, 2026-12-10) and is triggered after that interval ends, on 12-10. Tasks should use data_interval_start/end for what to process, so a rerun or backfill of that date processes the same slice regardless of when it executes.</details>
+    <details><summary>ADF tumbling window vs schedule trigger?</summary>A schedule trigger fires pipelines on a clock with no memory of past intervals. A tumbling window trigger creates one run per fixed, non-overlapping interval with the window start and end as parameters, supports backfill from a past start time, retries per window, concurrency limits and dependencies on other tumbling windows: the closest ADF equivalent to Airflow data intervals.</details>
+    <details><summary>When would you use event-driven instead of time-based scheduling?</summary>When data arrives irregularly or upstream finishes at varying times: file arrival triggers, table-update triggers, Airflow assets, or Event Grid. It cuts latency and avoids sensors polling. Keep a time-based safety net or freshness SLA so a missing event is noticed.</details>
+    <details><summary>Should the orchestrator run transformations itself?</summary>No. It should trigger and monitor compute that scales (Spark, SQL warehouses, dbt, containers) and pass parameters. Running heavy work inside Airflow workers or ADF expressions makes the orchestrator a bottleneck, hard to scale and hard to test.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  // ---------- rerun simulator ----------
+  // days 1..3; "now" advances one day per scheduled run; reruns happen later
+  const ACTIONS = [
+    { id: 'r1', label: 'Run day 1', day: 1 },
+    { id: 'r2', label: 'Run day 2', day: 2 },
+    { id: 'rr1', label: 'Rerun day 1 (bug fix)', day: 1, rerun: true },
+    { id: 'c3', label: 'Run day 3, crash halfway, retry', day: 3, crash: true },
+    { id: 'r3', label: 'Run day 3', day: 3 }
+  ];
+  function apply(st, a, mode, interval) {
+    st.clock = Math.max(st.clock, a.rerun ? st.clock + 1 : a.day + 1);   // wall clock when the task actually runs
+    const day = interval === 'now' ? st.clock - 1 : a.day;
+    if (a.rerun) st.code = 2;                                         // the bug fix is deployed, then day 1 is rerun
+    if (a.rerun) st.wantVer[a.day] = 2;
+    if (st.wantVer[a.day] === undefined) st.wantVer[a.day] = st.code;
+    const write = (rows, partial) => {
+      const n = partial ? rows / 2 : rows;
+      if (mode === 'overwrite_all') st.ver = {};
+      st.ver[day] = st.code;
+      if (mode === 'append') st.table[day] = (st.table[day] || 0) + n;
+      else if (mode === 'overwrite_all') { st.table = {}; st.table[day] = n; }
+      else if (mode === 'replace') st.table[day] = n;                       // atomic per commit: a crashed write commits nothing
+      else if (mode === 'merge') st.table[day] = Math.max(st.table[day] || 0, n);
+    };
+    if (a.crash) {
+      if (mode === 'append') st.table[day] = (st.table[day] || 0) + 500;  // plain Parquet append: half the files landed (no table format)
+      write(1000);
+    } else write(1000);
+    st.truth[a.day] = 1000;
+    st.log.push(a.label + (interval === 'now' && day !== a.day ? ' → processed day ' + day + ' (wall clock)' : ''));
+  }
+  let rs, riLast = [];
+  function resetRI() { rs = { table: {}, truth: {}, clock: 0, log: [], code: 1, ver: {}, wantVer: {} }; riLast = []; }
+  resetRI();
+  $('ri-runs').innerHTML = ACTIONS.map(a => '<button data-a="' + a.id + '">' + a.label + '</button>').join('') + '<button class="reset" data-a="reset">Reset</button>';
+  $('ri-runs').querySelectorAll('button').forEach(b => b.onclick = () => {
+    if (b.dataset.a === 'reset') resetRI(); else { riLast.push(b.dataset.a); apply(rs, ACTIONS.find(x => x.id === b.dataset.a), $('ri-m').value, $('ri-i').value); }
+    renderRI();
+  });
+  ['ri-m', 'ri-i'].forEach(id => { $(id).onchange = () => { const seq = riLast.slice(); resetRI(); seq.forEach(x => { riLast.push(x); apply(rs, ACTIONS.find(a => a.id === x), $('ri-m').value, $('ri-i').value); }); renderRI(); }; });
+  function renderRI() {
+    const days = [...new Set(Object.keys(rs.truth).concat(Object.keys(rs.table)).map(Number))].sort((a, b) => a - b);
+    let bad = 0;
+    $('ri-table').innerHTML = days.length ? '<table class="tgt"><tr><th>order_date</th><th>Rows in table</th><th>Should be</th><th>Written by logic</th><th>Should be</th><th></th></tr>' + days.map(d => {
+      const have = rs.table[d] || 0, want = rs.truth[d] || 0, v = rs.ver[d], wv = rs.wantVer[d];
+      const ok = have === want && (!have || v === wv); if (!ok) bad++;
+      return '<tr><td>day ' + d + '</td><td>' + have.toLocaleString() + '</td><td>' + want.toLocaleString() + '</td><td>' + (have ? 'v' + v : '–') + '</td><td>v' + wv + '</td><td class="' + (ok ? 'ok' : 'bad') + '">' + (ok ? '✓' : have > want ? 'duplicates' : have < want ? 'missing' : 'old logic') + '</td></tr>';
+    }).join('') + '</table>' : '<p class="legend">Click the run buttons above.</p>';
+    const m = $('ri-m').value, iv = $('ri-i').value, n = [];
+    if (!days.length) n.push('Start with “Run day 1”.');
+    if (m === 'append' && bad) n.push('Append is not idempotent: every rerun or retry adds the same rows again, and a crashed write leaves half a run behind.');
+    if (m === 'overwrite_all' && days.length > 1) n.push('Overwriting the whole table with one day’s data wipes every other day.');
+    if ((m === 'replace' || m === 'merge') && !bad && days.length) n.push('Each run owns its day, so reruns and retries converge to the same result. Table-format commits make the crashed attempt invisible.');
+    if (iv === 'now' && riLast.includes('rr1')) n.push('The rerun of day 1 used the wall clock and processed another day, so day 1 still has the buggy v1 logic: interval parameters, not now(), make reruns correct.');
+    $('ri-note').innerHTML = n.join(' ') || 'Table matches the truth.';
+    return { bad };
+  }
+  renderRI();
+
+  // ---------- backfill planner ----------
+  const CL = { small: { gbh: 200, cost: 6 }, medium: { gbh: 400, cost: 12 }, large: { gbh: 800, cost: 24 } };
+  function plan(o) {
+    const k = CL[o.cluster], notes = [], risks = [];
+    const runs = Math.ceil(o.days / o.chunk);
+    let par = o.parallel;
+    if (o.scd && par > 1) { risks.push('Each chunk depends on the state left by the previous one (SCD2 / running totals), so chunks must run oldest-first, one at a time: concurrency forced to 1.'); par = 1; }
+    if (o.opdb && par > 4) { risks.push('The operational source allows 4 concurrent queries: concurrency capped at 4 (more would slow the production application).'); par = 4; }
+    const gbRun = o.gb * Math.min(o.chunk, o.days);
+    const startupMin = 6;                                     // cluster start + job overhead
+    const runMin = gbRun / k.gbh * 60 + startupMin;
+    const waves = Math.ceil(runs / par);
+    const wallH = waves * runMin / 60;
+    const cost = runs * runMin / 60 * k.cost;
+    const overheadShare = startupMin / runMin;
+    if (overheadShare > 0.5) notes.push(Math.round(overheadShare * 100) + '% of each run is cluster start-up and overhead: use bigger chunks or a shared job cluster.');
+    if (runMin > 240) risks.push('Each run takes ' + (runMin / 60).toFixed(1) + ' h: a failure near the end loses a lot of work. Use smaller chunks.');
+    if (o.write === 'append') risks.push('Append is not idempotent: any retried chunk duplicates its data. Use replaceWhere or MERGE before starting.');
+    if (o.target === 'live') risks.push('Writing the live table in place means dashboards show a mix of old and new logic for ' + (wallH / 24 >= 1 ? (wallH / 24).toFixed(1) + ' days' : wallH.toFixed(1) + ' h') + ', and the daily job may collide with backfill chunks.');
+    else notes.push('Shadow table: validate each chunk (row counts, sums, key uniqueness vs the old table), then swap with one rename or a Delta / Iceberg branch merge.');
+    if (o.write === 'merge') notes.push('MERGE is idempotent but slower than replacing whole partitions for a full rebuild.');
+    if (gbRun > 2000) risks.push('One chunk processes ' + (gbRun / 1024).toFixed(1) + ' TB: expect large shuffles; check executor sizing first.');
+    notes.push('After the backfill: OPTIMIZE / compaction, statistics, and recompute downstream tables for the same range.');
+    return { runs, par, waves, runMin, wallH, cost, gbRun, notes, risks };
+  }
+  function renderBF() {
+    const o = { days: +$('bf-d').value, gb: Math.pow(10, +$('bf-g').value), chunk: +$('bf-c').value, parallel: +$('bf-p').value, cluster: $('bf-k').value, write: $('bf-w').value, target: $('bf-t').value, opdb: $('bf-src').checked, scd: $('bf-scd').checked };
+    $('bf-dv').textContent = o.days + ' (' + (o.days / 365).toFixed(1) + ' y)'; $('bf-gv').textContent = o.gb >= 100 ? Math.round(o.gb) + ' GB' : o.gb.toFixed(1) + ' GB'; $('bf-pv').textContent = o.parallel;
+    const r = plan(o);
+    const shown = Math.min(r.waves, 120);
+    $('bf-waves').innerHTML = Array.from({ length: shown }, (_, i) => '<div class="' + (i % 2 ? 'alt' : '') + '"></div>').join('');
+    $('bf-cap1').textContent = r.waves + ' waves of up to ' + r.par + ' runs';
+    $('bf-cap2').textContent = 'each run ≈ ' + Math.round(r.runMin) + ' min';
+    const dur = h => h < 1 ? Math.round(h * 60) + ' min' : h < 48 ? h.toFixed(1) + ' h' : (h / 24).toFixed(1) + ' days';
+    $('bf-kpis').innerHTML = [
+      ['Runs', r.runs.toLocaleString(), '', (r.gbRun >= 1024 ? (r.gbRun / 1024).toFixed(1) + ' TB' : Math.round(r.gbRun) + ' GB') + ' per run'],
+      ['Wall-clock time', dur(r.wallH), r.wallH > 72 ? 'bad' : r.wallH > 12 ? 'meh' : 'good', 'concurrency ' + r.par],
+      ['Compute cost', '$' + Math.round(r.cost).toLocaleString(), r.cost > 5000 ? 'meh' : 'good', 'job compute, rough'],
+      ['Risks', r.risks.length, r.risks.length > 1 ? 'bad' : r.risks.length ? 'meh' : 'good', r.risks.length ? 'see below' : 'none flagged']].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const end = new Date(Date.UTC(2026, 11, 1)), start = new Date(end.getTime() - o.days * 864e5);
+    const f = d => d.toISOString().slice(0, 10);
+    $('bf-code').textContent = '# Airflow 3 (Airflow 2: airflow dags backfill -s … -e … --max-active-runs …)\n' +
+      'airflow backfill create --dag-id orders_' + (o.chunk === 1 ? 'daily' : o.chunk === 7 ? 'weekly' : o.chunk === 30 ? 'monthly' : 'yearly') + '_backfill \\\n  --from-date ' + f(start) + ' --to-date ' + f(end) + ' \\\n  --max-active-runs ' + r.par + ' --reprocess-behavior failed' + (o.scd ? '\n# default order is oldest first: never add --run-backwards for stateful (SCD2) tables' : '') +
+      '\n\n# task writes only its own interval\n' + (o.write === 'replace' ? 'df.write.mode("overwrite").option("replaceWhere", f"order_date >= \'{start}\' AND order_date < \'{end}\'").saveAsTable("' + (o.target === 'shadow' ? 'silver.orders_v2' : 'silver.orders') + '")' : o.write === 'merge' ? 'DeltaTable.forName(spark, "' + (o.target === 'shadow' ? 'silver.orders_v2' : 'silver.orders') + '").merge(df, "t.order_id = s.order_id")…' : 'df.write.mode("append").saveAsTable("silver.orders")   # not idempotent!');
+    $('bf-note').innerHTML = (r.risks.length ? '<b>Risks:</b> ' + r.risks.join(' ') + '<br>' : '') + r.notes.join(' ');
+    return r;
+  }
+  ['bf-d', 'bf-g', 'bf-p'].forEach(id => { $(id).oninput = renderBF; });
+  ['bf-c', 'bf-k', 'bf-w', 'bf-t', 'bf-src', 'bf-scd'].forEach(id => { $(id).onchange = renderBF; });
+  renderBF();
+
+  window.__orchSim = { apply, plan, ACTIONS, fresh: () => ({ table: {}, truth: {}, clock: 0, log: [], code: 1, ver: {}, wantVer: {} }) };
+})();
+</script>
+</body>
+</html>

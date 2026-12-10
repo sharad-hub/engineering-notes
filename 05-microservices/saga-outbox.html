@@ -1,0 +1,657 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Saga &amp; Outbox Patterns</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #059669; --c-soft: #d1fae5; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #064e3b; } }
+  /* saga simulator */
+  .svcs { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-top: 12px; }
+  .svc { border: 2px solid var(--border); border-radius: 12px; padding: 8px 10px; background: var(--bg); transition: all .3s; min-height: 92px; }
+  .svc h4 { margin: 0 0 4px; font-size: .85rem; }
+  .svc .st { font: 600 .82rem Consolas, monospace; }
+  .svc .db { font-size: .7rem; color: var(--muted); }
+  .svc.fwd { border-color: var(--ok); background: var(--ok-soft); transform: translateY(-3px); }
+  .svc.fail { border-color: var(--bad); background: var(--bad-soft); transform: translateY(-3px); }
+  .svc.comp { border-color: var(--warn); background: var(--warn-soft); transform: translateY(-3px); }
+  .svc.retry { border-color: var(--info); background: var(--info-soft); transform: translateY(-3px); }
+  .svc.info { border-color: var(--c); background: var(--c-soft); transform: translateY(-3px); }
+  .svc.orch { border-style: dashed; }
+  .svc.hidden { display: none; }
+  .msglog { background: var(--code-bg); color: var(--code-text); border-radius: 10px; padding: 10px 12px; font: 12.5px/1.55 Consolas, monospace; height: 220px; overflow-y: auto; margin-top: 10px; }
+  .msglog div { animation: pop .3s ease; }
+  .msglog .fwd { color: #4ade80; } .msglog .fail { color: #f87171; } .msglog .comp { color: #fbbf24; } .msglog .retry { color: #c4b5fd; } .msglog .info { color: #5eead4; }
+  /* dual-write matrix */
+  .mx { width: 100%; border-collapse: separate; border-spacing: 6px; }
+  .mx th { background: transparent; font-size: .85rem; }
+  .mx td { padding: 0; border: none; }
+  .mx button { width: 100%; font: inherit; font-size: .85rem; padding: 10px 6px; border-radius: 8px; cursor: pointer; border: 2px solid transparent; font-weight: 700; }
+  .mx .good { background: var(--ok-soft); color: var(--ok); } .mx .bad { background: var(--bad-soft); color: var(--bad); } .mx .meh { background: var(--warn-soft); color: var(--warn); }
+  .mx button.sel { border-color: var(--text); }
+  @media (max-width: 860px) { .svcs { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#059669">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Microservices topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔁 Saga &amp; Outbox: consistency across microservices</h1>
+    <p>Why distributed transactions don't work, choreography vs orchestration, compensation, the transactional outbox and inbox, idempotency, stuck sagas, tooling in .NET and Azure, and real incidents</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#problem">1. The problem</a>
+    <a href="#saga">2. What a saga is</a>
+    <a href="#styles">3. Choreography vs orchestration</a>
+    <a href="#sim">4. Run a saga ▶</a>
+    <a href="#comp">5. Designing compensations</a>
+    <a href="#isolation">6. The missing "I": isolation</a>
+    <a href="#dual">7. The dual-write problem ▶</a>
+    <a href="#outbox">8. Transactional outbox</a>
+    <a href="#inbox">9. Inbox &amp; idempotent consumers</a>
+    <a href="#impl">10. Implementing in .NET / Azure</a>
+    <a href="#timeouts">11. Timeouts &amp; stuck sagas</a>
+    <a href="#obs">12. Observability &amp; testing</a>
+    <a href="#incidents">13. Real-world incidents</a>
+    <a href="#qa">14. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="problem">
+    <h2>1. The problem: one business action, many databases</h2>
+    <p class="lead">"Place order" touches Order, Inventory, Payment and Shipping. Each service owns its own database. There's <b>no shared transaction</b>, yet the business expects all-or-nothing.</p>
+    <figure class="fig">
+      <svg viewBox="0 0 720 190" width="100%" role="img" aria-label="Place order spans four services each with its own database; a failure at payment leaves inventory reserved and order pending">
+        <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>
+        <g font-size="12" text-anchor="middle">
+          <rect x="0" y="30" width="130" height="56" rx="10" fill="#dcfce7" stroke="#16a34a"/><text x="65" y="54" font-weight="700" style="fill:#1e293b">Order svc</text><text x="65" y="72" font-size="10.5" style="fill:#166534">order: PENDING ✓</text>
+          <rect x="190" y="30" width="130" height="56" rx="10" fill="#dcfce7" stroke="#16a34a"/><text x="255" y="54" font-weight="700" style="fill:#1e293b">Inventory svc</text><text x="255" y="72" font-size="10.5" style="fill:#166534">2 items reserved ✓</text>
+          <rect x="380" y="30" width="130" height="56" rx="10" fill="#fee2e2" stroke="#dc2626"/><text x="445" y="54" font-weight="700" style="fill:#1e293b">Payment svc</text><text x="445" y="72" font-size="10.5" style="fill:#991b1b">card declined ✗</text>
+          <rect x="570" y="30" width="130" height="56" rx="10" fill="#f1f5f9" stroke="#94a3b8"/><text x="635" y="54" font-weight="700" style="fill:#1e293b">Shipping svc</text><text x="635" y="72" font-size="10.5" style="fill:#64748b">never called</text>
+          <g font-size="10"><ellipse cx="65" cy="118" rx="40" ry="12" fill="#e2e8f0" stroke="#94a3b8"/><text x="65" y="122" style="fill:#1e293b">OrdersDb</text>
+          <ellipse cx="255" cy="118" rx="40" ry="12" fill="#e2e8f0" stroke="#94a3b8"/><text x="255" y="122" style="fill:#1e293b">StockDb</text>
+          <ellipse cx="445" cy="118" rx="40" ry="12" fill="#e2e8f0" stroke="#94a3b8"/><text x="445" y="122" style="fill:#1e293b">PayDb</text>
+          <ellipse cx="635" cy="118" rx="40" ry="12" fill="#e2e8f0" stroke="#94a3b8"/><text x="635" y="122" style="fill:#1e293b">ShipDb</text></g>
+        </g>
+        <g stroke="#64748b" stroke-width="1.8" marker-end="url(#a1)"><path d="M130 58 H188"/><path d="M320 58 H378"/><path d="M510 58 H568" stroke-dasharray="4 4"/></g>
+        <text x="0" y="160" font-size="11.5" style="fill:#dc2626" font-weight="700">Without a saga: the order is stuck PENDING forever, and 2 items are reserved for nobody.</text>
+        <text x="0" y="180" font-size="11.5" style="fill:#64748b">The local transactions committed and can't be rolled back. You need explicit compensating actions.</text>
+      </svg>
+    </figure>
+    <div class="callout bad"><b>Why not a distributed transaction (2PC / MSDTC)?</b> It holds locks across services until every participant votes, so one slow or unavailable service blocks everyone. Brokers and most cloud data stores (Service Bus with SQL, Cosmos DB, external payment APIs) don't take part in 2PC anyway. It couples availability, which is exactly what microservices try to avoid. <i>Azure SQL elastic transactions only span Azure SQL databases.</i></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="saga">
+    <h2>2. What a saga is</h2>
+    <p class="lead">A <b>saga</b> is a sequence of <b>local transactions</b>. Each one commits in its own service and triggers the next step through a message. If a step fails, the saga runs <b>compensating transactions</b> for the steps that already completed, in reverse order.</p>
+    <figure class="fig">
+      <svg viewBox="0 0 720 150" width="100%" role="img" aria-label="Forward steps T1 to T4 and compensations C3 to C1 running backward after a failure">
+        <defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#16a34a"/></marker>
+              <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#d97706"/></marker></defs>
+        <g font-size="11.5" text-anchor="middle">
+          <rect x="10" y="20" width="120" height="40" rx="8" fill="#16a34a"/><text x="70" y="45" style="fill:#fff">T1 Create order</text>
+          <rect x="170" y="20" width="120" height="40" rx="8" fill="#16a34a"/><text x="230" y="45" style="fill:#fff">T2 Reserve stock</text>
+          <rect x="330" y="20" width="120" height="40" rx="8" fill="#dc2626"/><text x="390" y="45" style="fill:#fff">T3 Charge card ✗</text>
+          <rect x="490" y="20" width="120" height="40" rx="8" fill="#cbd5e1"/><text x="550" y="45" style="fill:#475569">T4 Ship</text>
+          <rect x="10" y="95" width="120" height="40" rx="8" fill="#d97706"/><text x="70" y="120" style="fill:#fff">C1 Cancel order</text>
+          <rect x="170" y="95" width="120" height="40" rx="8" fill="#d97706"/><text x="230" y="120" style="fill:#fff">C2 Release stock</text>
+        </g>
+        <g stroke-width="2" fill="none"><path d="M130 40 H168" stroke="#16a34a" marker-end="url(#a2)"/><path d="M290 40 H328" stroke="#16a34a" marker-end="url(#a2)"/>
+          <path class="dash" d="M390 60 C390 115 330 115 292 115" stroke="#d97706" marker-end="url(#a3)"/><path class="dash" d="M170 115 H132" stroke="#d97706" marker-end="url(#a3)"/></g>
+        <text x="460" y="112" font-size="11" style="fill:#64748b">Failure at T3 → run C2, then C1.</text>
+        <text x="460" y="128" font-size="11" style="fill:#64748b">The end state is consistent ("cancelled"),</text>
+        <text x="460" y="144" font-size="11" style="fill:#64748b">not erased: compensation ≠ rollback.</text>
+      </svg>
+    </figure>
+    <div class="callout"><b>Sagas give you ACD, not ACID:</b> atomicity (eventually all or compensated), consistency, and durability, but <b>no isolation</b>. Other requests can see intermediate states (an order PENDING, stock reserved). You design for that explicitly (section 6).</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="styles">
+    <h2>3. Choreography vs orchestration</h2>
+    <div class="two">
+      <figure class="fig" style="margin:0">
+        <svg viewBox="0 0 340 240" width="100%" role="img" aria-label="Choreography: services react to each other's events with no central coordinator">
+          <defs><marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/></marker></defs>
+          <text x="170" y="16" text-anchor="middle" font-weight="700" font-size="13">Choreography: react to events</text>
+          <g font-size="11" text-anchor="middle">
+            <rect x="20" y="40" width="100" height="36" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="70" y="63" style="fill:#1e293b">Order</text>
+            <rect x="220" y="40" width="100" height="36" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="270" y="63" style="fill:#1e293b">Inventory</text>
+            <rect x="220" y="160" width="100" height="36" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="270" y="183" style="fill:#1e293b">Payment</text>
+            <rect x="20" y="160" width="100" height="36" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="70" y="183" style="fill:#1e293b">Shipping</text>
+          </g>
+          <g stroke="#7c3aed" stroke-width="1.8" fill="none" marker-end="url(#a4)">
+            <path class="dash" d="M120 52 H218"/><path class="dash" d="M270 76 V158"/><path class="dash" d="M220 178 H122"/><path class="dash" d="M70 160 V78"/>
+            <path class="dash" d="M230 170 C150 130 150 100 110 76"/>
+          </g>
+          <g font-size="9.5" style="fill:#7c3aed"><text x="170" y="46" text-anchor="middle">OrderCreated</text><text x="276" y="120">StockReserved</text><text x="170" y="196" text-anchor="middle">PaymentCompleted</text><text x="4" y="120">Shipped</text><text x="150" y="122" text-anchor="middle">PaymentFailed</text></g>
+          <text x="170" y="228" text-anchor="middle" font-size="10.5" style="fill:#64748b">The flow exists only in the sum of the subscriptions</text>
+        </svg>
+      </figure>
+      <figure class="fig" style="margin:0">
+        <svg viewBox="0 0 340 240" width="100%" role="img" aria-label="Orchestration: a central saga orchestrator sends commands and receives replies">
+          <defs><marker id="a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#059669"/></marker></defs>
+          <text x="170" y="16" text-anchor="middle" font-weight="700" font-size="13">Orchestration: a coordinator decides</text>
+          <g font-size="11" text-anchor="middle">
+            <rect x="105" y="95" width="130" height="50" rx="10" fill="#059669"/><text x="170" y="116" style="fill:#fff" font-weight="700">Order saga</text><text x="170" y="132" style="fill:#fff" font-size="9.5">state machine + saga DB</text>
+            <rect x="10" y="30" width="90" height="34" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="55" y="52" style="fill:#1e293b">Order</text>
+            <rect x="240" y="30" width="90" height="34" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="285" y="52" style="fill:#1e293b">Inventory</text>
+            <rect x="240" y="180" width="90" height="34" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="285" y="202" style="fill:#1e293b">Payment</text>
+            <rect x="10" y="180" width="90" height="34" rx="8" fill="#dcfce7" stroke="#16a34a"/><text x="55" y="202" style="fill:#1e293b">Shipping</text>
+          </g>
+          <g stroke="#059669" stroke-width="1.8" fill="none" marker-end="url(#a5)">
+            <path class="dash" d="M135 95 L90 66"/><path class="dash" d="M205 95 L250 66"/><path class="dash" d="M205 145 L250 178"/><path class="dash" d="M135 145 L90 178"/>
+          </g>
+          <g font-size="9.5" style="fill:#059669"><text x="215" y="78">ReserveStock</text><text x="222" y="170">ChargeCard</text><text x="20" y="170">ShipOrder</text><text x="40" y="88">Approve/Cancel</text></g>
+          <text x="170" y="232" text-anchor="middle" font-size="10.5" style="fill:#64748b">Commands out, replies back; the flow is in ONE place</text>
+        </svg>
+      </figure>
+    </div>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Choreography</th><th>Orchestration</th></tr>
+      <tr><td>Coupling</td><td>Loose: services only know events</td><td>The orchestrator knows every participant's commands</td></tr>
+      <tr><td>Seeing the flow</td><td class="n">Hard: spread across N services</td><td class="y">One state machine; easy to read, test and monitor</td></tr>
+      <tr><td>Adding a step</td><td>Add a subscriber (it's easy to miss compensations)</td><td>Edit the orchestrator</td></tr>
+      <tr><td>Risks</td><td>Cyclic event dependencies; nobody "owns" the outcome; hard to answer "where is order 1042?"</td><td>The orchestrator becomes a "god service" with too much logic; it needs durable state</td></tr>
+      <tr><td>Good for</td><td>Short flows (2–3 steps), with independent teams reacting to domain events</td><td><b>Business-critical, multi-step flows with compensations</b>: orders, payments, onboarding</td></tr>
+    </table></div>
+    <div class="callout ok"><b>Senior answer:</b> "Choreography for simple fan-out reactions to domain events; orchestration once there are more than about three steps or any compensation logic. The orchestrator stays thin: it coordinates, and the business rules stay in the services."</div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="sim">
+    <h2>4. Run a saga ▶</h2>
+    <p class="lead">Choose a style and a failure, then press <b>Run</b>. Green is a forward step, red a failure, orange a compensation, purple a retry.</p>
+    <div class="tabs" id="g-mode">
+      <button class="on" data-m="orch">🎼 Orchestration</button>
+      <button data-m="chor">💃 Choreography</button>
+    </div>
+    <div class="row">
+      <label>Failure: <select id="g-fail">
+        <option value="none">None: happy path</option>
+        <option value="stock">Inventory: out of stock</option>
+        <option value="payment">Payment: card declined</option>
+        <option value="shipping">Shipping: transient failure (after the pivot)</option>
+        <option value="crash">Crash mid-saga</option>
+        <option value="dup">Duplicate message delivered</option>
+      </select></label>
+      <button class="btn" id="g-run">▶ Run</button>
+      <button class="btn sec" id="g-step">Step</button>
+      <button class="btn sec" id="g-reset">Reset</button>
+    </div>
+    <div class="svcs">
+      <div class="svc orch" id="c-saga"><h4>🎼 Orchestrator</h4><div class="st"></div><div class="db">SagaDb (state + outbox)</div></div>
+      <div class="svc" id="c-order"><h4>🧾 Order</h4><div class="st"></div><div class="db">OrdersDb</div></div>
+      <div class="svc" id="c-inv"><h4>📦 Inventory</h4><div class="st"></div><div class="db">StockDb</div></div>
+      <div class="svc" id="c-pay"><h4>💳 Payment</h4><div class="st"></div><div class="db">PayDb</div></div>
+      <div class="svc" id="c-ship"><h4>🚚 Shipping</h4><div class="st"></div><div class="db">ShipDb</div></div>
+    </div>
+    <div class="msglog" id="g-log"></div>
+    <div class="simnote" id="g-note">Pick a scenario and press Run.</div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="comp">
+    <h2>5. Designing compensations</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Semantic, not technical, undo:</b> you can't "un-send" an email or "un-charge" a card. You send a correction or issue a <b>refund</b>, which is a new business fact.</li>
+          <li><b>Idempotent:</b> compensations are delivered at-least-once too. "Release reservation 1042" twice must release it once.</li>
+          <li><b>Must eventually succeed:</b> a compensation can't be allowed to "fail and stop". Retry with backoff, and escalate to a human after N attempts (alert, dashboard, manual action).</li>
+          <li><b>Commutative where possible:</b> a compensation might arrive <b>before</b> the action it undoes (reordering). "Release" for an unknown reservation records a tombstone, so a late "Reserve" gets ignored.</li>
+        </ul>
+      </div>
+      <div class="callout info" style="margin:0"><b>Order the steps: compensatable → pivot → retriable</b>
+        <ol>
+          <li><b>Compensatable</b> steps can be undone: create order, reserve stock, authorize payment.</li>
+          <li>The <b>pivot</b> is the go/no-go point. Once it succeeds, the saga <b>will</b> complete (e.g. capture payment).</li>
+          <li><b>Retriable</b> steps come after the pivot and are retried until they succeed, never compensated (schedule shipment, send confirmation).</li>
+        </ol>
+        Put risky, likely-to-fail checks (stock, fraud, card authorization) <b>early</b>, and irreversible side effects (emails, shipping labels) <b>late</b>.</div>
+    </div>
+    <div class="tablewrap"><table>
+      <tr><th>Step</th><th>Action</th><th>Compensation</th><th>Type</th></tr>
+      <tr><td>1</td><td>Create order (PENDING)</td><td>Mark order CANCELLED (+ reason)</td><td>Compensatable</td></tr>
+      <tr><td>2</td><td>Reserve stock (with expiry)</td><td>Release reservation</td><td>Compensatable</td></tr>
+      <tr><td>3</td><td>Authorize payment (hold funds)</td><td>Void authorization</td><td>Compensatable</td></tr>
+      <tr><td>4</td><td><b>Capture payment</b></td><td>(refund only through a separate business process)</td><td><b>Pivot</b></td></tr>
+      <tr><td>5</td><td>Schedule shipment</td><td>none: retry until success</td><td>Retriable</td></tr>
+      <tr><td>6</td><td>Approve order + send email</td><td>none</td><td>Retriable</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="isolation">
+    <h2>6. The missing "I": handling isolation anomalies</h2>
+    <p class="lead">While a saga runs, other sagas and queries see its half-done state. Typical anomalies are <b>dirty reads</b> (selling stock that's only "reserved" by a saga about to fail) and <b>lost updates</b> (two sagas overwrite the same record).</p>
+    <div class="tablewrap"><table>
+      <tr><th>Countermeasure</th><th>How</th><th>Example</th></tr>
+      <tr><td><b>Semantic lock</b></td><td>A status flag marks a record as "in a saga"; other operations respect it</td><td>Order <code>PENDING</code> can't be edited or shipped; the UI shows "processing"</td></tr>
+      <tr><td><b>Commutative updates</b></td><td>Design operations so their order doesn't matter</td><td>Increment/decrement stock instead of "set stock = X"</td></tr>
+      <tr><td><b>Pessimistic view</b></td><td>Reorder steps so dirty reads are harmless</td><td>Show "available = stock − reserved"; never promise reserved stock</td></tr>
+      <tr><td><b>Reread / version</b></td><td>Optimistic concurrency: check that the record hasn't changed before updating</td><td><code>rowversion</code> / ETag on the saga state and on aggregates</td></tr>
+      <tr><td><b>By value</b></td><td>Choose the strategy by risk: high-value flows use distributed locks or synchronous checks</td><td>Orders over $10k go through a stricter path</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="dual">
+    <h2>7. The dual-write problem ▶</h2>
+    <p class="lead">Every saga step does two things: <b>commit to its database</b> and <b>publish a message</b>. Without care, a crash between them silently breaks the saga. Click any cell to see what happens.</p>
+    <div class="tablewrap"><table class="mx" id="mx">
+      <tr><th></th><th>💥 Crash between the two steps</th><th>📡 Broker unavailable</th><th>🗄 DB commit fails</th></tr>
+    </table></div>
+    <div class="simnote" id="mx-note">👆 Click a cell.</div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="outbox">
+    <h2>8. Transactional outbox</h2>
+    <p class="lead">Write the outgoing message to an <b>Outbox table in the same local transaction</b> as the business change. A separate <b>relay</b> publishes the outbox rows to the broker. The state change and the intent to publish are now atomic.</p>
+<pre class="hl">// 1) In the service: ONE SaveChanges = ONE transaction for both rows
+var order = Order.Create(cmd);
+db.Orders.Add(order);
+db.Outbox.Add(new OutboxMessage
+{
+    Id = Guid.NewGuid(),                                   // becomes the MessageId (dedupe key)
+    Type = nameof(OrderCreated),
+    Payload = JsonSerializer.Serialize(new OrderCreated(order.Id, order.Total, order.Lines)),
+    CorrelationId = order.Id.ToString(),                   // saga id travels with every message
+    CreatedAt = DateTime.UtcNow
+});
+await db.SaveChangesAsync(ct);</pre>
+<pre class="hl">// 2) The relay: a BackgroundService that publishes pending rows
+public sealed class OutboxRelay(IServiceScopeFactory scopes, ServiceBusSender sender, ILogger&lt;OutboxRelay&gt; log) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        while (await timer.WaitForNextTickAsync(ct))
+        {
+            await using var scope = scopes.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService&lt;OrdersDb&gt;();
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+
+            // UPDLOCK + READPAST: several relay instances can run without grabbing the same rows
+            var batch = await db.Outbox
+                .FromSql($"SELECT TOP (100) * FROM Outbox WITH (UPDLOCK, READPAST, ROWLOCK) WHERE SentAt IS NULL ORDER BY CreatedAt")
+                .ToListAsync(ct);
+
+            foreach (var m in batch)
+            {
+                await sender.SendMessageAsync(new ServiceBusMessage(m.Payload)
+                {
+                    MessageId = m.Id.ToString(), Subject = m.Type, CorrelationId = m.CorrelationId
+                }, ct);
+                m.SentAt = DateTime.UtcNow;
+            }
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+            // Crash after Send but before Commit → rows re-sent next time → DUPLICATES (by design).
+            // Same MessageId + Service Bus duplicate detection + consumer inbox absorb them.
+        }
+    }
+}</pre>
+    <div class="tablewrap"><table>
+      <tr><th>Design point</th><th>Guidance</th></tr>
+      <tr><td>Delivery guarantee</td><td><b>At-least-once</b>. Never "exactly once": consumers must be idempotent (section 9).</td></tr>
+      <tr><td>Ordering</td><td>Ordered per relay, but parallel relays plus READPAST can reorder. For per-aggregate order, use a single relay (leader election) or Service Bus <b>sessions</b> keyed by aggregate id.</td></tr>
+      <tr><td>Latency</td><td>The polling interval adds delay (around 1 s). Lower it, or trigger the relay right after commit and keep polling as a safety net.</td></tr>
+      <tr><td>Cleanup</td><td>Delete or archive sent rows after N days; index <code>(SentAt, CreatedAt)</code>.</td></tr>
+      <tr><td>Poison rows</td><td>Track attempts; after N failures mark the row failed and alert, so one bad row can't block the queue forever.</td></tr>
+      <tr><td>Alternatives to polling</td><td><b>CDC</b> (Debezium, SQL Server CDC) reading the outbox table; <b>Cosmos DB</b>: write the event document in the same <b>transactional batch</b> (same partition key) and publish from the <b>change feed</b>.</td></tr>
+      <tr><td>Libraries</td><td>MassTransit and NServiceBus ship an outbox and inbox (EF Core / SQL), so you don't have to build them yourself.</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="inbox">
+    <h2>9. Inbox &amp; idempotent consumers</h2>
+    <p class="lead">Outbox gives <b>at-least-once</b> publishing. The consumer's job is to make the <b>effect</b> happen exactly once.</p>
+<pre class="hl">// Consume → change state → publish next event, all in ONE local transaction (inbox + outbox)
+public async Task HandleAsync(ChargePayment cmd, string messageId, CancellationToken ct)
+{
+    if (await db.Inbox.AnyAsync(i =&gt; i.MessageId == messageId, ct)) return;   // fast path: already processed
+
+    db.Inbox.Add(new InboxMessage(messageId, DateTime.UtcNow));               // PK on MessageId = hard guarantee
+    var result = await gateway.ChargeAsync(cmd.OrderId, cmd.Amount,
+        idempotencyKey: $"order-{cmd.OrderId}-charge", ct);                    // external side effect: idempotency key!
+    db.Payments.Add(Payment.From(result));
+    db.Outbox.Add(OutboxMessage.For(result.Succeeded
+        ? new PaymentCompleted(cmd.OrderId, result.Id)
+        : new PaymentFailed(cmd.OrderId, result.Reason), correlationId: cmd.OrderId));
+
+    await db.SaveChangesAsync(ct);   // a concurrent duplicate fails on the Inbox PK → nothing committed twice
+}</pre>
+    <div class="callout warn"><b>External APIs are the hard part.</b> Your DB transaction can't include the payment gateway. If you charge and then crash before commit, the redelivery charges <b>again</b> unless the gateway supports an <b>idempotency key</b> (Stripe, Adyen and most PSPs do). Derive the key from business identity (order id + step), not from a random value.</div>
+    <p>More idempotency techniques: natural upserts (<code>MERGE</code> by business key), version checks ("apply only if incoming.Version &gt; current.Version"), and state-machine guards ("ignore <i>ShipOrder</i> if the order is already SHIPPED"). See also <a href="../04-azure-cloud/servicebus-deep-dive.html#dupes">Service Bus duplicates</a>.</p>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="impl">
+    <h2>10. Implementing sagas in .NET / Azure</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Option</th><th>Style</th><th>State</th><th>Good fit</th></tr>
+      <tr><td><b>MassTransit</b> state machine sagas</td><td>Orchestration (event-driven state machine)</td><td>EF Core, Redis, Cosmos, Mongo</td><td>.NET microservices on Service Bus or RabbitMQ; built-in outbox and inbox. Recent major versions are commercially licensed, so check before adopting.</td></tr>
+      <tr><td><b>NServiceBus</b> sagas</td><td>Orchestration</td><td>SQL, Cosmos, etc.</td><td>Enterprise; outbox, timeouts, ServicePulse monitoring (commercial)</td></tr>
+      <tr><td><b>Azure Durable Functions</b></td><td>Orchestration as code (async/await)</td><td>Managed (Storage / MSSQL / Netherite / DTS)</td><td>Azure-native workflows; very readable compensation logic</td></tr>
+      <tr><td><b>Dapr Workflow</b> / <b>Temporal</b></td><td>Orchestration as code</td><td>Managed by the engine</td><td>Polyglot, long-running workflows on AKS</td></tr>
+      <tr><td><b>Logic Apps</b></td><td>Visual orchestration</td><td>Managed</td><td>Integration-heavy flows (SaaS connectors)</td></tr>
+      <tr><td>Hand-rolled</td><td>Either</td><td>Your SagaState table</td><td>Simple flows; you own retries, timeouts and concurrency</td></tr>
+    </table></div>
+    <h3>Durable Functions: compensation reads like normal code</h3>
+<pre class="hl">[Function(nameof(OrderSaga))]
+public static async Task&lt;string&gt; OrderSaga([OrchestrationTrigger] TaskOrchestrationContext ctx)
+{
+    var order = ctx.GetInput&lt;OrderRequest&gt;()!;
+    var retry = TaskOptions.FromRetryPolicy(new RetryPolicy(
+        maxNumberOfAttempts: 5, firstRetryInterval: TimeSpan.FromSeconds(5), backoffCoefficient: 2));
+    var compensations = new Stack&lt;Func&lt;Task&gt;&gt;();
+
+    try
+    {
+        await ctx.CallActivityAsync(nameof(ReserveStock), order, retry);
+        compensations.Push(() =&gt; ctx.CallActivityAsync(nameof(ReleaseStock), order, retry));
+
+        await ctx.CallActivityAsync(nameof(AuthorizePayment), order, retry);
+        compensations.Push(() =&gt; ctx.CallActivityAsync(nameof(VoidAuthorization), order, retry));
+
+        await ctx.CallActivityAsync(nameof(CapturePayment), order, retry);        // PIVOT
+        compensations.Clear();                                                    // past the point of no return
+
+        await ctx.CallActivityAsync(nameof(ScheduleShipment), order, TaskOptions.FromRetryPolicy(
+            new RetryPolicy(maxNumberOfAttempts: 50, firstRetryInterval: TimeSpan.FromMinutes(1), backoffCoefficient: 1.5)));
+        await ctx.CallActivityAsync(nameof(ApproveOrder), order, retry);
+        return "Approved";
+    }
+    catch (TaskFailedException ex)
+    {
+        while (compensations.Count &gt; 0) await compensations.Pop()();              // reverse order
+        await ctx.CallActivityAsync(nameof(CancelOrder), new CancelRequest(order.Id, ex.Message), retry);
+        return "Cancelled";
+    }
+}
+// The orchestration is replayed from its history after a crash: it resumes exactly where it was.
+// Rule: orchestrator code must be deterministic (no DateTime.Now, Guid.NewGuid or I/O; use ctx.CurrentUtcDateTime).</pre>
+    <h3>MassTransit: the saga as a state machine</h3>
+<pre class="hl">public class OrderState : SagaStateMachineInstance
+{
+    public Guid CorrelationId { get; set; }          // = OrderId
+    public string CurrentState { get; set; } = default!;
+    public decimal Total { get; set; }
+    public byte[] RowVersion { get; set; } = default!; // optimistic concurrency
+}
+
+public class OrderStateMachine : MassTransitStateMachine&lt;OrderState&gt;
+{
+    public State Reserving { get; private set; } = null!;
+    public State Charging { get; private set; } = null!;
+    public State Shipping { get; private set; } = null!;
+    public Event&lt;OrderSubmitted&gt; Submitted { get; private set; } = null!;
+    public Event&lt;StockReserved&gt; StockReserved { get; private set; } = null!;
+    public Event&lt;StockUnavailable&gt; StockUnavailable { get; private set; } = null!;
+    public Event&lt;PaymentCompleted&gt; PaymentCompleted { get; private set; } = null!;
+    public Event&lt;PaymentFailed&gt; PaymentFailed { get; private set; } = null!;
+    public Event&lt;ShipmentScheduled&gt; ShipmentScheduled { get; private set; } = null!;
+
+    public OrderStateMachine()
+    {
+        InstanceState(x =&gt; x.CurrentState);
+        Event(() =&gt; Submitted, e =&gt; e.CorrelateById(m =&gt; m.Message.OrderId));
+        Event(() =&gt; StockReserved, e =&gt; e.CorrelateById(m =&gt; m.Message.OrderId));
+        Event(() =&gt; StockUnavailable, e =&gt; e.CorrelateById(m =&gt; m.Message.OrderId));
+        Event(() =&gt; PaymentCompleted, e =&gt; e.CorrelateById(m =&gt; m.Message.OrderId));
+        Event(() =&gt; PaymentFailed, e =&gt; e.CorrelateById(m =&gt; m.Message.OrderId));
+        Event(() =&gt; ShipmentScheduled, e =&gt; e.CorrelateById(m =&gt; m.Message.OrderId));
+
+        Initially(
+            When(Submitted)
+                .Then(c =&gt; c.Saga.Total = c.Message.Total)
+                .Publish(c =&gt; new ReserveStock(c.Saga.CorrelationId, c.Message.Lines))
+                .TransitionTo(Reserving));
+
+        During(Reserving,
+            When(StockReserved)
+                .Publish(c =&gt; new ChargePayment(c.Saga.CorrelationId, c.Saga.Total))
+                .TransitionTo(Charging),
+            When(StockUnavailable)
+                .Publish(c =&gt; new CancelOrder(c.Saga.CorrelationId, "OutOfStock"))
+                .Finalize());
+
+        During(Charging,
+            When(PaymentCompleted)
+                .Publish(c =&gt; new ScheduleShipment(c.Saga.CorrelationId))
+                .TransitionTo(Shipping),
+            When(PaymentFailed)
+                .Publish(c =&gt; new ReleaseStock(c.Saga.CorrelationId))              // compensate
+                .Publish(c =&gt; new CancelOrder(c.Saga.CorrelationId, "PaymentDeclined"))
+                .Finalize());
+
+        During(Shipping,
+            When(ShipmentScheduled)
+                .Publish(c =&gt; new ApproveOrder(c.Saga.CorrelationId))
+                .Finalize());
+
+        SetCompletedWhenFinalized();
+    }
+}
+
+// Registration: saga state in SQL + transactional outbox, on Azure Service Bus
+builder.Services.AddMassTransit(x =&gt;
+{
+    x.AddSagaStateMachine&lt;OrderStateMachine, OrderState&gt;()
+     .EntityFrameworkRepository(r =&gt; { r.ConcurrencyMode = ConcurrencyMode.Optimistic; r.ExistingDbContext&lt;SagaDb&gt;(); });
+    x.AddEntityFrameworkOutbox&lt;SagaDb&gt;(o =&gt; { o.UseSqlServer(); o.UseBusOutbox(); });
+    x.UsingAzureServiceBus((ctx, cfg) =&gt;
+    {
+        cfg.Host(builder.Configuration.GetConnectionString("ServiceBus"));
+        cfg.ConfigureEndpoints(ctx);
+    });
+});</pre>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="timeouts">
+    <h2>11. Timeouts &amp; stuck sagas</h2>
+    <p class="lead">A saga waiting for a reply that never comes is <b>stuck</b>: the order stays PENDING and the stock stays reserved. Every wait needs a deadline.</p>
+    <ul>
+      <li><b>Saga timeouts:</b> when entering "awaiting payment", schedule a <code>PaymentTimeout</code> message for 15 minutes later (Service Bus scheduled messages, MassTransit <code>Schedule</code>, or a Durable Functions timer raced against an external event with <code>Task.WhenAny</code>). When it fires and the state is still Charging, compensate.</li>
+      <li><b>Reservations with expiry</b>: inventory holds expire on their own after 30 minutes, a safety net even if the saga is lost.</li>
+      <li><b>Stuck-saga detector:</b> query the saga store regularly and alert.</li>
+    </ul>
+<pre class="hl">-- Sagas that have been in the same state too long (run every 5 min → alert)
+SELECT CurrentState, COUNT(*) AS Count, MIN(UpdatedAt) AS Oldest
+FROM OrderSagaState
+WHERE CurrentState NOT IN ('Final')
+  AND UpdatedAt &lt; DATEADD(MINUTE, -30, SYSUTCDATETIME())
+GROUP BY CurrentState;</pre>
+    <div class="callout"><b>Ops dashboard:</b> sagas by state and age, compensations in progress, failed compensations (these need a human), and per-saga drill-down (the message timeline by CorrelationId). Give support staff a safe "retry step" or "force cancel" action, rather than letting them edit the database by hand.</div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="obs">
+    <h2>12. Observability &amp; testing</h2>
+    <div class="two">
+      <div>
+        <h3>Observability</h3>
+        <ul>
+          <li><b>CorrelationId = saga id</b> on every command, event, log line and span. "Where is order 1042?" should be one query.</li>
+          <li>Distributed tracing: W3C trace context through the message properties, so you see the whole saga as one trace.</li>
+          <li>Metrics: sagas started, completed and compensated per minute; time-to-complete percentiles; current count per state; outbox backlog (unsent rows, oldest age); DLQ counts.</li>
+          <li>Alerts: compensation rate spike, stuck sagas, outbox age over 1 minute, any failed compensation.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Testing</h3>
+        <ul>
+          <li><b>State machine unit tests</b> for every transition (MassTransit test harness, the Durable Functions unit-testing approach).</li>
+          <li><b>Failure injection</b> at every step: declined, timeout, crash after commit but before publish.</li>
+          <li><b>Duplicate and out-of-order delivery</b> tests: send every message twice and in swapped order, and assert the same final state.</li>
+          <li><b>Contract tests</b> for message schemas between services.</li>
+          <li>A <b>reconciliation job</b> in production: orders PENDING too long, payments without orders, reservations without orders.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="incidents">
+    <h2>13. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>Orders stuck in PENDING; stock "reserved" for weeks</td><td>The API committed the order, then crashed before publishing OrderCreated (dual write)</td><td>Transactional outbox; reservations with expiry; a stuck-saga alert</td></tr>
+      <tr><td>Customers charged twice</td><td>The payment consumer was redelivered after the gateway call but before its commit; no idempotency key</td><td>Gateway idempotency key from the order id; inbox</td></tr>
+      <tr><td>Refund issued but order still shows "Approved"</td><td>Compensation event handled out of order: "Cancel" arrived before "Approve"</td><td>State-machine guards; version checks; sessions per order</td></tr>
+      <tr><td>Nobody could explain why order 1042 was cancelled</td><td>Choreography across 7 services with no correlation id in the logs</td><td>Correlation id everywhere; an orchestrator for that flow; a saga audit trail</td></tr>
+      <tr><td>Outbox table grew to 40M rows and inserts slowed down</td><td>No cleanup; relay query without an index</td><td>Archive or delete sent rows; index <code>(SentAt, CreatedAt)</code></td></tr>
+      <tr><td>Saga state overwritten and steps skipped</td><td>Two replies processed concurrently for the same saga with no concurrency control</td><td>Optimistic concurrency (rowversion) with retry, or session/partition by saga id</td></tr>
+      <tr><td>Compensation kept failing and was dead-lettered silently</td><td>"Release stock" called a decommissioned endpoint</td><td>Alerts on compensation failures; DLQ monitoring; runbook for manual compensation</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 14 ============ -->
+  <section id="qa">
+    <h2>14. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>How do you keep data consistent across microservices without distributed transactions?</summary>Use a saga: a sequence of local transactions, each publishing a message that triggers the next step, with compensating transactions to semantically undo completed steps on failure. Make each step's publishing reliable with a transactional outbox, make consumers idempotent with an inbox or idempotency keys, and design for eventual consistency and the lack of isolation (semantic locks such as PENDING statuses).</details>
+    <details><summary>Choreography or orchestration: which would you pick?</summary>Choreography for simple flows with 2–3 steps and independent reactions to domain events. It's loosely coupled, but the flow is implicit and hard to monitor. Orchestration for multi-step, business-critical flows with compensations: the flow lives in one testable state machine, it's easy to answer "where is this order?", and timeouts are explicit. Keep the orchestrator thin, with domain logic in the services.</details>
+    <details><summary>What is the transactional outbox and why do you need it?</summary>It solves the dual-write problem: committing to the DB and publishing to a broker can't be atomic, so a crash between them loses or invents events. The service writes the business change and an outbox row in the same local transaction, and a relay (polling or CDC) publishes the outbox rows and marks them sent. This gives at-least-once publishing, so consumers must be idempotent.</details>
+    <details><summary>How do you make a consumer idempotent?</summary>Record processed message ids in an inbox table with a unique key, in the same transaction as the state change. Alternatively, use natural idempotency: upserts by business key, version checks, or state-machine guards. For external side effects, pass an idempotency key derived from business identity (e.g. order id + step) to the external API.</details>
+    <details><summary>What makes a good compensating transaction?</summary>It's semantic (refund, cancel), not a technical rollback. It's idempotent and retryable, must eventually succeed (retry and escalate to a human), and tolerates reordering. Order the saga steps compensatable → pivot → retriable, so irreversible actions happen only after the point of no return.</details>
+    <details><summary>Sagas lack isolation. What problems does that cause and how do you mitigate them?</summary>Other transactions can see intermediate state: dirty reads (reserved stock counted as available), lost updates, and non-repeatable reads. Mitigations: semantic locks (PENDING status that other operations respect), commutative updates, reordering steps for a pessimistic view, optimistic concurrency (versions), and choosing stricter handling for high-value flows.</details>
+    <details><summary>What happens if the orchestrator crashes mid-saga?</summary>Its state is durable: saga state in a DB with an outbox, or the Durable Functions history. On restart it reloads the saga and continues. Replies that arrive while it's down wait in the broker. Commands it may have sent twice are absorbed by idempotent participants. Without durable state, the saga is lost, which is why stuck-saga detection and reservation expiry exist as safety nets.</details>
+    <details><summary>Why not just use 2PC / MSDTC?</summary>2PC holds locks across services until all participants vote, coupling the availability and latency of every service. A coordinator failure can leave participants blocked. Most brokers, NoSQL stores and external APIs don't support it. It doesn't scale for cloud microservices. Sagas trade isolation and immediacy for availability and autonomy.</details>
+    <details><summary>How would you debug "some orders are stuck in PENDING"?</summary>Query the saga store for stuck sagas by state and age, then pick one and follow its CorrelationId through traces and logs. Was the event published (outbox row unsent? relay down? outbox poison row)? Was it delivered (DLQ, wrong subscription filter)? Did the participant reply (exception, missing reply)? Did a timeout fire? Fix the cause, add the missing alert or timeout, and replay or compensate the stuck sagas with a safe admin tool.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · Microservices · Saga &amp; Outbox</footer>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= saga simulator ================= */
+  let mode = 'orch', frames = [], idx = 0, timer = null;
+  function build(mode, fail) {
+    const O = mode === 'orch';
+    const s = { saga: O ? 'idle' : '(no orchestrator)', order: '—', inv: '10 in stock', pay: '—', ship: '—' };
+    const fr = [];
+    const push = (card, kind, log, mut, note) => { if (mut) Object.assign(s, mut); fr.push({ card, kind, log, state: { ...s }, note }); };
+    const m = (orch, chor) => O ? orch : chor;
+
+    push(O ? 'saga' : 'order', 'info', m('API → Orchestrator: StartOrderSaga #1042 (saga state persisted)', 'API → Order service: PlaceOrder #1042'), { saga: O ? 'Started' : s.saga });
+    push('order', 'fwd', m('Orchestrator → Order: CreateOrder ⇒ order PENDING', 'Order: order PENDING + OrderCreated written to the OUTBOX (same transaction)'), { order: 'PENDING', saga: O ? 'CreatingOrder' : s.saga });
+    // Inventory
+    if (fail === 'stock') {
+      push('inv', 'fail', m('Orchestrator → Inventory: ReserveStock ⇒ ✗ OUT OF STOCK (StockUnavailable)', 'Inventory reacts to OrderCreated ⇒ ✗ out of stock, publishes StockUnavailable'), { inv: '0 available ✗', saga: O ? 'Compensating' : s.saga });
+      push('order', 'comp', m('Orchestrator → Order: CancelOrder("OutOfStock")', 'Order reacts to StockUnavailable ⇒ order CANCELLED'), { order: 'CANCELLED', saga: O ? 'Cancelled ✓' : s.saga },
+        'Failure at the <b>first</b> real step: only the order needs compensating. Put likely-to-fail checks early to keep compensations cheap.');
+      return fr;
+    }
+    push('inv', 'fwd', m('Orchestrator → Inventory: ReserveStock(2) ⇒ StockReserved', 'Inventory reacts to OrderCreated ⇒ reserves 2, publishes StockReserved'), { inv: '8 avail · 2 reserved', saga: O ? 'Reserving → Charging' : s.saga });
+    // Payment
+    if (fail === 'payment') {
+      push('pay', 'fail', m('Orchestrator → Payment: ChargeCard($120) ⇒ ✗ DECLINED (PaymentFailed)', 'Payment reacts to StockReserved ⇒ ✗ declined, publishes PaymentFailed'), { pay: 'declined ✗', saga: O ? 'Compensating' : s.saga });
+      push('inv', 'comp', m('Orchestrator → Inventory: ReleaseStock(2)  [compensation 1/2]', 'Inventory reacts to PaymentFailed ⇒ releases 2  [compensation]'), { inv: '10 in stock (released)' });
+      push('order', 'comp', m('Orchestrator → Order: CancelOrder("PaymentDeclined")  [compensation 2/2]', 'Order reacts to PaymentFailed ⇒ CANCELLED  [compensation]'), { order: 'CANCELLED', saga: O ? 'Cancelled ✓' : s.saga },
+        m('Compensations ran in <b>reverse order</b>, driven by one place. The final state is consistent: cancelled, stock released, no charge.',
+          'Each service had to <b>know</b> to react to PaymentFailed. Forget one subscription (e.g. Inventory) and stock stays reserved forever, which is the classic choreography bug.'));
+      return fr;
+    }
+    push('pay', 'fwd', m('Orchestrator → Payment: ChargeCard($120) ⇒ PaymentCompleted  [PIVOT]', 'Payment reacts to StockReserved ⇒ charged, PaymentCompleted → outbox  [PIVOT]'), { pay: 'captured $120', saga: O ? 'Charging → Shipping' : s.saga });
+    if (fail === 'dup') {
+      push('pay', 'retry', m('Broker redelivers ChargeCard (lock expired) ⇒ Inbox has MessageId → SKIP. No second charge', 'Broker redelivers StockReserved ⇒ Payment inbox has MessageId → SKIP. No second charge'), { pay: 'captured $120 (once)' },
+        'At-least-once delivery means duplicates <b>will</b> happen. The inbox table (unique MessageId) plus the gateway idempotency key make the <b>effect</b> exactly-once.');
+    }
+    if (fail === 'crash') {
+      if (O) {
+        push('saga', 'fail', '💥 Orchestrator pod crashes after receiving PaymentCompleted…', { saga: 'DOWN 💥' }, null);
+        push('saga', 'info', 'Orchestrator restarts → loads saga #1042 from SagaDb (state = Charging). The PaymentCompleted message was never completed, so the broker redelivers it', { saga: 'Recovered: Charging' });
+        push('saga', 'fwd', 'PaymentCompleted redelivered ⇒ transition to Shipping (state + outbox committed together)', { saga: 'Shipping' },
+          'Durable saga state + an unacknowledged message = <b>nothing lost</b>. The reply waited in the broker while the orchestrator was down.');
+      } else {
+        push('pay', 'fail', '💥 Payment pod crashes right after committing the charge…', { pay: 'captured $120 (pod down 💥)' });
+        push('pay', 'info', 'Pod restarts → outbox relay finds the unsent PaymentCompleted row → publishes it', { pay: 'captured $120' },
+          'Because the event was in the <b>outbox</b> (same transaction as the charge), the crash couldn\'t lose it. Without an outbox the saga would stop here forever, with the customer charged and no shipment.');
+      }
+    }
+    // Shipping (retriable)
+    if (fail === 'shipping') {
+      push('ship', 'retry', m('Orchestrator → Shipping: ScheduleShipment ⇒ ✗ carrier API timeout (retry 1, backoff 1m)', 'Shipping reacts to PaymentCompleted ⇒ ✗ carrier timeout (retry 1)'), { ship: 'retrying (1)…' });
+      push('ship', 'retry', '✗ timeout again (retry 2, backoff 2m)', { ship: 'retrying (2)…' },
+        'Shipping is <b>after the pivot</b>: the money is captured, so we don\'t compensate. We retry until it succeeds, and alert a human if it takes too long.');
+    }
+    push('ship', 'fwd', m('Orchestrator → Shipping: ScheduleShipment ⇒ ShipmentScheduled', 'Shipping reacts to PaymentCompleted ⇒ ShipmentScheduled'), { ship: 'scheduled 🚚', saga: O ? 'Shipping → Approving' : s.saga });
+    push('order', 'fwd', m('Orchestrator → Order: ApproveOrder ⇒ APPROVED. Saga completed', 'Order reacts to ShipmentScheduled ⇒ APPROVED'), { order: 'APPROVED ✓', saga: O ? 'Completed ✓' : s.saga },
+      fail === 'none' ? m('Happy path: five local transactions and no distributed lock. Each step\'s publish went through an outbox.', 'Happy path, but notice there was no single place that "knew" the whole flow.') : undefined);
+    return fr;
+  }
+  function render(f) {
+    const cards = { saga: 'c-saga', order: 'c-order', inv: 'c-inv', pay: 'c-pay', ship: 'c-ship' };
+    Object.entries(cards).forEach(([k, id]) => {
+      const el = $(id);
+      el.className = 'svc' + (k === 'saga' ? ' orch' : '') + (k === 'saga' && mode !== 'orch' ? ' hidden' : '') + (f && f.card === k ? ' ' + f.kind : '');
+      el.querySelector('.st').textContent = f ? f.state[k] : '';
+    });
+  }
+  function log(f) { const d = document.createElement('div'); d.className = f.kind; d.textContent = (idx) + '. ' + f.log; $('g-log').appendChild(d); $('g-log').scrollTop = $('g-log').scrollHeight; if (f.note) $('g-note').innerHTML = f.note; }
+  function reset() {
+    clearInterval(timer); timer = null; idx = 0;
+    frames = build(mode, $('g-fail').value);
+    $('g-log').innerHTML = ''; $('g-note').textContent = 'Press Run or Step.';
+    render({ card: null, state: { saga: mode === 'orch' ? 'idle' : '', order: '—', inv: '10 in stock', pay: '—', ship: '—' } });
+  }
+  function step() { if (idx >= frames.length) { clearInterval(timer); timer = null; return false; } const f = frames[idx++]; render(f); log(f); return true; }
+  $('g-run').onclick = () => { if (idx >= frames.length) reset(); clearInterval(timer); timer = setInterval(() => { if (!step()) clearInterval(timer); }, 1300); step(); };
+  $('g-step').onclick = () => { clearInterval(timer); timer = null; if (idx >= frames.length) reset(); step(); };
+  $('g-reset').onclick = reset; $('g-fail').onchange = reset;
+  document.querySelectorAll('#g-mode button').forEach(b => b.onclick = () => {
+    document.querySelectorAll('#g-mode button').forEach(x => x.classList.toggle('on', x === b));
+    mode = b.dataset.m; reset();
+  });
+  reset();
+
+  /* ================= dual-write matrix ================= */
+  const ROWS = [
+    ['Commit DB, then publish', [
+      ['bad', '❌ Lost event', 'The order is saved, but the process dies before publishing. <b>Nobody downstream ever hears about it</b>: the order stays PENDING forever and no stock is reserved. The worst kind of bug, because it\'s silent.'],
+      ['bad', '❌ Inconsistent', 'The order is saved, the publish throws, and the API returns 500. The client retries and may create a <b>second</b> order, while the first one never progresses.'],
+      ['good', '✅ Consistent', 'Nothing committed, nothing published, the request failed cleanly. (This is the only case this approach handles.)']]],
+    ['Publish, then commit DB', [
+      ['bad', '❌ Phantom event', 'The event is out but the DB commit never happens. Inventory reserves stock and Payment charges for an order that <b>doesn\'t exist</b>.'],
+      ['meh', '⚠ Consistent but fragile', 'The publish fails, so nothing is saved. Consistent, but your API\'s <b>availability is now tied to the broker\'s</b>.'],
+      ['bad', '❌ Phantom event', 'Published, then the DB rejects the write (constraint, deadlock). Downstream acts on an order that was never saved.']]],
+    ['Transactional outbox', [
+      ['good', '✅ Delivered later', 'The order and the outbox row committed together. After the restart, the relay finds the unsent row and publishes it. Possibly twice, so the consumer must be idempotent.'],
+      ['good', '✅ Delayed, not lost', 'The commit succeeds and the API returns 201. The relay keeps retrying until the broker is back. <b>The API stays available</b> during a broker outage.'],
+      ['good', '✅ Consistent', 'Order and outbox row roll back together. Nothing is published.']]],
+  ];
+  const mx = $('mx');
+  ROWS.forEach(([name, cells], r) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<th style="text-align:left">' + name + '</th>' + cells.map(([cls, label], c) => '<td><button class="' + cls + '" data-r="' + r + '" data-c="' + c + '">' + label + '</button></td>').join('');
+    mx.appendChild(tr);
+  });
+  mx.querySelectorAll('button').forEach(b => b.onclick = () => {
+    mx.querySelectorAll('button').forEach(x => x.classList.toggle('sel', x === b));
+    const [, , text] = ROWS[+b.dataset.r][1][+b.dataset.c];
+    $('mx-note').innerHTML = '<b>' + ROWS[+b.dataset.r][0] + ':</b> ' + text;
+  });
+})();
+</script>
+</body>
+</html>

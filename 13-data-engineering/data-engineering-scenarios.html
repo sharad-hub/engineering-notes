@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Data Engineering Scenarios: Slow Spark Jobs, Duplicates, Streaming Lag, Cost, Mismatched Numbers, Small Files, Unity Catalog Migration</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #e11d48; --c-soft: #ffe4e6; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #4c0519; } }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+  .symptom { border-left: 4px solid var(--c); background: var(--c-soft); padding: 8px 12px; border-radius: 6px; margin: 8px 0; }
+  .stage { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; margin: 10px 0; background: var(--bg); }
+  .stage .lbl { font-size: .72rem; text-transform: uppercase; letter-spacing: .05em; color: var(--c); font-weight: 700; }
+  .stage .q { font-weight: 600; margin: 2px 0 8px; }
+  .stage .opts { display: flex; flex-direction: column; gap: 6px; }
+  .stage .opts button { font: inherit; font-size: .86rem; text-align: left; padding: 7px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); cursor: pointer; }
+  .stage .opts button.ok { border-color: var(--ok); background: var(--ok-soft); }
+  .stage .opts button.no { border-color: var(--bad); background: var(--bad-soft); }
+  .stage .opts button:disabled { cursor: default; }
+  .stage .why { font-size: .86rem; margin-top: 8px; }
+  .evidence { font: .8rem/1.5 Consolas, monospace; background: #0f172a; color: #e2e8f0; border-radius: 8px; padding: 8px 12px; margin-top: 8px; white-space: pre-wrap; }
+  .scorebar { display: flex; gap: 14px; flex-wrap: wrap; font-size: .86rem; color: var(--muted); margin: 6px 0; }
+  .scorebar b { color: var(--text); }
+  .scorebar button { font: inherit; font-size: .8rem; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--card); color: var(--text); cursor: pointer; }
+  .summary ol { margin: 4px 0 0; }
+</style>
+</head>
+<body style="--accent:#e11d48">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Data Engineering topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🚨 Data engineering scenarios</h1>
+    <p>Part 18 of the Data Engineering series and the final lesson. The “what would you do?” questions that senior data engineering interviews are built around: a job that suddenly takes hours, duplicates in Gold, a streaming job falling behind, an exploding cloud bill, numbers that don’t match the source, slow queries from small files, and a broken Unity Catalog migration. Work through each incident step by step in the drill, then use the framework to tell your own stories</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#frame">1. A framework for scenario questions</a>
+    <a href="#sim">2. Incident drill ▶</a>
+    <a href="#cheat">3. Symptom → first check</a>
+    <a href="#stories">4. Telling your own stories</a>
+    <a href="#qa">5. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="frame">
+    <h2>1. A framework for scenario questions</h2>
+    <p>Interviewers are not looking for the one right answer. They want to see how you think under uncertainty. Say the steps out loud:</p>
+    <ol>
+      <li><b>Stabilize and scope.</b> Who is affected, since when, is it getting worse? Stop the bleeding (pause downstream publishing, tell consumers) before chasing the cause.</li>
+      <li><b>Gather evidence before acting.</b> Compare a good run with a bad run: Spark UI, query profile, run history, row counts, recent changes (code, data, config, upstream).</li>
+      <li><b>Form a hypothesis and test it cheaply.</b> “One key is skewed”: a <code>groupBy(key).count()</code> confirms it in a minute.</li>
+      <li><b>Fix the cause, not the symptom.</b> Doubling the cluster or re-running by hand is a workaround; say so if you use it to buy time.</li>
+      <li><b>Repair the data.</b> Backfill or correct the affected partitions idempotently and tell consumers what changed.</li>
+      <li><b>Prevent recurrence.</b> A check, alert, contract or policy that would have caught it earlier, plus a blameless post-mortem.</li>
+    </ol>
+    <div class="callout info">The common trap is jumping straight to a fix (“I’d add more executors”). Always start with <b>what you would look at</b> and <b>what you expect to see</b>.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="sim">
+    <h2>2. Incident drill ▶</h2>
+    <p class="lead">Pick an incident. At each stage choose what you would do; wrong choices explain why and let you try again. A right answer on the first try scores 2 points, on the second try 1. Evidence appears as you investigate.</p>
+    <div class="tabs" id="sc-tabs"></div>
+    <div class="scorebar" id="sc-score"></div>
+    <div class="symptom" id="sc-sym"></div>
+    <div id="sc-stages"></div>
+    <div class="callout ok summary" id="sc-sum" hidden></div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="cheat">
+    <h2>3. Symptom → first check</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>First check</th><th>Usual causes</th></tr>
+      <tr><td>Job suddenly much slower</td><td>Spark UI: compare stages and task-time distribution with a good run</td><td>Skewed key, data growth, lost broadcast, spill, small files, changed plan</td></tr>
+      <tr><td>One task runs forever</td><td>Shuffle read size of that task; <code>groupBy(key).count()</code></td><td>Hot key or NULL key; enable AQE skew join, salt, or split the hot key</td></tr>
+      <tr><td>Executor OOM / heavy spill</td><td>Stage metrics: spill, peak memory, partition size</td><td>Too few shuffle partitions, huge rows, collect/broadcast of big data, UDFs</td></tr>
+      <tr><td>Duplicates downstream</td><td>Exact copies or different versions? Run history for retries</td><td>Non-idempotent append, retry, SCD2 join without the current filter, missing dedupe</td></tr>
+      <tr><td>Missing rows</td><td>Reconcile per hour or partition with the source</td><td>Time zone day boundary, late data after the watermark, inner join dropping keys, explode on empty arrays</td></tr>
+      <tr><td>Streaming falls behind</td><td>Input vs processing rate, batch duration, state metrics</td><td>Unbounded state, too few partitions, slow sink, skew, small trigger interval</td></tr>
+      <tr><td>Queries slow over time</td><td>Files scanned, file count and size, pruning</td><td>Small files, no compaction, over-partitioning, no clustering, stale statistics</td></tr>
+      <tr><td>Bill rising</td><td>Cost by workspace, job, cluster type, tag</td><td>Idle interactive clusters, jobs on all-purpose compute, oversized clusters, no spot, serverless left on</td></tr>
+      <tr><td>Access errors after a change</td><td>Exact error, principal, access mode, path vs table</td><td>Missing grants, missing external location, path-based access under UC</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="stories">
+    <h2>4. Telling your own stories</h2>
+    <p>“Tell me about a production issue you solved” is almost guaranteed. Prepare three or four stories using <b>STAR</b> with numbers:</p>
+    <ul>
+      <li><b>Situation</b>: the system and scale in one sentence (“a 2 TB/day Databricks pipeline feeding finance dashboards”).</li>
+      <li><b>Task</b>: what was at stake (“the 6 am SLA was missed three days in a row”).</li>
+      <li><b>Action</b>: what <i>you</i> did, in the order of the framework above, including what you ruled out.</li>
+      <li><b>Result</b>: measurable (“runtime 4 h → 18 min, cost down 35%, no SLA miss since”) and what you changed so it would not happen again.</li>
+    </ul>
+    <p>Good stories to have ready: a performance fix (skew, joins, file layout), a data correctness incident (duplicates, late data, time zones), a cost reduction, a migration (on-prem or Hive to the lakehouse, Hive metastore to Unity Catalog), and a design decision you would make differently today.</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="qa">
+    <h2>5. Interview Q&amp;A</h2>
+    <details><summary>A job failed halfway through. How do you rerun it safely?</summary>Only if every step is idempotent: writes replace the run’s partition (replaceWhere, INSERT OVERWRITE, dynamic partition overwrite) or MERGE on a business key, never a blind append. Parameterize the run by its logical date instead of the wall clock, so the rerun processes the same input. Check what the failed attempt already committed (Delta history) before rerunning.</details>
+    <details><summary>Upstream changed a column type without telling you. What happens and how do you protect against it?</summary>Depending on the format, the load fails (Delta schema enforcement), silently casts to NULL, or lands the data in a rescued-data column (Auto Loader). Protect with schema enforcement at Bronze/Silver, rescued-data columns, schema-change alerts, data contracts with the producer, and DQ checks such as null rate on key columns before publishing to Gold.</details>
+    <details><summary>Late data arrives three days after the event. How do you handle it?</summary>Decide per use case how late you accept data. In batch, reprocess a rolling window of the last N days (idempotently) or MERGE late rows into affected partitions. In streaming, set the watermark to the lateness you accept and route later events to a side table. Downstream aggregates for those days must be recomputed, and consumers should know numbers can change for N days.</details>
+    <details><summary>How would you migrate a large Hive-metastore estate to Unity Catalog?</summary>Inventory tables, jobs and path-based access; set up storage credentials and external locations; upgrade tables (SYNC for external tables, deep clone or CTAS for managed tables, or Databricks UCX to automate assessment and migration); switch jobs to UC-enabled compute running as service principals with least-privilege grants; migrate in waves with parallel runs and reconciliation; then lock down direct storage access.</details>
+    <details><summary>A stakeholder says the numbers are wrong. What do you do first?</summary>Ask for a concrete example (a date, a customer, the value they expected and where they saw it), then reconcile at the lowest grain against the source of record. Most “wrong numbers” turn out to be definitions (time zone, gross vs net, cancelled orders, currency), not bugs. Fix it, document the definition in the semantic layer, and add an automated reconciliation.</details>
+    <details><summary>How do you make a pipeline cheaper without making it slower?</summary>Measure first (cost per job from system tables or billing tags). Then: job clusters or serverless instead of all-purpose, auto-termination, right-sizing from utilization metrics, spot workers, Photon where it reduces runtime, incremental processing instead of full refresh, good file layout so queries read less, and turning off pipelines nobody uses.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const O = (t, ok, why) => ({ t, ok: !!ok, why });
+  const SCEN = [
+    { id: 'slow', name: 'Job 20 min → 4 h', symptom: 'A daily Spark job that has taken about 20 minutes for months suddenly takes 4 hours. Nobody changed the code. The 6 am SLA was missed.',
+      stages: [
+        { lbl: 'First move', q: 'What do you do first?', opts: [
+          O('Double the cluster size and rerun', 0, 'This may buy time, but you don’t know the cause yet. If the problem is one slow task, a bigger cluster does not help at all.'),
+          O('Open the Spark UI for the last good run and the slow run; compare stages, task durations and shuffle sizes', 1, 'Compare a good run with a bad run first: it shows which stage changed and whether the time is spread evenly or stuck in a few tasks.'),
+          O('Disable AQE in case it picked a bad plan', 0, 'A guess without evidence. AQE rarely causes a 12× slowdown; turning it off usually makes things worse.'),
+          O('Rewrite the job in Spark SQL', 0, 'The DataFrame API and SQL compile to the same plan. A rewrite would not change anything.')],
+          evidence: 'Stage 7 (join orders ⋈ customers): 199 of 200 tasks finish in about 40 s.\nTask 143: 3 h 38 min, shuffle read 180 GB (others: about 0.9 GB).\nInput volume: +5% compared with last week.' },
+        { lbl: 'Root cause', q: 'What does this evidence point to?', opts: [
+          O('Not enough executors for the data volume', 0, 'Volume only grew 5% and 199 tasks are fast. A capacity problem would slow all tasks.'),
+          O('Too many small input files', 0, 'Small files slow down the scan stage and affect all tasks, not one task in a join.'),
+          O('A skewed join key: one key value carries a huge share of rows, so one task does almost all the work', 1, 'Correct. One task with 200× the shuffle data of the others is the signature of skew. Next, confirm which key it is.'),
+          O('Garbage collection from a broadcast', 0, 'A broadcast join has no shuffle-read skew like this; and GC would show across executors.')],
+          evidence: 'orders.groupBy("customer_id").count().orderBy(desc("count"))\n  customer_id = NULL   410,000,000   (last week: 0)\n  next largest         12,400\nUpstream release on Monday: guest checkouts now arrive with customer_id = NULL.' },
+        { lbl: 'Fix', q: 'How do you fix it?', opts: [
+          O('Raise spark.sql.shuffle.partitions to 10,000', 0, 'All rows with the same key still hash to one partition. More partitions do not split a single key.'),
+          O('Repartition orders by customer_id before the join', 0, 'That is the same hash partitioning the join already does; the NULL key still lands in one partition.'),
+          O('Broadcast the orders table', 0, 'Orders is the big table; broadcasting it would fail or overload executors. You broadcast the small side.'),
+          O('Handle the NULL keys separately: they can never match in an equi-join, so filter them out, join the rest, and union them back. For real hot keys, use AQE skew join or salting', 1, 'Correct. NULL keys never match, so sending them through the shuffle is pure waste. Then rerun the missed day.')],
+          evidence: 'After the change: stage 7 max task 52 s, job runtime 19 min. Missed day backfilled; finance told when the dashboard was correct again.' },
+        { lbl: 'Prevention', q: 'What stops this from happening again unnoticed?', opts: [
+          O('Always run the job on a cluster twice the size', 0, 'Permanent extra cost, and it still would not fix a skewed key.'),
+          O('A data-quality check on join keys (null rate, top-key share) with an alert, a runtime alert compared with the usual duration, and a data contract with the upstream team', 1, 'Correct. The pipeline should have caught the null rate jumping from 0% to 30% before the job ran for hours.'),
+          O('Ask the on-call engineer to rerun it when it is slow', 0, 'Manual and reactive; it does nothing about the cause.')] }] },
+    { id: 'dupes', name: 'Duplicates in Gold', symptom: 'Finance reports that revenue in the Gold daily_sales table was double the source system on three days last week. Other days are correct.',
+      stages: [
+        { lbl: 'First move', q: 'What do you do first?', opts: [
+          O('Delete the extra rows by hand so the dashboard is right', 0, 'You would fix today’s symptom without knowing the cause, and probably delete the wrong rows.'),
+          O('Turn off the dashboard', 0, 'Telling consumers is right, but switching everything off doesn’t move the investigation forward.'),
+          O('Scope it: which dates and rows are duplicated, are they exact copies or different versions, and what happened in the job run history on those dates', 1, 'Correct. Exact copies point to a load problem; different versions point to a logic problem. Run history connects it to events.')],
+          evidence: 'Duplicated dates: 3, 4 and 6 of the month. Duplicate rows are exact copies, including load_ts within seconds.\nRun history: on each of those dates attempt 1 FAILED in the final "publish metrics" task, attempt 2 SUCCEEDED.\nWrite step: df.write.mode("append").saveAsTable("gold.daily_sales")' },
+        { lbl: 'Root cause', q: 'What is the root cause?', opts: [
+          O('The source system sent duplicates', 0, 'The source totals are correct, and the duplicates line up exactly with retries.'),
+          O('An SCD2 dimension join without the is_current filter', 0, 'That would duplicate every day, not three specific days, and the copies would differ in dimension columns.'),
+          O('The load is a non-idempotent append: attempt 1 committed its write before failing in a later task, and the retry appended the same data again', 1, 'Correct. Any step that can be retried must produce the same result when run twice.'),
+          O('Delta Lake wrote the transaction twice', 0, 'Delta commits are atomic; each attempt really did commit one append.')],
+          evidence: 'DESCRIBE HISTORY gold.daily_sales shows two WRITE (Append) commits for each affected date, minutes apart.' },
+        { lbl: 'Fix', q: 'How do you fix the pipeline and the data?', opts: [
+          O('Make the write idempotent: overwrite the run’s date partition (replaceWhere / INSERT OVERWRITE) or MERGE on the business key, parameterized by the logical run date; then rerun the three dates', 1, 'Correct. With an idempotent write, reruns and retries are always safe, and the backfill itself fixes the bad dates.'),
+          O('Add distinct() in the dashboard query', 0, 'Hides the problem for one consumer; every other consumer of the table still sees duplicates.'),
+          O('Disable task retries', 0, 'Retries are useful; the write must tolerate them.')],
+          evidence: 'Rerun of 3, 4 and 6 with replaceWhere "sale_date = \'…\'": totals match the source. Finance notified.' },
+        { lbl: 'Prevention', q: 'What check would have caught it before finance did?', opts: [
+          O('A full refresh of all history every night', 0, 'Expensive and slow, and still not a check.'),
+          O('Manual review of the dashboard every morning', 0, 'People miss things; this should be automated.'),
+          O('Automated checks before publishing: uniqueness on the business key and a reconciliation of row counts and totals against the source, failing the run on mismatch', 1, 'Correct. Gold should not be published if it does not reconcile.')] }] },
+    { id: 'stream', name: 'Streaming falls behind', symptom: 'A Structured Streaming job reading from Kafka gets slower every day. Consumer lag grows, and after about two weeks the job fails with out-of-memory errors. A restart helps for a while.',
+      stages: [
+        { lbl: 'First move', q: 'What do you look at first?', opts: [
+          O('Add more Kafka partitions', 0, 'That helps if input parallelism is the limit, but you don’t know that yet.'),
+          O('Schedule a nightly restart', 0, 'A workaround that hides a growing problem.'),
+          O('The streaming query progress: input rate vs processing rate, batch duration over time, and state store metrics', 1, 'Correct. Comparing input and processing rates tells you whether you are falling behind; the state metrics tell you whether something is growing.')],
+          evidence: 'inputRowsPerSecond: flat at about 5,000\nbatchDuration: 4 s two weeks ago → 95 s now (trigger: 10 s)\nstateOperators[0].numRowsTotal: 2.1 billion and rising linearly, never decreasing\nquery: events.dropDuplicates(["event_id"])' },
+        { lbl: 'Root cause', q: 'What is the root cause?', opts: [
+          O('Kafka brokers are overloaded', 0, 'Input rate is flat and the job reads fine; the processing time is the issue.'),
+          O('Unbounded state: dropDuplicates without a watermark keeps every event_id ever seen, forever', 1, 'Correct. Without a watermark Spark cannot know when an id can be forgotten, so state grows without limit.'),
+          O('Too many shuffle partitions', 0, 'That would add constant overhead, not a linear increase over time.'),
+          O('The checkpoint is corrupted', 0, 'A corrupt checkpoint fails at startup; it doesn’t cause steady slowdown.')],
+          evidence: 'Duplicates in practice arrive within minutes of each other (producer retries).' },
+        { lbl: 'Fix', q: 'How do you fix it?', opts: [
+          O('Give the driver more memory', 0, 'State lives on executors, and growth is unbounded: more memory only postpones the failure.'),
+          O('Remove the checkpoint so the job starts fresh', 0, 'You would lose progress and exactly-once guarantees, and state would grow again.'),
+          O('Add withWatermark("event_time", "2 hours") and use dropDuplicatesWithinWatermark("event_id"); use the RocksDB state store; deploy with a new checkpoint, because the stateful operator changed', 1, 'Correct. State is now bounded to about two hours of ids. Changing a stateful operator is not compatible with the old checkpoint, so plan the restart point.')],
+          evidence: 'numRowsTotal stable around 36 million; batchDuration 3–5 s; lag back to zero within an hour.' },
+        { lbl: 'Prevention', q: 'What do you add so it doesn’t happen again?', opts: [
+          O('Alerts on batch duration vs trigger interval, consumer lag and state size growth; a review rule that every stateful operation has a watermark', 1, 'Correct. Batch duration creeping toward the trigger interval is the early warning.'),
+          O('Restart all streaming jobs weekly', 0, 'Still a workaround.'),
+          O('Switch to batch processing', 0, 'Changes the latency the business asked for; not needed once state is bounded.')] }] },
+    { id: 'cost', name: 'Cluster costs out of control', symptom: 'The Databricks bill went up 60% in two months. Data volume grew about 10%. Finance asks what happened and what you will do.',
+      stages: [
+        { lbl: 'First move', q: 'What do you do first?', opts: [
+          O('Switch every cluster to spot instances immediately', 0, 'Might save money but can break SLAs, and you still don’t know where the money goes.'),
+          O('Break the cost down by workspace, job, cluster, compute type and team tag using billing system tables', 1, 'Correct. Measure first; in most cases a few items account for most of the growth.'),
+          O('Ask every team to cut usage by 30%', 0, 'Without data you will cut the wrong things.')],
+          evidence: 'system.billing.usage, last 60 days:\n  45%  all-purpose compute: 12 interactive clusters, auto-termination off, running 24/7\n  30%  scheduled jobs; 9 of them run on all-purpose clusters\n  one nightly job: 40 workers, average CPU 15%' },
+        { lbl: 'Root cause', q: 'What is driving the growth?', opts: [
+          O('Data growth', 0, 'Volume grew 10%; cost grew 60%.'),
+          O('Photon makes queries more expensive', 0, 'Photon has a higher DBU rate but usually shortens runtime; it doesn’t appear in the breakdown.'),
+          O('Wrong compute and idle compute: scheduled jobs on the more expensive all-purpose compute, interactive clusters never shutting down, and oversized clusters', 1, 'Correct. These are the three most common causes of a Databricks bill growing faster than the data.')],
+          evidence: '' },
+        { lbl: 'Fix', q: 'What do you change?', opts: [
+          O('Move scheduled jobs to job clusters or serverless jobs, enforce auto-termination and size limits with cluster policies, right-size from utilization metrics, use spot for workers where retries are acceptable', 1, 'Correct. Each change is low risk and measurable.'),
+          O('Buy a larger reserved commitment', 0, 'A discount on waste is still waste; first remove the waste, then commit.'),
+          O('Delete old logs and tables', 0, 'Storage is rarely the main cost; compute is.')],
+          evidence: 'After four weeks: cost 38% below the peak, no SLA impact. Nightly job on 12 workers, CPU 60%, same runtime.' },
+        { lbl: 'Prevention', q: 'How do you keep it under control?', opts: [
+          O('A monthly email asking people to be careful', 0, 'Reminders don’t enforce anything.'),
+          O('Only admins may create clusters', 0, 'Slows everyone down; policies give guardrails without a bottleneck.'),
+          O('Cluster policies with mandatory cost tags, budget alerts per team, and a weekly cost dashboard owned by each team', 1, 'Correct. Make the cost visible to the people who create it and make the cheap option the default.')] }] },
+    { id: 'tz', name: 'Numbers don’t match source', symptom: 'Finance says yesterday’s revenue on the dashboard is 3% lower than the ERP report. The pipeline ran successfully and no checks failed.',
+      stages: [
+        { lbl: 'First move', q: 'What do you do first?', opts: [
+          O('Explain that the ERP report must be wrong', 0, 'The source of record usually wins, and it damages trust.'),
+          O('Reconcile at the lowest grain: compare totals per hour and find sample orders that are in one and not in the other', 1, 'Correct. A total tells you there is a difference; row-level samples tell you why.'),
+          O('Rebuild the pipeline from scratch', 0, 'Far too early; you don’t know what is wrong.')],
+          evidence: 'Orders missing from the dashboard: all created between 00:00 and 01:00 local time (CET).\nDashboard instead includes orders from 23:00–24:00 local time of the previous day.\nGrouped by UTC date, both systems match exactly.' },
+        { lbl: 'Root cause', q: 'What is the root cause?', opts: [
+          O('Late-arriving data was dropped', 0, 'The missing orders are at the start of the day, not the end, and the previous day’s last hour is included instead.'),
+          O('The pipeline groups by UTC date while finance reports by the local business day', 1, 'Correct. A one-hour shift at the day boundary (two hours in summer) gives exactly this pattern.'),
+          O('Currency conversion is applied twice', 0, 'That would change every order’s amount, not the set of orders.'),
+          O('Duplicates in the ERP', 0, 'Counts match exactly when grouped by UTC date.')],
+          evidence: '' },
+        { lbl: 'Fix', q: 'How do you fix it?', opts: [
+          O('Add one hour to every timestamp', 0, 'Breaks at daylight saving time changes and corrupts the stored timestamps.'),
+          O('Tell finance to accept a 3% difference', 0, 'The difference isn’t constant and the definition is wrong.'),
+          O('Keep timestamps in UTC, derive business_date with the business time zone (from_utc_timestamp(ts, "Europe/Berlin")) in Silver, use it in Gold and the semantic layer, and backfill the affected partitions', 1, 'Correct. Store UTC, compute the business date with a named time zone so daylight saving is handled.')],
+          evidence: '' },
+        { lbl: 'Prevention', q: 'What prevents this kind of issue?', opts: [
+          O('Documented metric definitions (which date, which time zone, gross or net) in the semantic layer, and an automated daily reconciliation with the source of record within a tolerance', 1, 'Correct. “Pipeline succeeded” is not the same as “numbers are right”; reconciliation checks the latter.'),
+          O('A unit test that the job runs without errors', 0, 'The job never failed; that test would pass.'),
+          O('Use local time everywhere', 0, 'Local timestamps are ambiguous at DST changes; store UTC and convert at the edge.')] }] },
+    { id: 'files', name: 'Too many small files', symptom: 'Queries on the events Delta table took about 5 seconds six months ago. Now the same queries take 2 minutes. Data volume has tripled.',
+      stages: [
+        { lbl: 'First move', q: 'What do you look at first?', opts: [
+          O('Scale the SQL warehouse up two sizes', 0, 'Might help a bit, but the 24× slowdown with 3× data suggests something else.'),
+          O('Rebuild the table from scratch every week', 0, 'A blunt workaround before understanding the problem.'),
+          O('The query profile (files and bytes scanned, time spent) and the table layout: DESCRIBE DETAIL for file count and average file size', 1, 'Correct. You need to know whether the time goes into reading too much data or opening too many files.')],
+          evidence: 'DESCRIBE DETAIL events: numFiles 2,800,000, sizeInBytes 3.3 TB, average file 1.2 MB\nWriter: streaming, trigger every 30 s, partitionBy("date", "hour", "country")\nQuery profile: most time in listing and opening files; filter on user_id prunes 0 files.' },
+        { lbl: 'Root cause', q: 'What is the root cause?', opts: [
+          O('There is simply too much data', 0, '3.3 TB is moderate; the issue is how it is laid out.'),
+          O('Small files from frequent writes into an over-partitioned table, with no compaction and no clustering on the column queries filter by', 1, 'Correct. Small files cost a lot of per-file overhead, and data that is not clustered on user_id means nothing can be skipped.'),
+          O('The disk cache is cold', 0, 'Caching helps repeated reads, but doesn’t explain a steady six-month degradation.')],
+          evidence: '' },
+        { lbl: 'Fix', q: 'How do you fix it?', opts: [
+          O('Partition by user_id', 0, 'Millions of partitions: even more small files. Partition only by low-cardinality columns, if at all.'),
+          O('Rewrite the table without hour/country partitioning, enable optimized writes and auto compaction, cluster on the filter columns (liquid clustering or OPTIMIZE ZORDER BY user_id), then VACUUM', 1, 'Correct. Fewer, larger files (about 128 MB–1 GB) clustered on user_id let queries skip most files.'),
+          O('Lower the shuffle partition count', 0, 'Affects write file count a little, but doesn’t fix existing files or skipping.')],
+          evidence: 'After OPTIMIZE with liquid clustering on (user_id, date): 4,100 files, average 800 MB. Query: 3.8 s, 97% of files skipped.' },
+        { lbl: 'Prevention', q: 'How do you keep the table healthy?', opts: [
+          O('Scheduled OPTIMIZE (or predictive optimization), monitoring file count and average file size per table, and a design review for partitioning choices', 1, 'Correct. Layout degrades gradually; monitor it like any other metric.'),
+          O('Ask users to write smaller queries', 0, 'The queries didn’t change; the layout did.'),
+          O('Switch to Parquet without Delta', 0, 'You would lose compaction, statistics, time travel and transactions.')] }] },
+    { id: 'uc', name: 'Unity Catalog migration breaks a job', symptom: 'After moving a workspace from the Hive metastore to Unity Catalog, a nightly job fails with PERMISSION_DENIED when reading raw files from cloud storage. It worked yesterday.',
+      stages: [
+        { lbl: 'First move', q: 'What do you do first?', opts: [
+          O('Make the job’s identity a workspace admin', 0, 'Grants far too much access and may not even fix storage access under UC.'),
+          O('Roll back the whole migration', 0, 'A big hammer for one failing job; check the failure first.'),
+          O('Read the exact error, then check how the job reads data (path or table name), which principal it runs as, and the cluster access mode', 1, 'Correct. Under Unity Catalog these three things decide whether access works.')],
+          evidence: 'Runs as: service principal sp-sales-etl, on a cluster in standard (shared) access mode\nCode: spark.read.parquet("abfss://raw@lake.dfs.core.windows.net/sales/")\nBefore migration: storage account key set in the cluster Spark config (not allowed on UC compute).' },
+        { lbl: 'Root cause', q: 'What is the root cause?', opts: [
+          O('The storage firewall blocks the cluster', 0, 'That would fail with a network error, not PERMISSION_DENIED from Unity Catalog.'),
+          O('Unity Catalog governs path access through storage credentials and external locations; there is no grant for this principal on that path, and the old key-based config no longer applies', 1, 'Correct. Under UC, direct path access needs an external location covering the path and a READ FILES grant.'),
+          O('The table was deleted during migration', 0, 'The job reads a path, not a table.')],
+          evidence: '' },
+        { lbl: 'Fix', q: 'How do you fix it?', opts: [
+          O('Put the storage key back into the notebook code', 0, 'Bypasses governance and leaks a secret; UC compute is designed to stop this.'),
+          O('Create a storage credential (managed identity) and an external location for the container, grant READ FILES to the service principal, or better, register the data as an external table and grant SELECT so the job reads by name', 1, 'Correct. Reading by table name keeps access, lineage and auditing in Unity Catalog.'),
+          O('Switch the cluster to no-isolation shared mode', 0, 'That mode doesn’t enforce Unity Catalog at all and is not a fix.')],
+          evidence: '' },
+        { lbl: 'Prevention', q: 'What would have avoided this during migration?', opts: [
+          O('A migration checklist: inventory path-based access and credentials in configs (UCX assessment helps), set up external locations first, run jobs as service principals with least-privilege grants, and test each job on UC compute before cutover', 1, 'Correct. Path-based reads and keys in cluster configs are the most common migration breakers.'),
+          O('Migrate everything in one weekend', 0, 'Big-bang migrations make failures harder to isolate; migrate in waves.'),
+          O('Give all service principals full access to all storage', 0, 'Defeats the purpose of governance.')] }] }
+  ];
+
+  const state = {};
+  function grade(id, picks) {
+    const s = SCEN.find(x => x.id === id);
+    let score = 0, done = 0;
+    s.stages.forEach((st, i) => {
+      const p = picks[i] || [];
+      const hit = p.findIndex(k => st.opts[k] && st.opts[k].ok);
+      if (hit >= 0) { done++; score += hit === 0 ? 2 : hit === 1 ? 1 : 0; }
+    });
+    return { score, max: s.stages.length * 2, done, total: s.stages.length };
+  }
+
+  let cur = SCEN[0].id;
+  const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  function tabs() {
+    $('sc-tabs').innerHTML = SCEN.map(s => { const g = grade(s.id, state[s.id] || []); return '<button data-k="' + s.id + '"' + (s.id === cur ? ' class="on"' : '') + '>' + esc(s.name) + (g.done === g.total ? ' ✓' : '') + '</button>'; }).join('');
+    $('sc-tabs').querySelectorAll('button').forEach(b => b.onclick = () => { cur = b.dataset.k; draw(); });
+  }
+  function draw() {
+    tabs();
+    const s = SCEN.find(x => x.id === cur), picks = state[cur] = state[cur] || [];
+    const g = grade(cur, picks);
+    let all = { score: 0, max: 0 }; SCEN.forEach(x => { const r = grade(x.id, state[x.id] || []); all.score += r.score; all.max += r.max; });
+    $('sc-score').innerHTML = 'This incident: <b>' + g.score + ' / ' + g.max + '</b> &nbsp; Stages solved: <b>' + g.done + ' / ' + g.total + '</b> &nbsp; All incidents: <b>' + all.score + ' / ' + all.max + '</b> &nbsp; <button id="sc-reset">Restart this incident</button>';
+    $('sc-reset').onclick = () => { state[cur] = []; draw(); };
+    $('sc-sym').innerHTML = '<b>Incident:</b> ' + esc(s.symptom);
+    let html = '';
+    for (let i = 0; i < s.stages.length; i++) {
+      const st = s.stages[i], p = picks[i] || [], solved = p.some(k => st.opts[k].ok), last = p[p.length - 1];
+      html += '<div class="stage"><div class="lbl">Step ' + (i + 1) + ' · ' + st.lbl + '</div><div class="q">' + esc(st.q) + '</div><div class="opts">' +
+        st.opts.map((o, k) => '<button data-s="' + i + '" data-k="' + k + '" class="' + (p.includes(k) ? (o.ok ? 'ok' : 'no') : '') + '"' + (solved ? ' disabled' : '') + '>' + esc(o.t) + '</button>').join('') + '</div>' +
+        (last !== undefined ? '<div class="why"><b>' + (st.opts[last].ok ? '✓ ' : '✗ ') + '</b>' + esc(st.opts[last].why) + '</div>' : '') +
+        (solved && st.evidence ? '<div class="evidence">' + esc(st.evidence) + '</div>' : '') + '</div>';
+      if (!solved) break;
+    }
+    $('sc-stages').innerHTML = html;
+    $('sc-stages').querySelectorAll('button[data-s]').forEach(b => b.onclick = () => { const i = +b.dataset.s, k = +b.dataset.k; (picks[i] = picks[i] || []); if (!picks[i].includes(k)) picks[i].push(k); draw(); });
+    const sum = $('sc-sum');
+    if (g.done === g.total) {
+      sum.hidden = false;
+      sum.innerHTML = '<b>Model answer, in interview order</b> (you scored ' + g.score + ' / ' + g.max + ')<ol>' + s.stages.map(st => '<li><b>' + esc(st.lbl) + ':</b> ' + esc(st.opts.find(o => o.ok).t) + '</li>').join('') + '</ol>';
+    } else sum.hidden = true;
+  }
+  draw();
+
+  window.__scenSim = { SCEN, grade };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Databases: SQL vs NoSQL, Indexes, Storage Engines</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0d9488; --c-soft: #ccfbf1; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #134e4a; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .chart { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .checks { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 6px 14px; margin: 10px 0; font-size: .88rem; }
+  .checks label { display: flex; gap: 8px; align-items: flex-start; border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; background: var(--card); cursor: pointer; }
+  .pick { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 0; }
+  .pick div { border: 1px solid var(--border); border-radius: 10px; padding: 10px; background: var(--card); font-size: .85rem; }
+  .pick div.top { border-color: var(--c); background: var(--c-soft); }
+  .pick b { display: block; font-size: .95rem; margin-bottom: 4px; }
+  .pick .meter { height: 6px; background: var(--bg); border-radius: 4px; overflow: hidden; margin: 6px 0; }
+  .pick .meter i { display: block; height: 100%; background: var(--c); }
+  .lsm { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; font-size: .8rem; }
+  .lsm div { display: flex; align-items: center; gap: 8px; }
+  .lsm div span:first-child { width: 90px; color: var(--muted); text-align: right; }
+  .lsm div i { display: inline-block; height: 18px; border-radius: 4px; background: var(--c); opacity: .75; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } .pick { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#0d9488">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🗄️ Databases: SQL vs NoSQL, indexes &amp; storage engines</h1>
+    <p>Part 4 of the System Design series. How to choose a database from access patterns instead of fashion, model data for relational and NoSQL stores, reason about indexes and query cost, understand B-trees vs LSM trees and their read, write and space amplification, and pick an isolation level. With a database chooser, a query-cost simulator and a storage-engine simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#families">1. Database families</a>
+    <a href="#sqlnosql">2. SQL vs NoSQL: the real trade-offs</a>
+    <a href="#chooser">3. Database chooser ▶</a>
+    <a href="#modeling">4. Data modelling by access pattern</a>
+    <a href="#indexes">5. Indexes in depth</a>
+    <a href="#qcost">6. Index or full scan? ▶</a>
+    <a href="#engines">7. Storage engines: B-tree vs LSM</a>
+    <a href="#amp">8. Amplification simulator ▶</a>
+    <a href="#tx">9. Transactions &amp; isolation</a>
+    <a href="#single">10. Scaling one database</a>
+    <a href="#clouds">11. Azure &amp; AWS options</a>
+    <a href="#incidents">12. Real-world incidents</a>
+    <a href="#qa">13. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="families">
+    <h2>1. Database families</h2>
+    <p class="lead">"SQL vs NoSQL" is too coarse. There are about nine families, each optimised for a different shape of data and access pattern. Senior answers name the family, the reason, and the cost.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Family</th><th>Examples</th><th>Data model</th><th>Great at</th><th>Weak at</th></tr>
+      <tr><td><b>Relational</b></td><td>PostgreSQL, SQL Server / Azure SQL, MySQL, Aurora</td><td>Tables, rows, foreign keys, SQL</td><td>Ad-hoc queries, joins, multi-row ACID transactions, constraints</td><td>Horizontal write scaling (needs sharding), schema changes on huge tables</td></tr>
+      <tr><td><b>Key-value</b></td><td>DynamoDB, Redis, Azure Table, etcd</td><td>Key → opaque value</td><td>Predictable single-digit ms at any scale, simple to shard</td><td>Queries by anything other than the key</td></tr>
+      <tr><td><b>Document</b></td><td>Cosmos DB, MongoDB, Firestore</td><td>JSON documents with nested data</td><td>Aggregates read and written together, flexible schema</td><td>Cross-document joins and transactions (limited / partition-scoped)</td></tr>
+      <tr><td><b>Wide-column</b></td><td>Cassandra, ScyllaDB, Bigtable, HBase</td><td>Partition key → sorted rows of columns</td><td>Huge write throughput, time-ordered data per key, multi-DC</td><td>Ad-hoc queries; you model one table per query</td></tr>
+      <tr><td><b>Graph</b></td><td>Neo4j, Neptune, Cosmos DB Gremlin</td><td>Nodes and edges with properties</td><td>Multi-hop traversals: fraud rings, recommendations, permissions</td><td>Bulk analytics, very high write rates</td></tr>
+      <tr><td><b>Time-series</b></td><td>InfluxDB, TimescaleDB, Azure Data Explorer, Timestream</td><td>(series, timestamp) → values</td><td>Ingest, downsampling, retention, time-window aggregates</td><td>Updates, general queries</td></tr>
+      <tr><td><b>Search</b></td><td>Elasticsearch / OpenSearch, Azure AI Search</td><td>Inverted index over documents</td><td>Full-text relevance, facets, fuzzy matching</td><td>Being the source of truth, transactions</td></tr>
+      <tr><td><b>Vector</b></td><td>pgvector, Azure AI Search, Pinecone, Qdrant</td><td>Embeddings + metadata</td><td>Approximate nearest-neighbour similarity search</td><td>Exact filtering at scale, transactions</td></tr>
+      <tr><td><b>Distributed SQL / NewSQL</b></td><td>Spanner, CockroachDB, YugabyteDB, Cosmos DB for PostgreSQL (Citus)</td><td>Relational, automatically sharded</td><td>SQL + ACID + horizontal scale, multi-region</td><td>Higher latency per write (consensus), cost, operational novelty</td></tr>
+    </table></div>
+    <div class="callout info"><b>Polyglot persistence</b> is normal: an order system might keep orders in PostgreSQL, the cart in Redis, the catalogue in a search index and events in Kafka. The cost is keeping them in sync (outbox + CDC, covered in the queues lesson) and more systems to operate. Start with one relational database unless a requirement forces otherwise.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="sqlnosql">
+    <h2>2. SQL vs NoSQL: the real trade-offs</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Myth</th><th>Reality</th></tr>
+      <tr><td>"NoSQL scales, SQL doesn't"</td><td>A single PostgreSQL / SQL Server box handles tens of thousands of transactions per second and many TB. Most systems never outgrow one well-indexed primary with read replicas. NoSQL scales <b>writes horizontally by design</b> because it gives up cross-partition joins and transactions.</td></tr>
+      <tr><td>"NoSQL is schemaless"</td><td>The schema moves into the application. You still need versioning and migrations of documents; you just do them in code (lazy migration on read, or backfill jobs).</td></tr>
+      <tr><td>"NoSQL has no transactions"</td><td>DynamoDB, Cosmos DB and MongoDB support ACID transactions, usually scoped to a partition or limited in size and cost. Cross-partition transactions are possible but slower and capped.</td></tr>
+      <tr><td>"SQL is slow because of joins"</td><td>Indexed joins are fast. Slow SQL is almost always a missing index, a bad plan, or chatty N+1 access from an ORM.</td></tr>
+      <tr><td>"NoSQL is cheaper"</td><td>Per-request pricing (RU/s, WCU/RCU) is cheap for key lookups and very expensive for scans and cross-partition queries. Model the bill from the access patterns.</td></tr>
+    </table></div>
+    <div class="two">
+      <div class="callout ok"><b>Choose relational when</b> the data is relational (many entities with relationships), queries are not all known up front, you need multi-entity transactions and constraints, or reporting runs on the same data. That is most line-of-business systems.</div>
+      <div class="callout warn"><b>Choose a NoSQL store when</b> access is by key with a few known query shapes, you need horizontal write scale or multi-region writes, items are self-contained aggregates, or latency must stay flat as data grows to many TB.</div>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="chooser">
+    <h2>3. Database chooser ▶</h2>
+    <p class="lead">Tick the requirements of the system you are designing. Each family is scored on how well it serves them; hard blockers knock a family down. It's a thinking aid for the interview conversation, not an oracle.</p>
+    <div class="checks" id="ch-list"></div>
+    <div class="pick" id="ch-out"></div>
+    <div class="callout info" id="ch-why"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="modeling">
+    <h2>4. Data modelling by access pattern</h2>
+    <p class="lead">Relational modelling starts from the <b>entities</b> (normalise, then add indexes for the queries). NoSQL modelling starts from the <b>queries</b>: list every access pattern, then shape partitions so each pattern is one partition read.</p>
+    <div class="two">
+      <div>
+        <h3>Relational (normalised)</h3>
+<pre>CREATE TABLE customer (id bigint PRIMARY KEY, name text, email text UNIQUE);
+CREATE TABLE orders (
+  id bigint PRIMARY KEY, customer_id bigint REFERENCES customer(id),
+  status text, created_at timestamptz, total numeric(12,2));
+CREATE TABLE order_line (
+  order_id bigint REFERENCES orders(id), line_no int,
+  sku text, qty int, price numeric(12,2),
+  PRIMARY KEY (order_id, line_no));
+-- "latest orders for a customer"
+CREATE INDEX ix_orders_cust_created ON orders (customer_id, created_at DESC);</pre>
+        <p>Any new question ("revenue per SKU last week") is one SQL query away. Integrity is enforced by the database.</p>
+      </div>
+      <div>
+        <h3>Document / key-value (by query)</h3>
+<pre>// Partition key: customerId   Sort key: type#date#id
+{ "pk": "C#42", "sk": "PROFILE",            "name": "Asha", ... }
+{ "pk": "C#42", "sk": "ORDER#2026-12-01#981",
+  "status": "SHIPPED", "total": 120.50,
+  "lines": [ { "sku": "A1", "qty": 2, "price": 40 }, ... ] }
+// "latest orders for a customer"
+//   = Query pk = C#42 AND sk BEGINS_WITH "ORDER#"  (descending, limit 20)
+// "order by id" needs a second index (GSI) on orderId</pre>
+        <p>Order lines are <b>embedded</b> because they're always read with the order. A new access pattern may need a new index or a copy of the data.</p>
+      </div>
+    </div>
+    <div class="tablewrap"><table>
+      <tr><th>Decision</th><th>Embed / denormalise when</th><th>Reference / normalise when</th></tr>
+      <tr><td>Child data</td><td>Read together, bounded size (order lines, addresses)</td><td>Unbounded (comments on a viral post), or updated independently</td></tr>
+      <tr><td>Shared data</td><td>Rarely changes, staleness acceptable (product name on an order line: you <i>want</i> the historical value)</td><td>Changes often and must be consistent everywhere (prices, stock)</td></tr>
+      <tr><td>Counts / aggregates</td><td>Precompute on write if read-heavy (followers count)</td><td>Compute on read if writes are hot and reads are rare</td></tr>
+    </table></div>
+    <div class="callout warn"><b>Partition key is the most important NoSQL decision.</b> It must spread load evenly (high cardinality, no celebrity keys), and it must match your most frequent query. A bad key gives hot partitions and throttling that you cannot fix without migrating the data. See the sharding lesson for hot-key mitigations.</div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="indexes">
+    <h2>5. Indexes in depth</h2>
+    <p class="lead">An index is a second, sorted copy of some columns that points back to the rows. It turns "read everything" into "walk a tree", at the cost of extra writes and storage for every index you add.</p>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>B-tree index</b> (default everywhere): sorted, supports <code>=</code>, ranges, <code>ORDER BY</code>, prefix <code>LIKE 'abc%'</code>. Depth is 3–4 even for billions of rows, so a lookup is a few page reads, the top levels usually cached.</li>
+          <li><b>Clustered index / primary key</b> (SQL Server, MySQL InnoDB): the table <i>is</i> the B-tree, rows stored in key order. Range scans on that key are sequential. PostgreSQL uses a heap plus separate indexes.</li>
+          <li><b>Composite index</b> <code>(a, b, c)</code>: usable for <code>a</code>, <code>a,b</code>, <code>a,b,c</code> (leftmost prefix). Put equality columns first, then the range / sort column.</li>
+          <li><b>Covering index</b> (<code>INCLUDE</code> columns): the query is answered from the index alone, with no lookup back to the table. The biggest single win for hot queries.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Hash index</b>: equality only; used by in-memory stores and some engines.</li>
+          <li><b>Inverted index (GIN)</b>: for arrays, JSON keys and full text: term → list of rows.</li>
+          <li><b>Partial / filtered index</b>: <code>WHERE status = 'OPEN'</code>, small and hot.</li>
+          <li><b>Expression index</b>: <code>lower(email)</code> so the query can use it.</li>
+          <li><b>BRIN / zone maps / columnstore</b>: min-max per block; tiny indexes for naturally ordered data (time) and analytics.</li>
+          <li><b>Vector indexes</b> (HNSW, IVF): approximate nearest neighbours (see the RAG lesson).</li>
+        </ul>
+      </div>
+    </div>
+<pre><span class="kw">-- Hot query</span>
+SELECT id, status, total FROM orders
+WHERE customer_id = 42 AND created_at &gt;= now() - interval '30 days'
+ORDER BY created_at DESC LIMIT 20;
+
+<span class="kw">-- Equality first, then range/sort column, then INCLUDE what the query returns (covering)</span>
+CREATE INDEX ix_orders_cust_created ON orders (customer_id, created_at DESC) INCLUDE (status, total);
+
+<span class="kw">-- Index killers</span>
+WHERE created_at::date = '2026-12-01'      <span class="kw">-- function on the column: rewrite as a range</span>
+WHERE email LIKE '%@gmail.com'              <span class="kw">-- leading wildcard: needs trigram / full-text index</span>
+WHERE customer_id = '42'                    <span class="kw">-- implicit type conversion (nvarchar vs varchar in SQL Server)</span>
+WHERE a = 1 OR b = 2                        <span class="kw">-- may need two indexes + union, or a scan</span></pre>
+    <div class="callout warn"><b>Indexes are not free.</b> Each index is updated on every insert and on updates of its columns: 8 indexes can make a write 5–10× more expensive, and they compete for buffer pool memory. Drop unused indexes (<code>pg_stat_user_indexes</code>, <code>sys.dm_db_index_usage_stats</code>), and check plans with <code>EXPLAIN (ANALYZE, BUFFERS)</code> or the actual execution plan.</div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="qcost">
+    <h2>6. Index or full scan? ▶</h2>
+    <p class="lead">Why does the optimiser sometimes ignore your index? An index seek finds matching keys cheaply, but each matching row then needs a <b>random</b> page read from the table, while a full scan reads every page <b>sequentially</b>. Past a "tipping point" of selectivity the scan wins. Move the sliders to see where it is for your table and disk.</p>
+    <div class="form">
+      <label><span>Rows in table</span><select id="qc-n"><option value="1000000">1 million</option><option value="10000000">10 million</option><option value="100000000" selected>100 million</option><option value="1000000000">1 billion</option></select></label>
+      <label><span>Average row size <b id="qc-rv"></b></span><input type="range" id="qc-r" min="50" max="2000" step="50" value="200"></label>
+      <label><span>Query matches <b id="qc-sv"></b></span><input type="range" id="qc-s" min="-6" max="0" step="0.25" value="-3"></label>
+      <label><span>Disk</span><select id="qc-d"><option value="nvme">Local NVMe (0.1 ms, 2 GB/s)</option><option value="premium" selected>Cloud managed SSD (1 ms, 400 MB/s)</option><option value="hdd">Spinning disk (8 ms, 150 MB/s)</option></select></label>
+      <label><span>Buffer cache hit ratio for table pages <b id="qc-hv"></b></span><input type="range" id="qc-h" min="0" max="99" step="1" value="50"></label>
+    </div>
+    <div class="tablewrap"><table id="qc-table"></table></div>
+    <svg id="qc-svg" class="chart" viewBox="0 0 760 260"></svg>
+    <div class="callout info" id="qc-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="engines">
+    <h2>7. Storage engines: B-tree vs LSM tree</h2>
+    <p class="lead">Under every database is a storage engine deciding how bytes reach the disk. The two dominant designs make opposite trade-offs: <b>B-trees</b> update pages in place and favour reads; <b>LSM trees</b> turn every write into a sequential append and favour writes.</p>
+    <div class="two">
+      <div>
+        <h3>B-tree (update in place)</h3>
+        <ol>
+          <li>Write the change to the <b>write-ahead log</b> (WAL / redo log) and fsync: this is what makes commit durable.</li>
+          <li>Modify the page in the buffer pool (memory); it becomes dirty.</li>
+          <li>A checkpoint later writes whole dirty pages (8–16 KB) back to their place in the file.</li>
+          <li>Page splits when full; pages end up ~70% full on average.</li>
+        </ol>
+        <p>Used by PostgreSQL, SQL Server, MySQL InnoDB, Oracle, most relational stores. One place to look for each key; predictable reads and range scans.</p>
+      </div>
+      <div>
+        <h3>LSM tree (log-structured merge)</h3>
+        <ol>
+          <li>Append to the WAL, insert into an in-memory sorted <b>memtable</b>.</li>
+          <li>When the memtable is full, flush it as an immutable sorted file (<b>SSTable</b>) to level 0.</li>
+          <li>Background <b>compaction</b> merges files into larger, sorted levels, dropping overwritten values and tombstones.</li>
+          <li>Reads check memtable, then each level, newest first; <b>Bloom filters</b> skip files that cannot contain the key.</li>
+        </ol>
+        <p>Used by RocksDB, Cassandra, ScyllaDB, HBase, Bigtable, LevelDB, and inside many NewSQL systems (CockroachDB, TiKV, YugabyteDB).</p>
+      </div>
+    </div>
+    <div class="tablewrap"><table>
+      <tr><th>Amplification</th><th>Meaning</th><th>B-tree</th><th>LSM leveled</th><th>LSM size-tiered</th></tr>
+      <tr><td><b>Write</b></td><td>Bytes written to disk ÷ bytes the user wrote</td><td>High for small random updates (a whole page per change)</td><td>Medium-high (each byte rewritten ~fan-out times per level)</td><td>Low</td></tr>
+      <tr><td><b>Read</b></td><td>Disk reads per lookup</td><td>~1 (inner nodes cached)</td><td>~1 with Bloom filters; ranges touch every level</td><td>Higher: many overlapping runs</td></tr>
+      <tr><td><b>Space</b></td><td>Disk used ÷ live data</td><td>~1.3–1.5 (half-empty pages)</td><td>~1.1</td><td>Up to 2× (compaction needs headroom)</td></tr>
+    </table></div>
+    <div class="callout warn"><b>The RUM conjecture</b>: you can optimise for two of Read, Update (write) and Memory/space overhead, never all three. Picking an engine, or tuning compaction, is choosing which one to pay. Also watch <b>tombstones</b> in LSM stores: deletes are writes, and a queue-like table in Cassandra can make reads scan millions of tombstones.</div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="amp">
+    <h2>8. Amplification simulator ▶</h2>
+    <p class="lead">A simple, standard cost model of each engine on the same disk. Choose the data size, record size and read/write mix; see the amplification factors, the maximum throughput the disk can sustain, and how many TB per day you write to the SSD.</p>
+    <div class="form">
+      <label><span>Live data size <b id="am-dv"></b></span><input type="range" id="am-d" min="10" max="10000" step="10" value="1000"></label>
+      <label><span>Record size <b id="am-rv"></b></span><input type="range" id="am-r" min="100" max="4000" step="100" value="500"></label>
+      <label><span>Writes as share of operations <b id="am-wv"></b></span><input type="range" id="am-w" min="0" max="100" step="5" value="50"></label>
+      <label><span>Disk</span><select id="am-k"><option value="nvme" selected>Local NVMe (500k IOPS, 2 GB/s)</option><option value="premium">Cloud SSD (20k IOPS, 400 MB/s)</option></select></label>
+    </div>
+    <div class="tablewrap"><table id="am-table"></table></div>
+    <div class="lsm" id="am-levels"></div>
+    <div class="callout info" id="am-note"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="tx">
+    <h2>9. Transactions &amp; isolation</h2>
+    <p class="lead">ACID: <b>A</b>tomic (all or nothing), <b>C</b>onsistent (constraints hold), <b>I</b>solated (concurrent transactions don't see each other's partial work, to a chosen degree), <b>D</b>urable (committed means on stable storage). Isolation is the one with knobs, and the one interviews probe.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Anomaly</th><th>Example</th><th>Read committed</th><th>Repeatable read</th><th>Snapshot</th><th>Serializable</th></tr>
+      <tr><td>Dirty read</td><td>See another transaction's uncommitted change</td><td class="good">prevented</td><td class="good">prevented</td><td class="good">prevented</td><td class="good">prevented</td></tr>
+      <tr><td>Non-repeatable read</td><td>Read a row twice, get different values</td><td class="bad">possible</td><td class="good">prevented</td><td class="good">prevented</td><td class="good">prevented</td></tr>
+      <tr><td>Phantom</td><td>Re-run a range query, new rows appear</td><td class="bad">possible</td><td class="meh">possible*</td><td class="good">prevented</td><td class="good">prevented</td></tr>
+      <tr><td>Lost update</td><td>Two read-modify-writes; one overwrites the other</td><td class="bad">possible</td><td class="meh">depends</td><td class="good">detected (one aborts)</td><td class="good">prevented</td></tr>
+      <tr><td>Write skew</td><td>Two doctors both go off call, each seeing the other on call</td><td class="bad">possible</td><td class="bad">possible</td><td class="bad">possible</td><td class="good">prevented</td></tr>
+    </table></div>
+    <p class="simnote">* MySQL InnoDB repeatable read uses gap locks and prevents most phantoms; PostgreSQL "repeatable read" is actually snapshot isolation. Defaults: PostgreSQL, SQL Server and Oracle use read committed (SQL Server with RCSI uses row versions); MySQL uses repeatable read.</p>
+    <div class="two">
+      <div>
+        <h3>Fixing lost updates</h3>
+<pre><span class="kw">-- 1. Atomic update: let the database do the arithmetic</span>
+UPDATE account SET balance = balance - 50 WHERE id = 7 AND balance &gt;= 50;
+
+<span class="kw">-- 2. Pessimistic: lock the row you will change</span>
+SELECT balance FROM account WHERE id = 7 FOR UPDATE;
+
+<span class="kw">-- 3. Optimistic: version check (ETag / rowversion)</span>
+UPDATE account SET balance = 950, version = 13
+WHERE id = 7 AND version = 12;   <span class="kw">-- 0 rows → reload and retry</span></pre>
+      </div>
+      <div>
+        <h3>Choosing</h3>
+        <ul>
+          <li>Default to <b>read committed</b> plus atomic updates or optimistic concurrency for hot rows.</li>
+          <li>Use <b>serializable</b> (or explicit locks) for invariants across rows: on-call rotas, seat booking, "username unique across two tables". Expect aborts and retry them.</li>
+          <li>In NoSQL, use conditional writes (<code>ConditionExpression</code>, Cosmos ETag <code>If-Match</code>) as your optimistic lock.</li>
+          <li>Keep transactions short: no network calls inside them. Long transactions hold locks, bloat version stores and block vacuum.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="single">
+    <h2>10. Scaling one database before sharding</h2>
+    <div class="steps">
+      <div class="step"><b>1. Fix queries and indexes</b><br>Top queries by total time (<code>pg_stat_statements</code>, Query Store). Usually 80% of the load is five queries.</div>
+      <div class="step"><b>2. Connection pooling</b><br>PgBouncer, RDS Proxy, ADO.NET pooling. Thousands of connections from autoscaled pods exhaust memory long before CPU.</div>
+      <div class="step"><b>3. Cache hot reads</b><br>Redis in front, cache-aside (caching lesson).</div>
+      <div class="step"><b>4. Read replicas</b><br>Send reporting and read-mostly endpoints to replicas; mind replication lag (replication lesson).</div>
+      <div class="step"><b>5. Scale up</b><br>A bigger box is cheap compared to engineering time; cloud databases go to 100+ vCPUs and TBs of RAM.</div>
+      <div class="step"><b>6. Partition, archive, split</b><br>Table partitioning by time, move cold data out, split by bounded context (one database per service).</div>
+      <div class="step"><b>7. Shard</b><br>Only when writes or data size exceed one node. Or adopt distributed SQL / NoSQL built for it.</div>
+    </div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="clouds">
+    <h2>11. Azure &amp; AWS options</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Need</th><th>Azure</th><th>AWS</th><th>Notes</th></tr>
+      <tr><td>Managed relational</td><td>Azure SQL Database / Managed Instance, Azure Database for PostgreSQL / MySQL Flexible Server</td><td>RDS (PostgreSQL, MySQL, SQL Server, Oracle), Aurora</td><td>Aurora and Azure SQL Hyperscale separate compute from a distributed log-based storage layer: fast replicas, storage up to 100+ TB</td></tr>
+      <tr><td>Distributed SQL</td><td>Azure Cosmos DB for PostgreSQL (Citus)</td><td>Aurora DSQL, Aurora Limitless</td><td>Sharded PostgreSQL; choose a distribution column</td></tr>
+      <tr><td>Key-value / document</td><td>Cosmos DB (NoSQL API, MongoDB API), Table Storage</td><td>DynamoDB, DocumentDB</td><td>Partition key, RU/s or WCU/RCU, five consistency levels in Cosmos DB, global tables</td></tr>
+      <tr><td>Wide-column</td><td>Cosmos DB Cassandra API, Managed Instance for Apache Cassandra</td><td>Keyspaces</td><td>Lift-and-shift of Cassandra workloads</td></tr>
+      <tr><td>In-memory</td><td>Azure Cache for Redis / Azure Managed Redis</td><td>ElastiCache, MemoryDB</td><td>MemoryDB is durable (multi-AZ log), usable as a primary store</td></tr>
+      <tr><td>Graph</td><td>Cosmos DB Gremlin API</td><td>Neptune</td><td></td></tr>
+      <tr><td>Time-series / logs</td><td>Azure Data Explorer, Fabric Eventhouse</td><td>Timestream</td><td>Columnar, KQL; great for telemetry</td></tr>
+      <tr><td>Analytics</td><td>Fabric / Synapse, Databricks</td><td>Redshift, Athena, Databricks</td><td>Keep OLAP off the OLTP primary</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="incidents">
+    <h2>12. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>API latency jumped from 20 ms to 4 s after a deploy</td><td>ORM changed a parameter type to <code>nvarchar</code>; implicit conversion made the index unusable, full scans</td><td>Check plans in CI for hot queries; type-match parameters</td></tr>
+      <tr><td>Query fast in the morning, timing out in the afternoon</td><td>Parameter sniffing: plan cached for a tiny customer, reused for a huge one</td><td>Query hints / plan guides, <code>OPTION (RECOMPILE)</code> for skewed queries, Query Store forced plans</td></tr>
+      <tr><td>Database CPU at 100% with 4,000 idle connections</td><td>Each autoscaled pod opened its own pool of 50</td><td>Central pooler (PgBouncer / RDS Proxy), smaller per-pod pools</td></tr>
+      <tr><td>Adding a column locked the orders table for 40 minutes</td><td>Migration rewrote a 500 GB table (default value + NOT NULL on an old engine version)</td><td>Online schema change tools, expand / contract migrations, test on production-size copies</td></tr>
+      <tr><td>Cassandra reads slowed to seconds on a "jobs" table</td><td>Queue pattern: rows inserted and deleted constantly, reads scanned millions of tombstones</td><td>Don't use LSM stores as queues; time-bucketed partitions, TTL + TWCS compaction</td></tr>
+      <tr><td>DynamoDB throttling at 10% of provisioned capacity</td><td>Partition key was the date; all writes for today hit one partition</td><td>High-cardinality keys, write sharding with a suffix</td></tr>
+      <tr><td>PostgreSQL stopped accepting writes</td><td>Transaction ID wraparound protection: autovacuum blocked by a transaction left open for days</td><td>Alert on oldest transaction age and vacuum progress; kill idle-in-transaction sessions</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="qa">
+    <h2>13. Interview Q&amp;A</h2>
+    <details><summary>How do you choose between SQL and NoSQL for a new system?</summary>Start from access patterns, consistency needs and scale. If the data is relational, queries are varied or unknown, and you need multi-entity transactions, use a relational database: it scales further than people think with indexes, caching and replicas. Choose key-value / document / wide-column when access is by key with a few known query shapes, write volume or data size exceeds one node, you need multi-region writes, or latency must stay flat at any size. State the cost: denormalisation, limited transactions, and a new index for every new query.</details>
+    <details><summary>What is a covering index and when does it matter?</summary>An index that contains every column a query needs (key columns plus INCLUDE columns), so the engine never visits the table. It removes one random read per matching row, which is the dominant cost of index lookups. Use it for the hottest, latency-critical queries; don't cover everything, because every included column makes the index bigger and writes slower.</details>
+    <details><summary>Why might the optimiser choose a full scan even though there is an index?</summary>Because the query matches too many rows. Each match via a non-covering index costs a random page read, while a scan reads pages sequentially and in bulk. When the selectivity crosses a few percent (lower on slow random IO, higher with a warm cache) the scan is cheaper. Other reasons: stale statistics, a function or type conversion on the column, or the leading column of a composite index isn't in the predicate.</details>
+    <details><summary>Explain B-tree vs LSM tree.</summary>B-tree engines keep data in fixed-size pages and update them in place, with a write-ahead log for durability. Reads are one tree walk, range scans are efficient, but small random writes rewrite whole pages (write amplification) and pages are partly empty. LSM engines buffer writes in a memtable and flush sorted immutable files, then compact them in the background: writes are sequential and cheap, space is compact, but reads may check several levels (Bloom filters help) and compaction consumes IO and can cause latency spikes. B-tree for read-heavy OLTP; LSM for write-heavy, append-like workloads.</details>
+    <details><summary>What is write amplification and why does it matter on SSDs?</summary>The ratio of bytes physically written to bytes logically written. It consumes disk bandwidth that would otherwise serve users, limits sustained ingest, and wears out SSDs (finite program / erase cycles, measured in drive writes per day). Reduce it with larger records relative to pages, batching, size-tiered compaction for write-heavy LSM workloads, or by avoiding unnecessary indexes.</details>
+    <details><summary>What isolation level do you use and how do you prevent lost updates?</summary>Read committed (with row versioning) by default. For counters and balances, use an atomic UPDATE with a condition. For read-modify-write from the application, use optimistic concurrency with a version column or ETag and retry on conflict; pessimistic SELECT FOR UPDATE when contention is high. Serializable or explicit locks for invariants spanning several rows (write skew), with retry on serialization failure.</details>
+    <details><summary>How do you model data in DynamoDB / Cosmos DB?</summary>List the access patterns first. Choose a partition key with high cardinality and even load that matches the most frequent query; use a sort key to keep related items together and ordered (single-table design). Embed data read together, duplicate data to serve other patterns, and add secondary indexes for the rest. Check item size limits (400 KB / 2 MB), and estimate RU / capacity cost per pattern.</details>
+    <details><summary>Your database is at 90% CPU. What do you do, in order?</summary>Find the top queries by total CPU and fix plans and indexes. Check connection counts and add pooling. Cache hot reads. Move reads and reports to replicas. Archive or partition cold data. Scale up as a quick, safe lever. Only then shard or split the database by domain. Throughout: measure before and after each change.</details>
+    <details><summary>When would you use a graph database?</summary>When the core queries are multi-hop traversals with variable depth: fraud rings sharing devices or cards, "people you may know", access control inheritance, supply-chain dependencies. In SQL these become recursive CTEs or many self-joins whose cost grows with depth. If you only need one or two hops, a relational model with good indexes is usually enough.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 3. Database chooser ---------- */
+  const REQS = [
+    { id: 'adhoc', t: 'Ad-hoc queries, joins and reporting on the same data' },
+    { id: 'tx', t: 'Multi-entity ACID transactions and constraints' },
+    { id: 'writes', t: 'Very high write throughput (100k+ writes/s) or data far beyond one node' },
+    { id: 'kv', t: 'Mostly key lookups, flat single-digit ms latency at any size' },
+    { id: 'flex', t: 'Nested, evolving schema; items read and written as a whole' },
+    { id: 'graph', t: 'Multi-hop relationship queries (friends of friends, fraud rings)' },
+    { id: 'ts', t: 'Time-stamped metrics or events with retention and roll-ups' },
+    { id: 'text', t: 'Full-text relevance search, facets, typo tolerance' },
+    { id: 'vec', t: 'Similarity search on embeddings' },
+    { id: 'geo', t: 'Writes accepted in several regions at once' }
+  ];
+  // score 0..3 per requirement; -1 = poor fit
+  const FAM = [
+    { id: 'rel', name: 'Relational (PostgreSQL / Azure SQL)', s: { adhoc: 3, tx: 3, writes: -1, kv: 2, flex: 1, graph: 1, ts: 1, text: 1, vec: 1, geo: -1 } },
+    { id: 'dsql', name: 'Distributed SQL (Spanner / CockroachDB / Citus)', s: { adhoc: 2, tx: 3, writes: 2, kv: 2, flex: 1, graph: 1, ts: 1, text: 0, vec: 1, geo: 2 } },
+    { id: 'kvs', name: 'Key-value (DynamoDB / Redis)', s: { adhoc: -1, tx: 1, writes: 3, kv: 3, flex: 1, graph: -1, ts: 1, text: -1, vec: 0, geo: 2 } },
+    { id: 'doc', name: 'Document (Cosmos DB / MongoDB)', s: { adhoc: 1, tx: 1, writes: 2, kv: 3, flex: 3, graph: 0, ts: 1, text: 1, vec: 2, geo: 3 } },
+    { id: 'wide', name: 'Wide-column (Cassandra / ScyllaDB)', s: { adhoc: -1, tx: -1, writes: 3, kv: 2, flex: 1, graph: -1, ts: 2, text: -1, vec: 0, geo: 3 } },
+    { id: 'graphdb', name: 'Graph (Neo4j / Neptune)', s: { adhoc: 1, tx: 2, writes: -1, kv: 1, flex: 1, graph: 3, ts: -1, text: 0, vec: 0, geo: -1 } },
+    { id: 'tsdb', name: 'Time-series (ADX / Timescale / Influx)', s: { adhoc: 1, tx: -1, writes: 3, kv: 0, flex: 0, graph: -1, ts: 3, text: 1, vec: 0, geo: 0 } },
+    { id: 'search', name: 'Search engine (Elastic / Azure AI Search)', s: { adhoc: 1, tx: -1, writes: 1, kv: 1, flex: 2, graph: -1, ts: 1, text: 3, vec: 3, geo: 0 } }
+  ];
+  const WHY = {
+    adhoc: 'ad-hoc queries favour SQL', tx: 'multi-entity transactions favour relational engines', writes: 'write scale favours partitioned stores',
+    kv: 'key lookups suit any partitioned store', flex: 'whole-item reads suit documents', graph: 'traversals need a graph engine or recursive SQL',
+    ts: 'time-series stores compress and roll up', text: 'relevance ranking needs an inverted index', vec: 'similarity needs an ANN index', geo: 'multi-region writes need a store designed for them'
+  };
+  let picked = new Set(['adhoc', 'tx']);
+  function choose(req) {
+    const list = [...req];
+    return FAM.map(f => {
+      let score = 0, max = list.length * 3, blockers = [];
+      list.forEach(r => { const v = f.s[r]; if (v < 0) blockers.push(r); else score += v; });
+      const pct = max ? Math.max(0, score - blockers.length * 3) / max : 0;
+      return { ...f, score, pct, blockers };
+    }).sort((a, b) => b.pct - a.pct);
+  }
+  function renderCh() {
+    const res = choose(picked), top = res.slice(0, 3);
+    $('ch-out').innerHTML = picked.size ? top.map((f, i) => '<div class="' + (i === 0 ? 'top' : '') + '"><b>' + (i + 1) + '. ' + f.name + '</b><div class="meter"><i style="width:' + Math.round(f.pct * 100) + '%"></i></div>Fit ' + Math.round(f.pct * 100) + '%' +
+      (f.blockers.length ? '<br><span style="color:var(--bad)">Weak for: ' + f.blockers.map(b => REQS.find(r => r.id === b).t.split(/[,(;]/)[0].toLowerCase()).join('; ') + '</span>' : '<br><span style="color:var(--ok)">No blockers</span>') + '</div>').join('') : '<div>Tick at least one requirement.</div>';
+    const t = top[0];
+    $('ch-why').innerHTML = !picked.size ? 'Pick requirements above.' :
+      '<b>How to say it:</b> "' + t.name.split(' (')[0] + ' fits best because ' + [...picked].filter(r => t.s[r] >= 2).map(r => WHY[r]).join(', ') + '." ' +
+      (t.blockers.length ? 'Then name the gap and how you cover it: a second store fed by change data capture, or a design that avoids the weak spot. ' : '') +
+      (picked.has('text') || picked.has('vec') ? 'Search and vector stores are usually <b>secondary</b> indexes fed from the source of truth, not the system of record. ' : '') +
+      (picked.has('adhoc') && picked.has('writes') ? 'Ad-hoc queries plus huge writes often means two stores: an operational store for writes and a columnar / lakehouse copy for analytics.' : '');
+    return res;
+  }
+  $('ch-list').innerHTML = REQS.map(r => '<label><input type="checkbox" data-r="' + r.id + '"' + (picked.has(r.id) ? ' checked' : '') + '> ' + r.t + '</label>').join('');
+  document.querySelectorAll('#ch-list input').forEach(cb => cb.onchange = () => { cb.checked ? picked.add(cb.dataset.r) : picked.delete(cb.dataset.r); renderCh(); });
+  renderCh();
+
+  /* ---------- 6. Index or full scan ---------- */
+  const DISK = { nvme: { lat: 0.1, mbps: 2000, iops: 500000 }, premium: { lat: 1, mbps: 400, iops: 20000 }, hdd: { lat: 8, mbps: 150, iops: 150 } };
+  const PAGE = 8192;
+  function qcost(N, rowB, sel, disk, hit) {
+    const d = DISK[disk], rpp = Math.max(1, Math.floor(PAGE * 0.9 / rowB)), pages = Math.ceil(N / rpp), k = Math.max(1, Math.round(N * sel));
+    const seqMs = p => p * PAGE / (d.mbps * 1e6) * 1000;
+    const cpu = rows => rows * 0.00005;                         // ~50 ns per row examined
+    const missP = p => p * (1 - hit);
+    const scan = { pages, ms: seqMs(missP(pages)) + cpu(N) };
+    const idxLeaf = Math.ceil(k / Math.floor(PAGE * 0.9 / 24));  // ~24-byte index entries
+    const touched = Math.min(k, pages * (1 - Math.exp(-k / pages)) * 1.0 + 0);   // distinct heap pages hit by k random rows
+    const lookups = Math.min(k, touched);
+    const randMs = n => Math.max(n * d.lat / 32, n / d.iops * 1000);   // up to 32 IOs in flight (prefetch / async)
+    const seek = { pages: 3 + idxLeaf + lookups, ms: seqMs(idxLeaf) + randMs(missP(lookups)) + cpu(k) + k * 0.002 + 3 * d.lat * (1 - hit) };   // ~2 µs per lookup: buffer pin, latch, tuple fetch
+    const coverLeaf = Math.ceil(k * (rowB * 0.3 + 24) / (PAGE * 0.9));
+    const cover = { pages: 3 + coverLeaf, ms: seqMs(missP(coverLeaf)) + cpu(k) + 3 * d.lat * (1 - hit) };
+    return { k, pages, scan, seek, cover };
+  }
+  function crossover(N, rowB, disk, hit) {
+    for (let e = -7; e <= 0; e += 0.01) { const r = qcost(N, rowB, Math.pow(10, e), disk, hit); if (r.seek.ms > r.scan.ms) return Math.pow(10, e); }
+    return 1;
+  }
+  const pctS = s => s >= 0.01 ? (s * 100).toFixed(s >= 0.1 ? 0 : 1) + '%' : s >= 0.0001 ? (s * 100).toFixed(2) + '%' : (s * 100).toPrecision(1) + '%';
+  const msS = v => v >= 60000 ? (v / 60000).toFixed(1) + ' min' : v >= 1000 ? (v / 1000).toFixed(1) + ' s' : v >= 10 ? v.toFixed(0) + ' ms' : v.toFixed(2) + ' ms';
+  function renderQc() {
+    const N = +$('qc-n').value, rowB = +$('qc-r').value, sel = Math.pow(10, +$('qc-s').value), disk = $('qc-d').value, hit = +$('qc-h').value / 100;
+    $('qc-rv').textContent = rowB + ' bytes'; $('qc-hv').textContent = Math.round(hit * 100) + '%';
+    const r = qcost(N, rowB, sel, disk, hit);
+    $('qc-sv').textContent = pctS(sel) + ' (' + r.k.toLocaleString() + ' rows)';
+    const best = Math.min(r.scan.ms, r.seek.ms, r.cover.ms);
+    const cls = v => v <= best * 1.2 ? 'good' : v <= best * 5 ? 'meh' : 'bad';
+    $('qc-table').innerHTML = '<tr><th>Plan</th><th>Pages touched</th><th>Estimated time</th><th>Why</th></tr>' +
+      [['Full table scan', r.scan, 'every page, sequential, big reads'], ['Index seek + row lookups', r.seek, 'tree walk, then one random read per matching row'], ['Covering index seek', r.cover, 'tree walk and index pages only']]
+        .map(([n, x, w]) => '<tr><td><b>' + n + '</b></td><td>' + Math.round(x.pages).toLocaleString() + '</td><td class="' + cls(x.ms) + '">' + msS(x.ms) + '</td><td>' + w + '</td></tr>').join('');
+    // chart: time vs selectivity (log-log)
+    const W = 760, H = 260, X0 = 56, Y0 = 14, PW = W - X0 - 14, PH = H - Y0 - 40;
+    const xs = []; for (let e = -6; e <= 0.001; e += 0.05) xs.push(e);
+    const pts = xs.map(e => qcost(N, rowB, Math.pow(10, e), disk, hit));
+    const all = pts.flatMap(p => [p.scan.ms, p.seek.ms, p.cover.ms]);
+    const lo = Math.floor(Math.log10(Math.max(0.01, Math.min(...all)))), hi = Math.ceil(Math.log10(Math.max(...all)));
+    const x = e => X0 + (e + 6) / 6 * PW, y = v => Y0 + PH - (Math.log10(Math.max(v, Math.pow(10, lo))) - lo) / (hi - lo) * PH;
+    let s = '';
+    for (let p = lo; p <= hi; p++) s += '<line x1="' + X0 + '" x2="' + (X0 + PW) + '" y1="' + y(Math.pow(10, p)) + '" y2="' + y(Math.pow(10, p)) + '" stroke="var(--border)"/><text x="' + (X0 - 6) + '" y="' + (y(Math.pow(10, p)) + 4) + '" font-size="10" text-anchor="end" fill="var(--muted)">' + msS(Math.pow(10, p)) + '</text>';
+    for (let e = -6; e <= 0; e++) s += '<text x="' + x(e) + '" y="' + (H - 24) + '" font-size="10" text-anchor="middle" fill="var(--muted)">' + pctS(Math.pow(10, e)) + '</text>';
+    s += '<text x="' + (X0 + PW) + '" y="' + (H - 6) + '" font-size="10" text-anchor="end" fill="var(--muted)">share of rows the query matches (log) · estimated time (log)</text>';
+    const line = (f, col, lbl) => { s += '<polyline fill="none" stroke="' + col + '" stroke-width="2.2" points="' + pts.map((p, i) => x(xs[i]).toFixed(1) + ',' + y(f(p)).toFixed(1)).join(' ') + '"/>'; const lp = pts[Math.floor(pts.length * 0.35)]; s += '<text x="' + (x(xs[Math.floor(pts.length * 0.35)]) + 4) + '" y="' + (y(f(lp)) - 6) + '" font-size="11" fill="' + col + '">' + lbl + '</text>'; };
+    line(p => p.scan.ms, '#dc2626', 'full scan'); line(p => p.seek.ms, '#2563eb', 'index + lookups'); line(p => p.cover.ms, '#16a34a', 'covering index');
+    const co = crossover(N, rowB, disk, hit);
+    if (co < 1) s += '<line x1="' + x(Math.log10(co)) + '" x2="' + x(Math.log10(co)) + '" y1="' + Y0 + '" y2="' + (Y0 + PH) + '" stroke="var(--warn)" stroke-dasharray="4 4"/><text x="' + (x(Math.log10(co)) + 4) + '" y="' + (Y0 + 12) + '" font-size="11" fill="var(--warn)">tipping point ≈ ' + pctS(co) + '</text>';
+    s += '<line x1="' + x(Math.log10(sel)) + '" x2="' + x(Math.log10(sel)) + '" y1="' + Y0 + '" y2="' + (Y0 + PH) + '" stroke="var(--text)" stroke-width="1" opacity=".4"/>';
+    $('qc-svg').innerHTML = s;
+    $('qc-note').innerHTML = '<b>Tipping point ≈ ' + pctS(co) + '</b> of rows on this table and disk: above it, a non-covering index is slower than scanning. It moves <b>down</b> with slow random IO and a cold cache, and <b>up</b> with wide rows (a scan reads more bytes). The covering index wins everywhere because it never visits the table; that is why INCLUDE columns matter for hot queries. Model: 8 KB pages, ~32 concurrent IOs, ~50 ns CPU per row scanned, ~2 µs CPU per row lookup.';
+    return { r, co };
+  }
+  ['qc-n', 'qc-r', 'qc-s', 'qc-d', 'qc-h'].forEach(id => { $(id).oninput = renderQc; $(id).onchange = renderQc; });
+  renderQc();
+
+  /* ---------- 8. Storage engine amplification ---------- */
+  const AMDISK = { nvme: { iops: 500000, mbps: 2000 }, premium: { iops: 20000, mbps: 400 } };
+  function engines(dataGB, recB, wShare, disk) {
+    const d = AMDISK[disk], T = 10, memMB = 64, l1MB = 256;
+    const L = Math.max(1, 1 + Math.ceil(Math.log(Math.max(1, dataGB * 1024 / l1MB)) / Math.log(T)));
+    const page = 16384, pagesPerFlush = 1.2;        // random updates rarely share a dirty page before checkpoint
+    const bt = { id: 'btree', name: 'B-tree (InnoDB / SQL Server / Postgres)', wa: 1 + page / recB / pagesPerFlush, ra: 1.0, range: 1, sa: 1.4 };
+    const lv = { id: 'leveled', name: 'LSM leveled (RocksDB default)', wa: 2 + (T / 2) * (L - 1), ra: 1 + 0.01 * L, range: L, sa: 1 + 1 / T };
+    const tr = { id: 'tiered', name: 'LSM size-tiered (Cassandra STCS)', wa: 1 + L, ra: 1 + 0.01 * T * L / 2, range: T * L / 2, sa: 2.0 };
+    return { L, T, list: [bt, lv, tr].map(e => {
+      const wSec = recB * e.wa / (d.mbps * 1e6), rSec = e.ra / d.iops;       // disk seconds per op
+      const opsMax = 1 / (wShare * wSec + (1 - wShare) * rSec);
+      const writesPerSec = opsMax * wShare;
+      return { ...e, opsMax, ingestMBps: writesPerSec * recB / 1e6, tbPerDay: writesPerSec * recB * e.wa * 86400 / 1e12, diskGB: dataGB * e.sa };
+    }) };
+  }
+  const k = v => v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(0) + 'k' : v.toFixed(0);
+  function renderAm() {
+    const dataGB = +$('am-d').value, recB = +$('am-r').value, w = +$('am-w').value / 100, disk = $('am-k').value;
+    $('am-dv').textContent = dataGB >= 1000 ? (dataGB / 1000).toFixed(1) + ' TB' : dataGB + ' GB'; $('am-rv').textContent = recB + ' bytes'; $('am-wv').textContent = Math.round(w * 100) + '%';
+    const r = engines(dataGB, recB, w, disk), best = Math.max(...r.list.map(e => e.opsMax));
+    const c3 = (v, good, bad) => v <= good ? 'good' : v >= bad ? 'bad' : 'meh';
+    $('am-table').innerHTML = '<tr><th>Engine</th><th>Write amp</th><th>Read IOs / lookup</th><th>Range scan seeks</th><th>Space amp</th><th>Max ops/s on this disk</th><th>SSD writes per day at max</th></tr>' +
+      r.list.map(e => '<tr><td><b>' + e.name + '</b></td><td class="' + c3(e.wa, 6, 20) + '">' + e.wa.toFixed(1) + '×</td><td class="' + c3(e.ra, 1.05, 1.5) + '">' + e.ra.toFixed(2) + '</td><td class="' + c3(e.range, 1, 10) + '">' + Math.round(e.range) + '</td><td class="' + c3(e.sa, 1.15, 1.8) + '">' + e.sa.toFixed(2) + '× (' + (e.diskGB >= 1000 ? (e.diskGB / 1000).toFixed(1) + ' TB' : Math.round(e.diskGB) + ' GB') + ')</td><td class="' + (e.opsMax >= best * 0.95 ? 'good' : '') + '">' + k(e.opsMax) + '</td><td>' + e.tbPerDay.toFixed(1) + ' TB</td></tr>').join('');
+    let lvl = '<div><span>memtable</span><i style="width:16px"></i> 64 MB in memory</div>';
+    for (let i = 1; i <= r.L; i++) { const mb = 256 * Math.pow(10, i - 1); lvl += '<div><span>L' + i + '</span><i style="width:' + Math.min(100, 6 + i * 16) + '%"></i> ' + (i === r.L ? '~' + (dataGB >= 1000 ? (dataGB / 1000).toFixed(1) + ' TB' : dataGB + ' GB') + ' (last level)' : (mb >= 1024 ? (mb / 1024).toFixed(0) + ' GB' : mb + ' MB')) + '</div>'; }
+    $('am-levels').innerHTML = '<b style="font-size:.85rem">Leveled LSM for this data size: ' + r.L + ' levels, each 10× the previous</b>' + lvl;
+    const top = r.list.slice().sort((a, b) => b.opsMax - a.opsMax)[0];
+    $('am-note').innerHTML = 'At ' + Math.round(w * 100) + '% writes, <b>' + top.name.split(' (')[0] + '</b> sustains the most operations on this disk. ' +
+      (top.id === 'btree' ? 'Reads dominate the disk budget here, and the B-tree’s single IO per lookup and single seek per range scan win. ' : 'Most disk bandwidth goes to rewriting data: the B-tree rewrites a 16 KB page for each small record (' + r.list[0].wa.toFixed(0) + '× write amplification with ' + recB + '-byte records), leveled LSM rewrites each byte about once per level. Try a cloud SSD with 10% writes and larger records to see the B-tree win. ') +
+      'Size-tiered compaction writes least but needs up to 2× disk space and makes range reads touch many files. Model: fan-out 10, Bloom filters with 1% false positives, random updates rarely sharing a B-tree page before it is written; real engines vary with caching and tuning.';
+    return r;
+  }
+  ['am-d', 'am-r', 'am-w', 'am-k'].forEach(id => { $(id).oninput = renderAm; $(id).onchange = renderAm; });
+  renderAm();
+
+  window.__dbSim = { choose, qcost, crossover, engines };
+})();
+</script>
+</body>
+</html>

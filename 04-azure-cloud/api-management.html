@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Azure API Management: Policies, Products, Security, Tiers (and Amazon API Gateway)</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0d9488; --c-soft: #ccfbf1; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #042f2e; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label.ck { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .trace { border: 1px solid var(--border); border-radius: 10px; background: var(--bg); padding: 8px 12px; margin: 10px 0; font-size: .84rem; }
+  .trace .st { display: grid; grid-template-columns: 90px 190px 1fr; gap: 8px; padding: 3px 0; border-bottom: 1px dashed var(--border); }
+  .trace .st:last-child { border-bottom: 0; }
+  .trace .sec { color: var(--muted); font-size: .76rem; text-transform: uppercase; letter-spacing: .04em; }
+  .trace code { font-size: .8rem; }
+  .trace .ok { color: var(--ok); } .trace .stop { color: var(--bad); font-weight: 600; } .trace .skip { color: var(--muted); text-decoration: line-through; } .trace .warn { color: var(--warn); }
+  .resp { display: flex; gap: 12px; align-items: center; font: 600 1rem Consolas, monospace; margin: 6px 0; }
+  .resp .code { padding: 3px 10px; border-radius: 8px; color: #fff; }
+  .tiers { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin: 10px 0; }
+  .tier { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); font-size: .8rem; }
+  .tier.win { border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok) inset; }
+  .tier.out { opacity: .55; }
+  .tier b { display: block; font-size: .92rem; } .tier .p { font: 700 .95rem Consolas, monospace; margin: 2px 0; }
+  .tier .x { color: var(--bad); }
+  @media (max-width: 860px) { .trace .st { grid-template-columns: 70px 1fr; } .trace .st > :last-child { grid-column: 1 / -1; } }
+</style>
+</head>
+<body style="--accent:#0d9488">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure Cloud topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🛂 API Management</h1>
+    <p>Part 9 of the Azure &amp; AWS Cloud series. What a gateway is for, products and subscriptions, policy scopes and the base element, the policies you use most (JWT validation, rate limiting, caching, backends, retries), backend pools and circuit breakers, AI gateway policies, networking and tiers, versions and revisions, DevOps for APIM, and Amazon API Gateway. With a policy pipeline simulator and a tier picker</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. Why an API gateway</a>
+    <a href="#model">2. APIs, products, subscriptions</a>
+    <a href="#policies">3. Policy scopes &amp; execution</a>
+    <a href="#common">4. Policies you’ll use</a>
+    <a href="#sim">5. Policy pipeline simulator ▶</a>
+    <a href="#backends">6. Backends, resilience &amp; AI gateway</a>
+    <a href="#tiers">7. Networking &amp; tiers</a>
+    <a href="#tiersim">8. Tier picker ▶</a>
+    <a href="#devops">9. Versions, revisions &amp; DevOps</a>
+    <a href="#aws">10. The AWS side</a>
+    <a href="#qa">11. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. Why an API gateway</h2>
+    <p>API Management (APIM) sits between clients and your backends. It moves <b>cross-cutting concerns</b> out of every service and gives you one place to publish, secure and observe APIs:</p>
+    <ul>
+      <li>Authentication (JWT validation, subscription keys, client certificates) and authorization at the edge.</li>
+      <li>Rate limits and quotas per consumer, caching, request and response transformation.</li>
+      <li>Routing to backends (App Service, Functions, AKS, Container Apps, Logic Apps, external APIs) with retries, load balancing and circuit breakers.</li>
+      <li>A developer portal with documentation, try-it console and self-service keys; analytics and Application Insights integration.</li>
+      <li>Versioning that hides backend refactoring from consumers (a facade over legacy SOAP or several microservices).</li>
+    </ul>
+    <p>It is not a load balancer or a WAF. For internet-facing APIs put <b>Front Door</b> or <b>Application Gateway with WAF</b> in front, and keep APIM for API concerns. Inside AKS, an ingress controller or service mesh handles east-west traffic; APIM is for the APIs you expose to clients or partners.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="model">
+    <h2>2. APIs, products, subscriptions</h2>
+    <ul>
+      <li><b>API</b>: a set of operations with a base path (<code>/orders</code>), usually imported from OpenAPI, pointing at a backend.</li>
+      <li><b>Product</b>: a bundle of one or more APIs offered to consumers, with its own terms, policies (quotas) and approval workflow: “Partner – Free”, “Partner – Gold”.</li>
+      <li><b>Subscription</b>: a consumer’s access to a product (or API), with a primary and secondary key sent in <code>Ocp-Apim-Subscription-Key</code>. Keys identify the caller for rate limits and analytics. They are <b>not</b> strong authentication on their own: combine them with OAuth for user or app identity.</li>
+      <li><b>Named values</b>: configuration and secrets used in policies, ideally references to Key Vault secrets read with APIM’s managed identity.</li>
+      <li><b>Workspaces</b>: let separate teams manage their own APIs in a shared instance, with workspace gateways for isolation.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="policies">
+    <h2>3. Policy scopes &amp; execution</h2>
+    <p>Policies are XML statements run in four sections: <b>inbound</b> (before the backend), <b>backend</b> (the call itself), <b>outbound</b> (response) and <b>on-error</b>. They can be defined at four scopes, and a request runs them from outer to inner:</p>
+<pre>Global (all APIs) → Product → API → Operation</pre>
+    <p>At each inner scope, <code>&lt;base /&gt;</code> marks where the outer scope’s policies run. <b>Leave it out and the outer policies are skipped</b> for that API, a common way to accidentally disable a product’s rate limit or a global IP filter.</p>
+<pre>&lt;policies&gt;
+  &lt;inbound&gt;
+    &lt;base /&gt;                                            <span class="kw">&lt;!-- global + product policies run here --&gt;</span>
+    &lt;validate-jwt header-name="Authorization" failed-validation-httpcode="401" require-scheme="Bearer"&gt;
+      &lt;openid-config url="https://login.microsoftonline.com/{{tenant-id}}/v2.0/.well-known/openid-configuration" /&gt;
+      &lt;audiences&gt;&lt;audience&gt;api://orders-api&lt;/audience&gt;&lt;/audiences&gt;
+      &lt;required-claims&gt;&lt;claim name="roles" match="any"&gt;&lt;value&gt;Orders.Read&lt;/value&gt;&lt;/claim&gt;&lt;/required-claims&gt;
+    &lt;/validate-jwt&gt;
+    &lt;rate-limit-by-key calls="100" renewal-period="60"
+        counter-key="@(context.Request.Headers.GetValueOrDefault(&amp;quot;Authorization&amp;quot;,&amp;quot;&amp;quot;).AsJwt()?.Subject)" /&gt;
+    &lt;cache-lookup vary-by-developer="false" vary-by-developer-groups="false" /&gt;
+    &lt;set-backend-service backend-id="orders-pool" /&gt;
+  &lt;/inbound&gt;
+  &lt;backend&gt;
+    &lt;retry condition="@(context.Response.StatusCode &gt;= 500)" count="2" interval="1" first-fast-retry="true"&gt;
+      &lt;forward-request timeout="20" buffer-request-body="true" /&gt;
+    &lt;/retry&gt;
+  &lt;/backend&gt;
+  &lt;outbound&gt;
+    &lt;base /&gt;
+    &lt;set-header name="X-Powered-By" exists-action="delete" /&gt;
+    &lt;cache-store duration="30" /&gt;
+  &lt;/outbound&gt;
+  &lt;on-error&gt;
+    &lt;base /&gt;
+    &lt;return-response&gt;&lt;set-status code="@(context.Response?.StatusCode ?? 500)" /&gt;
+      &lt;set-body&gt;@("{\"error\":\"" + context.LastError.Reason + "\"}")&lt;/set-body&gt;&lt;/return-response&gt;
+  &lt;/on-error&gt;
+&lt;/policies&gt;</pre>
+    <p>Policy expressions (<code>@(...)</code>) are C# snippets with access to <code>context</code>: request, response, subscription, user, variables. Keep them small; complex logic belongs in the backend. Policy fragments let you reuse snippets across APIs.</p>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="common">
+    <h2>4. Policies you’ll use</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Policy</th><th>What it does</th><th>Notes</th></tr>
+      <tr><td><code>validate-jwt</code> / <code>validate-azure-ad-token</code></td><td>Validates signature, issuer, audience, expiry and claims</td><td>Reject bad tokens at the edge; backends still validate (defense in depth)</td></tr>
+      <tr><td><code>rate-limit-by-key</code></td><td>Short-window throttling, returns 429 with Retry-After</td><td>Key by subscription, user (sub claim), IP or tenant</td></tr>
+      <tr><td><code>quota-by-key</code></td><td>Long-window volume cap (calls or bandwidth per day/month)</td><td>Commercial plans; counts are approximate across units</td></tr>
+      <tr><td><code>ip-filter</code>, <code>check-header</code>, <code>cors</code></td><td>Allow/deny lists, header checks, CORS</td><td>Prefer the CORS policy at global scope</td></tr>
+      <tr><td><code>cache-lookup</code> / <code>cache-store</code>, <code>cache-lookup-value</code></td><td>Response and value caching (internal or external Redis)</td><td>Vary by header, query, user; never cache per-user data without varying by user</td></tr>
+      <tr><td><code>set-backend-service</code>, <code>rewrite-uri</code>, <code>set-header</code>, <code>set-body</code></td><td>Routing and transformation</td><td>Liquid templates for body mapping, JSON ↔ XML conversion</td></tr>
+      <tr><td><code>authentication-managed-identity</code></td><td>Gets an Entra token for the backend with APIM’s identity</td><td>Backends only accept calls from APIM</td></tr>
+      <tr><td><code>retry</code>, <code>forward-request timeout</code></td><td>Resilience on the backend call</td><td>Only retry idempotent operations; buffer the request body</td></tr>
+      <tr><td><code>send-request</code>, <code>return-response</code>, <code>mock-response</code></td><td>Call other services, short-circuit, mock</td><td>Mocks let consumers integrate before the backend exists</td></tr>
+      <tr><td><code>emit-metric</code>, <code>trace</code>, <code>log-to-eventhub</code></td><td>Custom metrics and logs</td><td>Event Hubs logging for full request audit</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="sim">
+    <h2>5. Policy pipeline simulator ▶</h2>
+    <p class="lead">A request to <code>GET /orders/42</code> on an API inside the “Partner” product. Change the request and the configuration and follow it through the gateway: global, product, API and backend policies, in order.</p>
+    <div class="form">
+      <label><span>Client IP</span><select id="ap-ip"><option value="allowed">Partner network (allowed)</option><option value="blocked">Unknown network</option></select></label>
+      <label><span>Subscription key</span><select id="ap-key"><option value="valid">Valid key</option><option value="missing">Missing</option><option value="invalid">Invalid / revoked</option></select></label>
+      <label><span>Bearer token</span><select id="ap-tok"><option value="valid">Valid, role Orders.Read</option><option value="none">No token</option><option value="expired">Expired</option><option value="aud">Wrong audience</option><option value="role">Valid but missing role</option></select></label>
+      <label><span>Calls by this caller this minute <b id="ap-cv"></b></span><input type="range" id="ap-calls" min="0" max="150" step="1" value="12"></label>
+      <label><span>Backend</span><select id="ap-be"><option value="healthy">Healthy (80 ms)</option><option value="slow">Hanging (no response)</option><option value="down">Primary region returns 503</option></select></label>
+      <label class="ck"><input type="checkbox" id="ap-base" checked> API policy includes &lt;base /&gt;</label>
+      <label class="ck"><input type="checkbox" id="ap-cached"> Response already in cache</label>
+      <label class="ck"><input type="checkbox" id="ap-retry" checked> Retry policy on backend</label>
+      <label class="ck"><input type="checkbox" id="ap-pool"> Backend pool with second region</label>
+    </div>
+    <div class="resp" id="ap-resp"></div>
+    <div class="trace" id="ap-trace"></div>
+    <div class="callout info" id="ap-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="backends">
+    <h2>6. Backends, resilience &amp; AI gateway</h2>
+    <ul>
+      <li><b>Backend entities</b> hold the URL, credentials (managed identity, client certificate) and a <b>circuit breaker</b> rule: after N failures in a window, APIM stops calling that backend for a trip duration and returns 503 (honouring Retry-After).</li>
+      <li><b>Backend pools</b> load-balance across backends with round-robin, weights or <b>priority</b> (send to region A, fail over to region B when A’s circuit opens).</li>
+      <li><b>Timeouts</b>: <code>forward-request</code> defaults to 300 seconds. Set it to something your client will wait for, otherwise a hanging backend ties up gateway connections.</li>
+      <li><b>AI gateway</b> policies for Azure OpenAI and other LLM APIs: <code>llm-token-limit</code> (tokens per minute per consumer), <code>llm-emit-token-metric</code> (usage per team for charge-back), <code>llm-semantic-cache-lookup</code>, load balancing across model deployments and regions with circuit breakers on 429s, and content safety checks. A common interview topic now that many teams share one Azure OpenAI quota.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="tiers">
+    <h2>7. Networking &amp; tiers</h2>
+    <ul>
+      <li><b>Inbound private</b>: private endpoint (clients reach APIM privately) or VNet injection in internal mode (gateway gets a private IP, often behind Application Gateway).</li>
+      <li><b>Outbound private</b>: VNet integration (v2 tiers) or VNet injection (classic Developer/Premium, Premium v2), so APIM can call backends on private endpoints.</li>
+      <li><b>Self-hosted gateway</b>: a container that runs the gateway on-premises or in another cloud / AKS cluster, managed from Azure. Keeps traffic local to the backends.</li>
+      <li><b>Multi-region</b> (Premium): gateway units in several regions with one management plane, traffic routed to the closest healthy region; combine with availability zones.</li>
+    </ul>
+    <div class="tablewrap"><table>
+      <tr><th>Tier</th><th>Good for</th><th>Key limits</th></tr>
+      <tr><td>Consumption</td><td>Serverless, pay per call, scale to zero</td><td>No developer portal, no VNet, no self-hosted gateway, cold starts, limited cache</td></tr>
+      <tr><td>Developer</td><td>Non-production, try every feature</td><td><b>No SLA</b>, single unit: never production</td></tr>
+      <tr><td>Basic v2</td><td>Small production APIs, quick provisioning</td><td>No private networking</td></tr>
+      <tr><td>Standard v2</td><td>Most production APIs</td><td>VNet integration for outbound, private endpoint inbound; single region</td></tr>
+      <tr><td>Premium (classic) / Premium v2</td><td>Enterprise: full VNet injection, zones, multi-region (classic), self-hosted gateways</td><td>Expensive per unit; check current feature parity of Premium v2</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="tiersim">
+    <h2>8. Tier picker ▶</h2>
+    <p class="lead">Tick the requirements; the picker crosses out tiers that can’t meet them and highlights the cheapest that can. Prices are rough monthly list prices for one unit and change over time; treat them as relative.</p>
+    <div class="form">
+      <label class="ck"><input type="checkbox" id="tp-prod" checked> Production (needs an SLA)</label>
+      <label class="ck"><input type="checkbox" id="tp-portal" checked> Developer portal</label>
+      <label class="ck"><input type="checkbox" id="tp-out"> Call private backends (outbound VNet)</label>
+      <label class="ck"><input type="checkbox" id="tp-in"> Gateway reachable only privately</label>
+      <label class="ck"><input type="checkbox" id="tp-self"> Self-hosted gateway on-premises</label>
+      <label class="ck"><input type="checkbox" id="tp-multi"> Active in several regions</label>
+      <label><span>Calls per month <b id="tp-callsv"></b></span><input type="range" id="tp-calls" min="5" max="10" step="0.1" value="7"></label>
+    </div>
+    <div class="tiers" id="tp-tiers"></div>
+    <div class="callout info" id="tp-note"></div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="devops">
+    <h2>9. Versions, revisions &amp; DevOps</h2>
+    <ul>
+      <li><b>Versions</b> are separate, possibly breaking API contracts that consumers choose: path (<code>/v2/orders</code>), header or query string scheme.</li>
+      <li><b>Revisions</b> are non-breaking changes to one version that you can test at <code>;rev=3</code> before making current, with a change log for consumers.</li>
+      <li><b>Infrastructure as code</b>: Bicep/Terraform for the instance; API definitions and policies from source control, imported from the OpenAPI document your ASP.NET Core build produces. The APIOps toolkit extracts and publishes APIs between environments.</li>
+      <li><b>Observability</b>: Application Insights logger per API (sampling!), Azure Monitor metrics (capacity, requests, backend duration), diagnostic logs to Log Analytics. Watch the <b>capacity</b> metric to decide when to add units.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="aws">
+    <h2>10. The AWS side</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Azure APIM</th><th>Amazon API Gateway</th><th>Notes</th></tr>
+      <tr><td>Instance with gateway units</td><td>REST APIs, HTTP APIs (cheaper, fewer features), WebSocket APIs</td><td>API Gateway is fully serverless and per-request</td></tr>
+      <tr><td>Products + subscription keys</td><td>Usage plans + API keys</td><td>Both: keys identify, not authenticate</td></tr>
+      <tr><td><code>validate-jwt</code></td><td>JWT authorizers (HTTP APIs), Cognito authorizers, Lambda authorizers</td><td>Lambda authorizers for custom logic</td></tr>
+      <tr><td>Rate limit / quota policies</td><td>Stage and method throttling, usage plan quotas</td><td>Default account limit of 10,000 rps with bursts</td></tr>
+      <tr><td>Policies (XML transforms)</td><td>Mapping templates (VTL) on REST APIs</td><td></td></tr>
+      <tr><td>VNet integration / private endpoint</td><td>VPC Link (to private backends), private APIs via VPC endpoints</td><td></td></tr>
+      <tr><td>Developer portal</td><td>API Gateway portal (self-hosted) or third-party</td><td></td></tr>
+      <tr><td>Self-hosted gateway</td><td>No direct equivalent</td><td>Use a gateway product on EKS or on-premises</td></tr>
+    </table></div>
+    <p>Watch the integration timeout: API Gateway REST APIs default to 29 seconds (can be raised for regional APIs), so long-running operations need an async pattern (202 + status endpoint) on both clouds.</p>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="qa">
+    <h2>11. Interview Q&amp;A</h2>
+    <details><summary>Why put API Management in front of microservices?</summary>One public surface for many services, with authentication, rate limits, quotas, caching, transformation and analytics applied consistently, plus a developer portal and versioning. Backends stay private and focus on business logic. Trade-offs: another hop with latency and cost, a central team bottleneck if not organized with workspaces, and the risk of putting business logic in policies.</details>
+    <details><summary>A product’s rate limit isn’t being enforced for one API. What would you check?</summary>The API (or operation) policy is probably missing <code>&lt;base /&gt;</code> in inbound, so the product policies never run. Also check the counter key (all callers sharing one key or each request getting its own), that the API is actually in that product, and that calls aren’t reaching the backend directly, bypassing APIM (lock backends to APIM with private networking or managed identity).</details>
+    <details><summary>Subscription keys or OAuth?</summary>Both, for different things. Subscription keys identify the consuming application for rate limits, quotas and analytics, and are easy to leak. OAuth 2.0 tokens from Entra ID authenticate the app or user and carry roles/scopes that APIM and the backend validate. For partner APIs, use client credentials tokens plus a subscription key, or mutual TLS.</details>
+    <details><summary>How do you make APIM highly available across regions?</summary>Premium tier with additional regions (gateway in each, shared configuration), availability zones in each region, backends in each region with backend pools and circuit breakers, and Front Door or Traffic Manager routing clients to the regional gateways. Note the management plane lives in the primary region; gateways keep serving during its outage but you can’t change configuration.</details>
+    <details><summary>How would you share one Azure OpenAI deployment between many teams fairly?</summary>APIM as an AI gateway: each team gets a subscription, <code>llm-token-limit</code> sets tokens per minute per subscription, <code>llm-emit-token-metric</code> records usage per team for charge-back, a backend pool spreads load across deployments in several regions with circuit breakers on 429s, and APIM uses its managed identity to call the models so teams never see keys. Add semantic caching for repeated prompts.</details>
+    <details><summary>A backend sometimes hangs and clients time out after 30 seconds, but APIM shows 300-second requests. Why?</summary>The default <code>forward-request</code> timeout is 300 seconds, so APIM keeps waiting long after the client gave up, holding connections. Set the timeout below the client’s, add a circuit breaker on the backend, return a clear 504, and fix the backend or make the operation asynchronous.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const LIMIT = 100;
+
+  function run(o) {
+    const steps = []; let status = 0, latency = 2, fromCache = false, reason = '';
+    const step = (sec, pol, res, cls) => steps.push([sec, pol, res, cls || 'ok']);
+    const stop = (code, why) => { status = code; reason = why; };
+    // global inbound
+    if (!o.base) step('global', 'ip-filter', 'skipped: API policy has no &lt;base /&gt;', 'skip');
+    else if (o.ip === 'blocked') { step('global', 'ip-filter', '403: address not in the allow list', 'stop'); stop(403, 'ip'); }
+    else step('global', 'ip-filter', 'address allowed');
+    // subscription check by the gateway
+    if (!status) {
+      if (o.key === 'missing') { step('gateway', 'subscription required', '401: missing subscription key', 'stop'); stop(401, 'key'); }
+      else if (o.key === 'invalid') { step('gateway', 'subscription required', '401: invalid subscription key', 'stop'); stop(401, 'key'); }
+      else step('gateway', 'subscription required', 'key belongs to an active “Partner” subscription');
+    }
+    // product inbound (only if <base/> is present in the API policy)
+    if (!status) {
+      if (!o.base) step('product', 'rate-limit-by-key (100/min)', 'skipped: API policy has no &lt;base /&gt;', 'skip');
+      else if (o.calls >= LIMIT) { step('product', 'rate-limit-by-key (100/min)', '429: ' + (o.calls + 1) + ' calls this minute, Retry-After set', 'stop'); stop(429, 'rate'); }
+      else step('product', 'rate-limit-by-key (100/min)', 'call ' + (o.calls + 1) + ' of ' + LIMIT);
+    }
+    // API inbound
+    if (!status) {
+      const bad = { none: 'no Authorization header', expired: 'token expired', aud: 'audience is not api://orders-api' }[o.token];
+      if (bad) { step('api', 'validate-jwt', '401: ' + bad, 'stop'); stop(401, 'jwt'); }
+      else if (o.token === 'role') { step('api', 'validate-jwt', '401: required claim roles=Orders.Read missing', 'stop'); stop(401, 'role'); }
+      else step('api', 'validate-jwt', 'signature, issuer, audience, expiry and role OK');
+    }
+    if (!status) {
+      if (o.cached) { step('api', 'cache-lookup', 'hit: response served from cache', 'ok'); status = 200; fromCache = true; latency += 1; reason = 'cache'; }
+      else step('api', 'cache-lookup', 'miss');
+    }
+    if (!status) {
+      step('api', 'set-backend-service', o.pool ? 'orders-pool (priority: West Europe, then North Europe)' : 'orders-westeurope');
+      // backend
+      const attempts = o.retry ? 3 : 1;
+      if (o.be === 'healthy') { step('backend', 'forward-request', '200 in 80 ms'); status = 200; latency += 80; reason = 'ok'; }
+      else if (o.be === 'slow') {
+        step('backend', 'forward-request timeout=20', 'no response after 20 s' + (o.retry ? '; retry only on 5xx responses, so no retry' : ''), 'stop');
+        status = 504; latency += 20000; reason = 'timeout';
+      } else {
+        for (let i = 1; i <= attempts; i++) step('backend', i === 1 ? 'forward-request' : 'retry ' + (i - 1), '503 from West Europe', 'warn');
+        latency += attempts * 40 + (attempts - 1) * 1000;
+        if (o.pool) { step('backend', 'backend pool', 'circuit for West Europe opens; next priority: North Europe answers 200', 'ok'); status = 200; latency += 95; reason = 'failover'; }
+        else { status = 503; reason = 'down'; step('backend', 'result', '503 returned to the client', 'stop'); }
+      }
+    }
+    // outbound / on-error
+    if (status === 200) {
+      if (o.base) step('product', 'outbound &lt;base /&gt;', 'product outbound policies run');
+      step('api', 'set-header', 'X-Powered-By removed');
+      if (!fromCache) step('api', 'cache-store', 'stored for 30 s');
+    } else step('on-error', 'return-response', 'problem JSON with status ' + status, 'stop');
+    return { status, latency, fromCache, reason, steps };
+  }
+
+  const TIERS = [
+    { id: 'consumption', name: 'Consumption', base: 0, perM: 3.5, free: 1, sla: true, portal: false, out: false, inPriv: false, self: false, multi: false },
+    { id: 'developer', name: 'Developer', base: 50, sla: false, portal: true, out: true, inPriv: true, self: true, multi: false },
+    { id: 'basicv2', name: 'Basic v2', base: 150, sla: true, portal: true, out: false, inPriv: false, self: false, multi: false },
+    { id: 'standardv2', name: 'Standard v2', base: 700, sla: true, portal: true, out: true, inPriv: true, self: false, multi: false },
+    { id: 'premium', name: 'Premium', base: 2800, sla: true, portal: true, out: true, inPriv: true, self: true, multi: true }
+  ];
+  function tier(o) {
+    const rows = TIERS.map(t => {
+      const why = [];
+      if (o.prod && !t.sla) why.push('no SLA');
+      if (o.portal && !t.portal) why.push('no developer portal');
+      if (o.out && !t.out) why.push('no outbound VNet');
+      if (o.inPriv && !t.inPriv) why.push('no private inbound');
+      if (o.self && !t.self) why.push('no self-hosted gateway');
+      if (o.multi && !t.multi) why.push('single region');
+      const regions = o.multi && t.multi ? 2 : 1;
+      const cost = t.perM ? Math.max(0, o.calls / 1e6 - t.free) * t.perM : t.base * regions;
+      return { id: t.id, name: t.name, cost, ok: !why.length, why, regions };
+    });
+    const ok = rows.filter(r => r.ok);
+    const best = ok.length ? ok.reduce((a, b) => b.cost < a.cost ? b : a).id : null;
+    return { rows, best };
+  }
+
+  const COLORS = { 2: '#16a34a', 4: '#dc2626', 5: '#b45309' };
+  function renderRun() {
+    const o = { ip: $('ap-ip').value, key: $('ap-key').value, token: $('ap-tok').value, calls: +$('ap-calls').value, be: $('ap-be').value, base: $('ap-base').checked, cached: $('ap-cached').checked, retry: $('ap-retry').checked, pool: $('ap-pool').checked };
+    $('ap-cv').textContent = o.calls;
+    const r = run(o);
+    $('ap-resp').innerHTML = '<span class="code" style="background:' + COLORS[String(r.status)[0]] + '">' + r.status + '</span><span>' + (r.latency >= 1000 ? (r.latency / 1000).toFixed(1) + ' s' : r.latency + ' ms') + (r.fromCache ? ' · from cache' : '') + '</span>';
+    $('ap-trace').innerHTML = r.steps.map(([sec, pol, res, cls]) => '<div class="st"><span class="sec">' + sec + '</span><code>' + pol + '</code><span class="' + cls + '">' + res + '</span></div>').join('');
+    const N = {
+      ip: 'Global policies run first (when every inner scope includes &lt;base /&gt;) for every API, so the IP filter stops the request before anything else is evaluated.',
+      key: 'The gateway rejects requests without a valid subscription key before any API policy runs. Keys identify the caller; they don’t prove who the user is.',
+      rate: 'The product’s rate limit protects the backend. Clients should honour Retry-After and back off.',
+      jwt: 'validate-jwt rejects the token at the edge so the backend never sees unauthenticated traffic.',
+      role: 'The token is genuine, but authorization fails on the required claim. Returning 403 would be more precise; validate-jwt uses the failed-validation-httpcode you configure.',
+      cache: 'Served from cache without touching the backend: fast and cheap, but make sure the cache key varies by anything that changes the response (user, tenant, language).',
+      timeout: 'The backend hangs. The 20-second timeout returns 504 instead of tying up the connection for the default 300 s. Retrying wouldn’t help; a circuit breaker would stop sending traffic to it.',
+      down: 'Retries against the same failing region only add latency. A backend pool with a second region and a circuit breaker turns this outage into a successful failover.',
+      failover: 'The circuit breaker trips on the failing primary and the pool sends traffic to the next priority backend: the client just sees a slightly slower 200.',
+      ok: 'All policies passed and the backend answered. Outbound policies clean up headers and store the response in cache.'
+    };
+    $('ap-note').innerHTML = (!o.base && r.reason !== 'ip' && r.reason !== 'key' ? '<b>Warning:</b> without &lt;base /&gt; neither the global IP filter nor the product’s rate limit runs: any network can call, without limit. ' : '') + N[r.reason];
+    return r;
+  }
+
+  function renderTier() {
+    const o = { prod: $('tp-prod').checked, portal: $('tp-portal').checked, out: $('tp-out').checked, inPriv: $('tp-in').checked, self: $('tp-self').checked, multi: $('tp-multi').checked, calls: Math.round(Math.pow(10, +$('tp-calls').value)) };
+    $('tp-callsv').textContent = o.calls >= 1e6 ? (o.calls / 1e6).toFixed(o.calls >= 1e7 ? 0 : 1) + 'M' : Math.round(o.calls / 1000) + 'k';
+    const r = tier(o);
+    $('tp-tiers').innerHTML = r.rows.map(t => '<div class="tier' + (t.id === r.best ? ' win' : '') + (t.ok ? '' : ' out') + '"><b>' + (t.id === r.best ? '✓ ' : '') + t.name + '</b><div class="p">$' + Math.round(t.cost).toLocaleString() + '/mo</div>' + (t.ok ? (t.regions > 1 ? '2 regions' : 'meets all requirements') : '<span class="x">' + t.why.join(', ') + '</span>') + '</div>').join('');
+    const best = r.rows.find(t => t.id === r.best);
+    const notes = [];
+    if (!best) notes.push('No tier meets all of these.');
+    else notes.push('Cheapest fit: <b>' + best.name + '</b>.');
+    if (r.best === 'consumption') notes.push('Consumption bills per call, so it gets expensive at high volume: compare it with Basic v2 as traffic grows.');
+    if (o.self || o.multi) notes.push('Self-hosted gateways and multiple regions push you to Premium (or Developer for non-production).');
+    if (!o.prod) notes.push('Developer tier is fine for dev/test but has no SLA.');
+    $('tp-note').innerHTML = notes.join(' ');
+    return r;
+  }
+
+  ['ap-ip', 'ap-key', 'ap-tok', 'ap-be', 'ap-base', 'ap-cached', 'ap-retry', 'ap-pool'].forEach(id => { $(id).onchange = renderRun; });
+  $('ap-calls').oninput = renderRun;
+  ['tp-prod', 'tp-portal', 'tp-out', 'tp-in', 'tp-self', 'tp-multi'].forEach(id => { $(id).onchange = renderTier; });
+  $('tp-calls').oninput = renderTier;
+  renderRun(); renderTier();
+
+  window.__apimSim = { run, tier };
+})();
+</script>
+</body>
+</html>

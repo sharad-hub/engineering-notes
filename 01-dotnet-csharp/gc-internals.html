@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Garbage Collector Internals</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #15803d; --c-soft: #dcfce7; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #052e16; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .gens { display: flex; gap: 6px; align-items: flex-end; height: 150px; margin: 12px 0 4px; }
+  .gens div { flex: 1; background: var(--c); border-radius: 6px 6px 0 0; color: #fff; font: 600 .76rem Consolas, monospace; display: flex; align-items: flex-start; justify-content: center; padding-top: 4px; min-height: 22px; }
+  .gens div.loh { background: #b45309; }
+  .glbl { display: flex; gap: 6px; font-size: .78rem; color: var(--muted); }
+  .glbl span { flex: 1; text-align: center; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#15803d">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← .NET / C# topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>♻️ Garbage collector internals</h1>
+    <p>Part 8 of the .NET / C# series. How the managed heap allocates, why generations work, what a gen0, gen1 and gen2 collection costs, the large and pinned object heaps, Workstation vs Server vs DATAS, background GC, containers and heap limits, and how to read GC metrics. With a generational GC simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#alloc">1. Allocation &amp; the managed heap</a>
+    <a href="#gens">2. Generations</a>
+    <a href="#sim">3. Generational GC simulator ▶</a>
+    <a href="#loh">4. LOH &amp; POH</a>
+    <a href="#modes">5. Workstation, Server, DATAS</a>
+    <a href="#containers">6. GC in containers</a>
+    <a href="#diag">7. Measuring the GC</a>
+    <a href="#tuning">8. Tuning checklist</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="alloc">
+    <h2>1. Allocation &amp; the managed heap</h2>
+    <ul>
+      <li>Each thread gets an <b>allocation context</b> (a few KB of zeroed memory). <code>new</code> is a pointer bump plus a bounds check: a few nanoseconds, much cheaper than <code>malloc</code>.</li>
+      <li>When the context runs out the thread takes another chunk; when the gen0 <b>budget</b> is used up, a GC is triggered.</li>
+      <li>A GC finds live objects by tracing from <b>roots</b>: stack slots and registers of every thread, statics, GC handles (including pinned), and the finalization queue. Everything not reachable is garbage; there is no reference counting.</li>
+      <li>The GC is <b>compacting</b>: survivors are moved together and references are updated, so the heap stays dense and allocation stays a pointer bump. Moving requires all managed threads to be paused at a safe point (<b>suspension</b>).</li>
+      <li>Since .NET 7 the heap is built from <b>regions</b> (small chunks per generation) instead of a few large segments, which lets the GC return memory and rebalance between generations more easily.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="gens">
+    <h2>2. Generations</h2>
+    <p><b>Generational hypothesis:</b> most objects die young (request DTOs, strings, LINQ iterators), and objects that have lived a while tend to live much longer (caches, singletons). So collect the young part often and cheaply, and the old part rarely.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Generation</th><th>Holds</th><th>Collected</th><th>Cost driver</th></tr>
+      <tr><td>Gen0</td><td>New objects</td><td>Very often (every few MB of allocation)</td><td>Bytes that <b>survive</b> (copied), not bytes allocated</td></tr>
+      <tr><td>Gen1</td><td>Survived one GC; a buffer between young and old</td><td>Less often</td><td>Survivors of gen1</td></tr>
+      <tr><td>Gen2</td><td>Long-lived objects</td><td>Rarely; full GC collects everything</td><td>Total live heap (mark); usually <b>background</b></td></tr>
+      <tr><td>LOH / POH</td><td>Objects ≥ 85,000 bytes / pinned objects</td><td>Only with gen2</td><td>Not compacted by default</td></tr>
+    </table></div>
+    <p>A gen0 GC must not scan all of gen2 to find references into gen0. A <b>write barrier</b> on every reference store into an older object marks a <b>card</b> in a card table; a young GC scans only the marked cards. That is why storing references is slightly more expensive than storing ints, and why old objects pointing to many young ones (big caches of short-lived things) slow young GCs.</p>
+    <div class="callout warn"><b>Mid-life crisis:</b> objects that live just long enough to reach gen1 or gen2 and then die (per-request objects held across a slow await, short-lived caches) are the worst case: they are copied twice and then fill gen2 with garbage, causing expensive full GCs.</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="sim">
+    <h2>3. Generational GC simulator ▶</h2>
+    <p class="lead">A simplified model of a service. Change allocation rate, survival and GC mode, and watch GC frequency, pauses and heap size. Budgets and throughput are rough averages, not exact runtime values.</p>
+    <div class="form">
+      <label><span>Allocation rate <b id="gc-av"></b></span><input type="range" id="gc-a" min="10" max="3000" step="10" value="400"></label>
+      <label><span>Gen0 survival <b id="gc-s0v"></b></span><input type="range" id="gc-s0" min="0.5" max="40" step="0.5" value="5"></label>
+      <label><span>Gen1 survival <b id="gc-s1v"></b></span><input type="range" id="gc-s1" min="1" max="90" step="1" value="20"></label>
+      <label><span>Long-lived live heap <b id="gc-lv"></b></span><input type="range" id="gc-l" min="50" max="16000" step="50" value="1500"></label>
+      <label><span>Large object allocations <b id="gc-lohv"></b></span><input type="range" id="gc-loh" min="0" max="200" step="1" value="5"></label>
+      <label><span>CPU cores <b id="gc-cv"></b></span><input type="range" id="gc-c" min="1" max="32" step="1" value="8"></label>
+      <label><span>GC mode</span><select id="gc-m"><option value="wks">Workstation</option><option value="svr" selected>Server</option><option value="datas">Server + DATAS</option></select></label>
+      <label><span>Gen2 collections</span><select id="gc-bg"><option value="bg" selected>Background (concurrent)</option><option value="block">Blocking</option></select></label>
+    </div>
+    <div class="gens" id="gc-bars"></div>
+    <div class="glbl"><span>Gen0 budget</span><span>Gen1</span><span>Gen2 live</span><span>Gen2 garbage (peak)</span><span>LOH</span></div>
+    <div class="kpis" id="gc-kpis"></div>
+    <div class="callout info" id="gc-note"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="loh">
+    <h2>4. LOH &amp; POH</h2>
+    <ul>
+      <li>Objects of <b>85,000 bytes or more</b> (for example a <code>byte[]</code> of 85 KB, a <code>List&lt;T&gt;</code> backing array past ~10k references, a large string) go to the <b>Large Object Heap</b>. Copying them would be expensive, so the LOH is swept, not compacted.</li>
+      <li>LOH allocations count toward gen2: allocating many large temporary buffers triggers <b>gen2 GCs</b>. Classic causes: reading whole request bodies into byte arrays, <code>MemoryStream.ToArray()</code>, building big strings, growing lists without capacity.</li>
+      <li>Free space between surviving large objects causes <b>fragmentation</b>. One-off compaction: <code>GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce</code>.</li>
+      <li>Fix it by <b>reusing</b> buffers: <code>ArrayPool&lt;byte&gt;.Shared</code>, <code>RecyclableMemoryStream</code>, streaming instead of buffering, <code>System.IO.Pipelines</code> (high-performance lesson).</li>
+      <li>The <b>Pinned Object Heap</b> (.NET 5+) holds objects allocated with <code>GC.AllocateArray&lt;T&gt;(n, pinned: true)</code>, for buffers passed to native code or sockets for a long time. Pinning objects in gen0 instead (<code>fixed</code>, <code>GCHandle.Alloc(…, Pinned)</code>) blocks compaction and fragments the young heap.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="modes">
+    <h2>5. Workstation, Server, DATAS</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Mode</th><th>How</th><th>Best for</th></tr>
+      <tr><td>Workstation</td><td>One heap, GC runs on the thread that triggered it; small gen0 budget</td><td>Desktop apps, small containers (&lt; 2 cores), many processes per machine</td></tr>
+      <tr><td>Server</td><td>One heap and one dedicated GC thread per core; much larger budgets; parallel collections</td><td>Throughput services; default for ASP.NET Core apps</td></tr>
+      <tr><td>Server + DATAS</td><td>Dynamic Adaptation To Application Sizes: starts with one heap and adds heaps and budget as the app needs them</td><td>Containers and bursty services; default with Server GC from .NET 9</td></tr>
+    </table></div>
+    <ul>
+      <li><b>Concurrent / background GC</b> (on by default): a gen2 collection marks objects while application threads keep running; only short pauses at the start and end. Gen0/gen1 GCs can still happen during a background GC.</li>
+      <li>Settings: <code>&lt;ServerGarbageCollector&gt;</code>, <code>&lt;ConcurrentGarbageCollection&gt;</code>, <code>&lt;GarbageCollectionAdaptationMode&gt;1&lt;/GarbageCollectionAdaptationMode&gt;</code> (DATAS) in the project file, or <code>DOTNET_gcServer=1</code> environment variables / <code>runtimeconfig.json</code>.</li>
+      <li><code>GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency</code> avoids blocking gen2 GCs during sensitive periods; <code>GC.TryStartNoGCRegion</code> for very short critical sections.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="containers">
+    <h2>6. GC in containers</h2>
+    <ul>
+      <li>The runtime reads cgroup limits: by default the GC heap hard limit is <b>75% of the container memory limit</b> (<code>GCHeapHardLimit</code> / <code>GCHeapHardLimitPercent</code> to change it). The rest is for native memory, thread stacks and JIT code.</li>
+      <li>Server GC creates one heap per <b>CPU the container may use</b>. A pod with a 1-core limit on a 64-core node used to get surprising behavior with older runtimes; set CPU limits or <code>DOTNET_GCHeapCount</code>, or use DATAS.</li>
+      <li>Many small pods each running classic Server GC reserve a lot of memory they don’t need: that was the main motivation for DATAS.</li>
+      <li>An OOMKilled pod with a "small" heap usually means native memory (unmanaged buffers, too many threads) or a limit lower than the heap plus everything else.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="diag">
+    <h2>7. Measuring the GC</h2>
+<pre>dotnet-counters monitor -p 1234 --counters System.Runtime
+  <span class="kw">% Time in GC since last GC, GC Heap Size, Gen 0/1/2 GC Count, Allocation Rate, LOH Size, GC Fragmentation</span>
+
+var info = GC.GetGCMemoryInfo();     <span class="kw">// heap size, fragmentation, pause durations, promoted bytes</span>
+GC.GetTotalAllocatedBytes();         <span class="kw">// allocation counter (great in tests and benchmarks)</span>
+dotnet-trace collect -p 1234 --profile gc-verbose     <span class="kw">// then PerfView / VS: GCStats, allocation stacks</span></pre>
+    <ul>
+      <li>Healthy service: time in GC under ~5%, gen2 count growing slowly, gen0:gen1:gen2 roughly 100:10:1, heap size flat over hours.</li>
+      <li>High allocation rate with low survival is cheap; <b>high survival</b> is what hurts. Find who allocates with an allocation profile, find who keeps objects with a heap dump (memory leaks lesson).</li>
+      <li>OpenTelemetry exports the same runtime metrics (<code>dotnet.gc.collections</code>, <code>dotnet.gc.pause.time</code>, <code>dotnet.gc.heap.total_allocated</code>) to Prometheus / Azure Monitor.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="tuning">
+    <h2>8. Tuning checklist</h2>
+    <ol>
+      <li><b>Allocate less</b> on hot paths: avoid LINQ in tight loops, string concatenation, boxing, closures; use <code>Span&lt;T&gt;</code>, pooling, structs where sensible.</li>
+      <li><b>Avoid mid-life objects</b>: don’t keep per-request data in long-lived structures; bound caches (size limits, expiration).</li>
+      <li><b>Avoid LOH churn</b>: pool and stream large buffers; pre-size collections.</li>
+      <li>Choose the <b>mode</b>: Server/DATAS for services, Workstation for tiny containers or many processes.</li>
+      <li>Never call <code>GC.Collect()</code> in production code paths: it forces a full blocking GC and promotes live young objects into older generations.</li>
+      <li>Only then consider knobs (<code>GCgen0size</code>, <code>GCConserveMemory</code>, heap limits), and measure before and after.</li>
+    </ol>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>Explain the generations in the .NET GC.</summary>New objects go to gen0, which is collected often and cheaply because most objects die young. Survivors are promoted to gen1, a buffer, and then to gen2 for long-lived objects, which is collected rarely, usually in the background. Young GCs use a card table maintained by a write barrier to find old-to-young references without scanning gen2. Large objects (85,000 bytes or more) go to the LOH, which is collected with gen2 and not compacted by default.</details>
+    <details><summary>Workstation vs Server GC?</summary>Workstation uses one heap and collects on the triggering thread with small budgets: low memory, fine for clients and small containers. Server GC uses a heap and a GC thread per core with large budgets: higher throughput and fewer GCs but much more memory. DATAS (default with Server GC in .NET 9+) adapts the number of heaps to the actual load, which suits containers.</details>
+    <details><summary>Why are gen2 collections a problem, and what causes them?</summary>They must mark the whole live heap; blocking ones pause the app for a long time and even background ones cost CPU. Causes: lots of mid-life objects promoted to gen2, LOH allocations (which count toward gen2), memory pressure near the heap limit, and explicit GC.Collect calls. Fix by reducing survival and pooling large buffers.</details>
+    <details><summary>What is the cost of a gen0 GC?</summary>Proportional to the surviving objects that must be copied and the roots and cards scanned, not to how much garbage there is. Allocating 1 GB of short-lived objects can be cheap; keeping 5% of them alive across collections is what costs.</details>
+    <details><summary>Your service in Kubernetes is OOMKilled though the GC heap is only 60% of the limit. Ideas?</summary>Memory outside the GC heap: native allocations (unmanaged libraries, compression, SQL client buffers), thread stacks from thread pool growth, pinned or POH buffers, memory-mapped files, JIT code. Check with dotnet-counters (working set vs GC heap) and dotnet-dump; also confirm the limit leaves room above GCHeapHardLimit, and consider DATAS or Workstation GC for small pods.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ---------- 3. Simulator ---------- */
+  // Rough model. Rates in MB/s, sizes in MB, times in ms.
+  function gcModel(o) {
+    const copyMBperMs = 1.0;                   // ~1 GB/s copy per GC thread
+    const markMBperMs = 2.0;                   // ~2 GB/s mark per GC thread
+    let heaps, gen0Budget;
+    if (o.mode === 'wks') { heaps = 1; gen0Budget = 6; }
+    else if (o.mode === 'svr') { heaps = o.cores; gen0Budget = 48 * o.cores; }
+    else { heaps = Math.max(1, Math.min(o.cores, Math.ceil(o.alloc / 250))); gen0Budget = 48 * heaps; }
+    const threads = heaps;
+    const par = Math.max(1, threads * 0.8);    // parallel efficiency
+    const gen1Budget = gen0Budget;
+
+    const gen0PerSec = o.alloc / gen0Budget;
+    const gen0Pause = 0.15 + gen0Budget * o.s0 / (copyMBperMs * par);
+    const promotedTo1 = o.alloc * o.s0;        // MB/s
+    const gen1PerSec = promotedTo1 / gen1Budget;
+    const gen1Pause = 0.3 + gen1Budget * o.s1 / (copyMBperMs * par) + gen0Pause;
+    const promotedTo2 = promotedTo1 * o.s1;    // MB/s of mid-life objects reaching gen2
+    const gen2Inflow = promotedTo2 + o.loh;
+    const gen2Budget = Math.max(64, o.live * (o.mode === 'wks' ? 0.6 : 1.0));
+    const gen2PerSec = gen2Inflow / gen2Budget;
+    const markMs = (o.live + gen2Budget / 2) / (markMBperMs * par);
+    const gen2Pause = o.bg ? 2 + 0.02 * markMs : markMs * 1.8;   // background: short suspensions only
+    const gen2Cpu = gen2PerSec * markMs * threads / 1000;        // cores busy (background work too)
+
+    const pausePerSec = gen0PerSec * gen0Pause + gen1PerSec * (gen1Pause - gen0Pause) + gen2PerSec * gen2Pause; // gen1 GCs replace a gen0
+    const pausePct = Math.min(100, pausePerSec / 10);
+    const cpuCores = (gen0PerSec * gen0Pause + gen1PerSec * gen1Pause) * threads / 1000 + gen2Cpu;
+    const peakHeap = gen0Budget + gen1Budget * Math.max(o.s0, 0.1) + o.live + gen2Budget + Math.min(o.loh * 10, 2000);
+    return { heaps, gen0Budget, gen0PerSec, gen0Pause, gen1PerSec, gen1Pause, gen2PerMin: gen2PerSec * 60, gen2Pause, gen2Inflow, pausePct, cpuCores, peakHeap, gen2Budget, maxPause: gen2PerSec > 0 ? Math.max(gen1Pause, gen2Pause) : gen1Pause };
+  }
+  const fmt = v => v >= 1000 ? (v / 1000).toFixed(1) + ' GB' : Math.round(v) + ' MB';
+  const rate = v => v >= 1 ? v.toFixed(1) + '/s' : v * 60 >= 1 ? (v * 60).toFixed(1) + '/min' : (v * 3600).toFixed(1) + '/h';
+  const ms = v => v >= 100 ? Math.round(v) + ' ms' : v.toFixed(1) + ' ms';
+  function render() {
+    const o = { alloc: +$('gc-a').value, s0: +$('gc-s0').value / 100, s1: +$('gc-s1').value / 100, live: +$('gc-l').value, loh: +$('gc-loh').value, cores: +$('gc-c').value, mode: $('gc-m').value, bg: $('gc-bg').value === 'bg' };
+    $('gc-av').textContent = o.alloc + ' MB/s'; $('gc-s0v').textContent = (o.s0 * 100).toFixed(1) + '%'; $('gc-s1v').textContent = Math.round(o.s1 * 100) + '%';
+    $('gc-lv').textContent = fmt(o.live); $('gc-lohv').textContent = o.loh + ' MB/s'; $('gc-cv').textContent = o.cores;
+    const r = gcModel(o);
+    const parts = [r.gen0Budget, r.gen0Budget * Math.max(o.s0, 0.1), o.live, r.gen2Budget, Math.min(o.loh * 10, 2000)];
+    const mx = Math.max(...parts);
+    $('gc-bars').innerHTML = parts.map((p, i) => '<div class="' + (i === 4 ? 'loh' : '') + '" style="height:' + Math.max(15, p / mx * 100) + '%;opacity:' + (i === 3 ? .55 : 1) + '">' + fmt(p) + '</div>').join('');
+    $('gc-kpis').innerHTML = [
+      ['Gen0 GCs', rate(r.gen0PerSec), '', 'pause ≈ ' + ms(r.gen0Pause) + ' each'],
+      ['Gen1 GCs', rate(r.gen1PerSec), '', 'pause ≈ ' + ms(r.gen1Pause)],
+      ['Gen2 GCs', rate(r.gen2PerMin / 60), r.gen2PerMin > 6 ? 'bad' : r.gen2PerMin > 1 ? 'meh' : 'good', (o.bg ? 'background, pause ≈ ' : 'blocking, pause ≈ ') + ms(r.gen2Pause)],
+      ['Time paused', r.pausePct.toFixed(1) + '%', r.pausePct > 10 ? 'bad' : r.pausePct > 3 ? 'meh' : 'good', 'target &lt; 5%'],
+      ['GC CPU', r.cpuCores.toFixed(2) + ' cores', r.cpuCores > o.cores * 0.2 ? 'bad' : r.cpuCores > o.cores * 0.05 ? 'meh' : 'good', 'of ' + o.cores],
+      ['Worst pause', ms(r.maxPause), r.maxPause > 200 ? 'bad' : r.maxPause > 50 ? 'meh' : 'good', 'p99 latency floor'],
+      ['Peak heap', fmt(r.peakHeap), '', r.heaps + ' heap' + (r.heaps > 1 ? 's' : '')],
+      ['Into gen2', r.gen2Inflow.toFixed(1) + ' MB/s', r.gen2Inflow > 50 ? 'bad' : r.gen2Inflow > 10 ? 'meh' : 'good', 'mid-life + LOH']
+    ].map(([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>').join('');
+    const notes = [];
+    if (o.loh > 20 && o.loh >= r.gen2Inflow * 0.6) notes.push('Most gen2 pressure comes from <b>LOH allocations</b>: every large temporary buffer counts toward gen2. Pool or stream them.');
+    else if (o.s0 * o.s1 > 0.02) notes.push('<b>Mid-life crisis</b>: ' + (o.s0 * o.s1 * 100).toFixed(1) + '% of all allocations reach gen2 and then die there. Find what holds per-request objects too long.');
+    if (!o.bg && r.gen2PerMin > 0.5) notes.push('Blocking gen2 GCs pause every thread for ' + ms(r.gen2Pause) + ': turn background GC back on.');
+    if (o.mode === 'wks' && o.cores >= 4 && o.alloc > 300) notes.push('Workstation GC with a ' + o.alloc + ' MB/s allocation rate runs a gen0 GC ' + Math.round(r.gen0PerSec) + ' times per second on one thread. Server GC would cut that a lot, at the cost of memory.');
+    if (o.mode === 'svr' && o.cores >= 8 && o.alloc < 100) notes.push('Server GC with ' + o.cores + ' heaps for a quiet service reserves ' + fmt(r.gen0Budget) + ' of gen0 budget alone. DATAS would use ' + gcModel(Object.assign({}, o, { mode: 'datas' })).heaps + ' heap(s) here.');
+    if (!notes.length) notes.push('A healthy profile: short-lived objects die in gen0, little reaches gen2, pauses are small. Allocation rate alone is not the enemy; survival is.');
+    $('gc-note').innerHTML = notes.join(' ');
+    return r;
+  }
+  ['gc-a', 'gc-s0', 'gc-s1', 'gc-l', 'gc-loh', 'gc-c'].forEach(id => { $(id).oninput = render; });
+  ['gc-m', 'gc-bg'].forEach(id => { $(id).onchange = render; });
+  render();
+
+  window.__gcSim = { gcModel };
+})();
+</script>
+</body>
+</html>

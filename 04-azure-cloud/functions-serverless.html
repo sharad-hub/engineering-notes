@@ -1,0 +1,397 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Azure Functions &amp; Serverless: Plans, Scaling, Cold Starts, Durable Functions (and Lambda, Step Functions)</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #ca8a04; --c-soft: #fef9c3; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #422006; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  svg.chart { width: 100%; height: 200px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; }
+  svg.chart text { font: 11px "Segoe UI", sans-serif; fill: var(--muted); }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: .78rem; color: var(--muted); margin-top: 4px; }
+  .legend i { display: inline-block; width: 14px; height: 3px; margin-right: 4px; vertical-align: middle; }
+  .eps { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+  .ep { border: 1px solid var(--border); border-radius: 10px; padding: 6px 10px; background: var(--bg); font: .8rem Consolas, monospace; }
+  .ep b { font-family: "Segoe UI", sans-serif; font-size: .84rem; }
+  .ep .r { color: var(--muted); } .ep .n { color: var(--ok); } .ep .x { color: var(--bad); font-weight: 600; } .ep .w { color: var(--warn); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#ca8a04">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Azure Cloud topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>⚡ Functions &amp; serverless</h1>
+    <p>Part 10 of the Azure &amp; AWS Cloud series. Triggers and bindings, the isolated worker model, hosting plans (Flex Consumption, Premium, Dedicated), how scaling and cold starts really work, timeouts and concurrency settings, Durable Functions patterns and the replay model, reliability with retries and poison messages, and Lambda / Step Functions. With a burst scaling simulator and an orchestrator replay simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#model">1. Triggers, bindings, isolated worker</a>
+    <a href="#plans">2. Hosting plans</a>
+    <a href="#scale">3. Scaling &amp; cold starts</a>
+    <a href="#burst">4. Burst simulator ▶</a>
+    <a href="#limits">5. Timeouts &amp; concurrency</a>
+    <a href="#durable">6. Durable Functions</a>
+    <a href="#replay">7. Replay simulator ▶</a>
+    <a href="#reliability">8. Reliability</a>
+    <a href="#aws">9. The AWS side</a>
+    <a href="#qa">10. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="model">
+    <h2>1. Triggers, bindings, isolated worker</h2>
+    <p>A function is a method that runs when a <b>trigger</b> fires (HTTP, timer, Service Bus, Event Hubs, Event Grid, Blob, Cosmos DB change feed, queue, Durable). <b>Bindings</b> declaratively read inputs and write outputs (send to a queue, write a Cosmos item) without client code.</p>
+    <p>.NET functions run in the <b>isolated worker model</b>: your code is a normal .NET process (any supported .NET version, your own middleware and DI) that talks to the Functions host over gRPC. Support for the older in-process model ended on 10 November 2026, so in-process apps must be migrated.</p>
+<pre>var host = new HostBuilder()
+    .ConfigureFunctionsWebApplication()                <span class="kw">// ASP.NET Core integration for HTTP triggers</span>
+    .ConfigureServices(s =&gt; { s.AddApplicationInsightsTelemetryWorkerService(); s.AddSingleton&lt;IOrderStore, CosmosOrderStore&gt;(); })
+    .Build();
+await host.RunAsync();
+
+public class ProcessOrder(IOrderStore store, ILogger&lt;ProcessOrder&gt; log)
+{
+    [Function(nameof(ProcessOrder))]
+    [CosmosDBOutput("shop", "orders", Connection = "Cosmos")]
+    public async Task&lt;Order&gt; Run([ServiceBusTrigger("orders", Connection = "Sb")] OrderPlaced msg, CancellationToken ct)
+    {
+        log.LogInformation("Processing {OrderId}", msg.OrderId);
+        return await store.PriceAsync(msg, ct);        <span class="kw">// returned object is written by the output binding</span>
+    }
+}</pre>
+    <p>Connections use managed identity: an app setting like <code>Sb__fullyQualifiedNamespace</code> instead of a connection string, plus an RBAC role on the namespace.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="plans">
+    <h2>2. Hosting plans</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Plan</th><th>Scale</th><th>Cold start</th><th>Networking</th><th>Billing</th></tr>
+      <tr><td><b>Flex Consumption</b></td><td>Fast, per-function scaling, to zero, up to 1,000 instances</td><td>Yes, unless you set <b>always-ready</b> instances</td><td>VNet integration</td><td>Per execution time and memory (512 MB – 4 GB instances), always-ready billed at a lower rate</td></tr>
+      <tr><td>Consumption (classic)</td><td>Event-driven, to zero, up to 200 instances (Windows)</td><td>Yes</td><td>None</td><td>Per execution, free grant; legacy: Linux Consumption takes no new features, use Flex</td></tr>
+      <tr><td><b>Premium</b> (Elastic Premium)</td><td>Event-driven, minimum 1 instance, up to 100</td><td>No for always-ready and pre-warmed instances</td><td>VNet integration</td><td>Per core-second of allocated instances, always paying for the minimum</td></tr>
+      <tr><td>Dedicated (App Service plan)</td><td>Manual or autoscale rules (minutes)</td><td>No (Always On)</td><td>VNet integration</td><td>Fixed plan price; good when you already have spare App Service capacity</td></tr>
+      <tr><td>Container Apps</td><td>KEDA-based, to zero</td><td>Container start</td><td>Environment VNet</td><td>Container Apps pricing; when functions live next to other containers</td></tr>
+    </table></div>
+    <p>For new apps, start with <b>Flex Consumption</b>. Choose Premium for steady load with strict latency, or features Flex doesn’t have yet; Dedicated when you have an App Service plan with idle capacity.</p>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="scale">
+    <h2>3. Scaling &amp; cold starts</h2>
+    <ul>
+      <li>The <b>scale controller</b> watches trigger sources (HTTP concurrency, queue length and message age, Event Hubs partitions and lag) and adds or removes instances. Scaling is not instant: there is a limit on how fast instances are added, and each new instance must start.</li>
+      <li><b>Cold start</b> = allocate an instance, mount the content, start the host and your worker process, run your startup code (DI, config, connecting to Key Vault), JIT compile, open connections. For .NET this is typically one to several seconds.</li>
+      <li>Reduce it: always-ready (Flex) or minimum/pre-warmed instances (Premium), ReadyToRun compilation, fewer and smaller dependencies, lazy initialization, avoid synchronous calls at startup, keep the package small (run from package).</li>
+      <li><b>Event Hubs</b> triggers scale to at most one instance per partition. <b>Service Bus</b> scales on queue length, but a session-enabled queue only scales up to the number of active sessions.</li>
+      <li>Per-instance concurrency matters as much as instance count: an instance with 16 concurrent HTTP executions doing 2-second work handles 8 requests per second.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="burst">
+    <h2>4. Burst simulator ▶</h2>
+    <p class="lead">An HTTP-triggered function gets a sudden burst at second 30. Watch instances scale, requests queue and clients time out. Scale rates and cold start times are illustrative, not documented guarantees.</p>
+    <div class="form">
+      <label><span>Plan</span><select id="fb-plan"><option value="consumption">Consumption (classic)</option><option value="flex">Flex Consumption</option><option value="premium">Premium</option><option value="dedicated">Dedicated (App Service plan)</option></select></label>
+      <label><span>Normal traffic <b id="fb-basev"></b></span><input type="range" id="fb-base" min="0" max="200" step="1" value="20"></label>
+      <label><span>Burst traffic <b id="fb-burstv"></b></span><input type="range" id="fb-burst" min="0" max="3000" step="10" value="600"></label>
+      <label><span>Burst length <b id="fb-lenv"></b></span><input type="range" id="fb-len" min="5" max="120" step="5" value="30"></label>
+      <label><span>Execution time <b id="fb-execv"></b></span><input type="range" id="fb-exec" min="-1" max="2.8" step="0.05" value="0.3"></label>
+      <label><span>Concurrent executions per instance <b id="fb-concv"></b></span><input type="range" id="fb-conc" min="1" max="100" step="1" value="16"></label>
+      <label><span>Always-ready / minimum instances <b id="fb-minv"></b></span><input type="range" id="fb-min" min="0" max="50" step="1" value="0"></label>
+      <label><span>Maximum instances <b id="fb-maxv"></b></span><input type="range" id="fb-max" min="1" max="1000" step="1" value="200"></label>
+      <label><span>Client timeout <b id="fb-tov"></b></span><input type="range" id="fb-to" min="2" max="300" step="1" value="30"></label>
+    </div>
+    <svg class="chart" id="fb-chart" viewBox="0 0 600 200" preserveAspectRatio="none"></svg>
+    <div class="legend"><span><i style="background:#94a3b8"></i>Requests/s arriving</span><span><i style="background:#ca8a04"></i>Ready instances (right scale)</span><span><i style="background:#dc2626"></i>Requests waiting</span><span>first 180 seconds</span></div>
+    <div class="kpis" id="fb-kpis"></div>
+    <div class="callout info" id="fb-note"></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="limits">
+    <h2>5. Timeouts &amp; concurrency</h2>
+    <ul>
+      <li><b>Function timeout</b> (<code>functionTimeout</code> in host.json): Consumption 5 minutes default, 10 max; Flex, Premium and Dedicated 30 minutes default and can be unbounded.</li>
+      <li><b>HTTP triggers</b> must respond within <b>230 seconds</b> whatever the function timeout, because of the Azure load balancer idle timeout. Long work belongs behind a queue or the Durable async HTTP pattern (202 Accepted + status URL).</li>
+      <li><b>host.json concurrency</b>: <code>extensions.serviceBus.maxConcurrentCalls</code>, <code>maxConcurrentSessions</code>, <code>queues.batchSize</code>/<code>newBatchThreshold</code>, <code>eventHubs.maxEventBatchSize</code>, <code>http.maxConcurrentRequests</code>. Or enable <b>dynamic concurrency</b> to let the host adjust per instance based on health.</li>
+      <li><b>Limit scale-out</b> to protect a downstream database: <code>functionAppScaleLimit</code> / maximum instance count. 200 instances × 16 concurrent calls = 3,200 simultaneous SQL connections.</li>
+      <li><b>Outbound connections</b>: reuse <code>HttpClient</code> via IHttpClientFactory and SDK clients as singletons; creating clients per invocation exhausts SNAT ports.</li>
+    </ul>
+<pre>{
+  "version": "2.0",
+  "functionTimeout": "00:10:00",
+  "extensions": {
+    "serviceBus": { "maxConcurrentCalls": 16, "autoCompleteMessages": true, "maxAutoLockRenewalDuration": "00:05:00" }
+  },
+  "concurrency": { "dynamicConcurrencyEnabled": true, "snapshotPersistenceEnabled": true }
+}</pre>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="durable">
+    <h2>6. Durable Functions</h2>
+    <p>Durable Functions lets you write stateful workflows as code. An <b>orchestrator</b> calls <b>activities</b> (the real work) and the framework checkpoints progress in a storage backend (Azure Storage, Netherite, MSSQL, or the managed <b>Durable Task Scheduler</b>).</p>
+    <div class="tablewrap"><table>
+      <tr><th>Pattern</th><th>Use</th></tr>
+      <tr><td>Function chaining</td><td>Validate → reserve stock → charge → ship, each step retried independently</td></tr>
+      <tr><td>Fan-out / fan-in</td><td>Process 1,000 files in parallel activities, then aggregate</td></tr>
+      <tr><td>Async HTTP API</td><td>Start long work, return 202 with status URLs, poll for the result</td></tr>
+      <tr><td>Monitor</td><td>Poll an external job every minute until done or a deadline passes (durable timers)</td></tr>
+      <tr><td>Human interaction</td><td>Wait for an approval event with a timeout and escalate</td></tr>
+      <tr><td>Saga / compensation</td><td>On failure, run compensating activities in reverse</td></tr>
+      <tr><td>Durable entities</td><td>Small stateful objects (counters, per-device state) with serialized operations</td></tr>
+    </table></div>
+<pre>[Function(nameof(FulfilOrder))]
+public static async Task&lt;string&gt; FulfilOrder([OrchestrationTrigger] TaskOrchestrationContext ctx)
+{
+    var order = ctx.GetInput&lt;Order&gt;()!;
+    var retry = TaskOptions.FromRetryPolicy(new RetryPolicy(3, TimeSpan.FromSeconds(5)));
+    await ctx.CallActivityAsync("ReserveStock", order, retry);
+    try { await ctx.CallActivityAsync("ChargeCard", order, retry); }
+    catch (TaskFailedException) { await ctx.CallActivityAsync("ReleaseStock", order); throw; }   <span class="kw">// compensation</span>
+    var deadline = ctx.CurrentUtcDateTime.AddHours(24);                                         <span class="kw">// not DateTime.UtcNow</span>
+    using var cts = new CancellationTokenSource();
+    var approved = ctx.WaitForExternalEvent&lt;bool&gt;("Shipped", cts.Token);
+    var winner = await Task.WhenAny(approved, ctx.CreateTimer(deadline, cts.Token));
+    return winner == approved ? "done" : "escalated";
+}</pre>
+    <p><b>Orchestrators replay.</b> Each time an awaited task completes, the orchestrator function runs again from the start, and every await already recorded in the history returns its stored result immediately instead of running again. Orchestrator code must therefore be <b>deterministic</b>: no <code>DateTime.UtcNow</code>, <code>Guid.NewGuid()</code>, random numbers, environment reads or I/O. Use <code>ctx.CurrentUtcDateTime</code>, <code>ctx.NewGuid()</code> and activities for anything with side effects.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="replay">
+    <h2>7. Replay simulator ▶</h2>
+    <p class="lead">Run a chain of activities through the orchestrator and see each replay episode, what comes from history and what runs for real. Then introduce a common mistake.</p>
+    <div class="form">
+      <label><span>Activities <b id="dr-nv"></b></span><input type="range" id="dr-n" min="1" max="6" step="1" value="3"></label>
+      <label><span>Pattern</span><select id="dr-p"><option value="chain">Chaining (one after another)</option><option value="fanout">Fan-out / fan-in</option></select></label>
+      <label><span>Orchestrator code</span><select id="dr-bug"><option value="none">Deterministic (correct)</option><option value="io">Calls HttpClient directly</option><option value="guid">Uses Guid.NewGuid() for an idempotency key</option><option value="now">Uses DateTime.UtcNow for a timer</option></select></label>
+    </div>
+    <div class="eps" id="dr-eps"></div>
+    <div class="kpis" id="dr-kpis"></div>
+    <div class="callout info" id="dr-note"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="reliability">
+    <h2>8. Reliability</h2>
+    <ul>
+      <li>Triggers are <b>at-least-once</b>: Service Bus redelivers after a lock is lost, Event Hubs replays from the last checkpoint, Event Grid retries. Make functions <b>idempotent</b> (dedupe by message id, upserts, conditional writes).</li>
+      <li><b>Poison messages</b>: Storage queues move a message to <code>&lt;queue&gt;-poison</code> after 5 attempts; Service Bus dead-letters after MaxDeliveryCount. Alert on both.</li>
+      <li><b>Event Hubs</b> triggers checkpoint after the batch, even if your code failed some events: catch per event, retry, and park failures yourself, or a bug silently skips data.</li>
+      <li><b>Retry policies</b> (fixed or exponential) exist for timer, Event Hubs and Cosmos DB triggers; use the broker’s redelivery for Service Bus and queues.</li>
+      <li><b>Timer triggers</b> run on one instance at a time (singleton lock in storage); <code>RunOnStartup</code> in production causes surprise runs on every scale-out or restart.</li>
+      <li>Deploy with <b>slots</b> (Premium/Dedicated) or run-from-package and blue-green apps for Flex; drain in-flight work with the cancellation token on shutdown.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="aws">
+    <h2>9. The AWS side</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Azure</th><th>AWS</th><th>Notes</th></tr>
+      <tr><td>Azure Functions (Flex / Consumption)</td><td>Lambda</td><td>One request per execution environment at a time; scale = concurrency; 15-minute maximum</td></tr>
+      <tr><td>Always-ready / Premium pre-warmed</td><td>Provisioned concurrency, SnapStart (also for .NET)</td><td></td></tr>
+      <tr><td>Maximum instance count</td><td>Reserved concurrency</td><td>Account limit 1,000 concurrent by default; each function scales by up to 1,000 environments every 10 seconds</td></tr>
+      <tr><td>Triggers and bindings</td><td>Event source mappings (SQS, Kinesis, DynamoDB Streams) and destinations</td><td>No declarative output bindings: use the SDK</td></tr>
+      <tr><td>Durable Functions</td><td>Step Functions (state machines in JSON/ASL), Lambda durable functions</td><td>Step Functions Express for high-volume short workflows</td></tr>
+      <tr><td>HTTP trigger + APIM</td><td>Lambda + API Gateway or function URLs</td><td>API Gateway integration timeout 29 s by default</td></tr>
+      <tr><td>Container Apps functions</td><td>Lambda container images, Fargate</td><td></td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="qa">
+    <h2>10. Interview Q&amp;A</h2>
+    <details><summary>Our function app times out under bursts of traffic. How do you diagnose and fix it?</summary>Check where time goes: Application Insights shows request duration vs dependency duration, and the instance count over time. Typical causes: scale-out can’t keep up (new instances added gradually, each with a cold start), so requests queue; per-instance concurrency too low for slow work; a downstream dependency (SQL, an API) saturates, so more instances make it worse; synchronous long work on an HTTP trigger hitting the 230-second limit or the client’s timeout. Fixes: always-ready or minimum instances sized for the expected burst (Flex or Premium), faster startup, tune concurrency, cap instances to protect the database, and move heavy work behind a queue (return 202) so bursts become backlog rather than timeouts.</details>
+    <details><summary>Consumption, Flex Consumption, Premium or Dedicated?</summary>Flex Consumption is the default for new event-driven apps: scale to zero, fast scaling, VNet integration, optional always-ready instances. Premium for steady traffic with strict latency (no cold starts, bigger instances, long runs). Dedicated when you already pay for App Service capacity or need predictable cost. Classic Consumption for small, cheap Windows apps; Linux Consumption is legacy.</details>
+    <details><summary>What is a cold start and how do you reduce it?</summary>The time for a new instance to become ready: allocate, load the host and your worker, run startup code, JIT, open connections. Reduce it with always-ready or pre-warmed instances, ReadyToRun, trimming dependencies, lazy initialization, avoiding blocking I/O at startup and keeping clients as singletons. On AWS: provisioned concurrency or SnapStart.</details>
+    <details><summary>Why must orchestrator functions be deterministic?</summary>Because they are replayed from the start every time an awaited task completes, using the recorded history to fast-forward. If the code makes a different decision on replay (different time, GUID, random value, configuration), it no longer matches the history and the framework throws a non-determinism error, or worse, the workflow silently uses different values. Use the context’s time and GUID APIs and push I/O into activities.</details>
+    <details><summary>How do you handle a 2-hour job triggered by an HTTP request?</summary>Never inside the HTTP request: return 202 Accepted with a status URL. Use the Durable async HTTP API pattern (the orchestrator starts, the client polls status) or put a message on a queue and process it on a plan with a long timeout (Flex/Premium/Dedicated, or a Container Apps job), reporting progress to a status store.</details>
+    <details><summary>Durable Functions vs Logic Apps vs Step Functions?</summary>Durable Functions: workflows as C# code, unit-testable, version-controlled, good for developers and complex logic. Logic Apps: low-code designer with hundreds of connectors, good for integration with SaaS systems. Step Functions: AWS state machines defined in JSON with visual tooling and direct service integrations; the closest AWS equivalent to both.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const PLANS = {
+    consumption: { cold: 4, rate: 1, cap: 200, fnTimeout: 300, canMin: false },
+    flex: { cold: 2.5, rate: 10, cap: 1000, fnTimeout: 1800, canMin: true },
+    premium: { cold: 4, rate: 1, cap: 100, fnTimeout: 1800, canMin: true, buffer: 1 },
+    dedicated: { cold: 0, rate: 0, cap: 30, fnTimeout: 1800, canMin: true }
+  };
+  const T = 180, BURST_AT = 30;
+
+  function burst(o) {
+    const p = PLANS[o.plan];
+    const maxI = Math.min(o.maxInst, p.cap);
+    const perInst = o.conc / o.exec;                                         // requests started per second per instance
+    const minI = p.canMin ? o.minInst : 0;
+    let ready = Math.min(maxI, Math.max(o.plan === 'dedicated' ? Math.max(1, minI) : minI, Math.ceil(o.base / perInst)));
+    if (o.plan === 'premium') ready = Math.max(1, ready);
+    const pending = []; let buffer = p.buffer || 0, bufferAt = -1;
+    const queue = []; let waiting = 0;
+    const timeline = [], served = [];
+    let coldStarts = 0, peakReady = ready, peakWaiting = 0, total = 0;
+    const timeoutEff = Math.min(o.clientTimeout, 230);
+    for (let t = 0; t < T + 900; t++) {
+      const rate = t >= T ? 0 : (t >= BURST_AT && t < BURST_AT + o.burstSec ? o.burst : o.base);
+      if (rate > 0) { queue.push([t, rate]); waiting += rate; total += rate; }
+      for (let i = pending.length - 1; i >= 0; i--) if (pending[i] <= t) { pending.splice(i, 1); ready++; coldStarts++; }
+      if (buffer < (p.buffer || 0) && bufferAt >= 0 && t >= bufferAt) { buffer = p.buffer; bufferAt = -1; }
+      // serve
+      let cap = ready * perInst;
+      while (cap > 0 && queue.length) {
+        const q = queue[0], take = Math.min(cap, q[1]);
+        served.push([t - q[0] + o.exec, take]);
+        q[1] -= take; cap -= take; waiting -= take;
+        if (q[1] <= 1e-9) queue.shift();
+      }
+      if (waiting < 1e-6) waiting = 0;
+      // scale
+      if (p.rate > 0 && t < T + 900) {
+        const desired = Math.min(maxI, Math.ceil((rate + waiting / 5) * o.exec / o.conc));
+        let add = Math.min(p.rate, desired - ready - pending.length);
+        while (add > 0) {
+          if (buffer > 0) { ready++; buffer--; bufferAt = t + p.cold; }       // Premium: a pre-warmed instance joins immediately
+          else pending.push(t + p.cold);
+          add--;
+        }
+      }
+      peakReady = Math.max(peakReady, ready); peakWaiting = Math.max(peakWaiting, waiting);
+      if (t < T) timeline.push({ t, rate, ready, waiting });
+      if (t >= T && !queue.length) break;
+    }
+    served.sort((a, b) => a[0] - b[0]);
+    let acc = 0, p95 = 0, ok = 0;
+    for (const [lat, n] of served) { acc += n; if (!p95 && acc >= total * 0.95) p95 = lat; if (lat <= timeoutEff && o.exec <= p.fnTimeout) ok += n; }
+    if (!p95 && total) p95 = waiting > 0 ? T + 900 : served[served.length - 1][0];   // still queued when the simulation ends
+    const timedOut = Math.max(0, total - ok);
+    return { timeline, total, timedOut, timedOutPct: total ? timedOut / total : 0, p95, peakReady, coldStarts, peakWaiting, timeoutEff, fnTimeout: p.fnTimeout, killed: o.exec > p.fnTimeout, httpCap: o.exec > 230, maxI, needed: Math.ceil(o.burst / perInst) };
+  }
+
+  function replay(o) {
+    const n = o.n, episodes = [];
+    let sideEffects = 0, error = '', replayedSteps = 0;
+    const ids = [];
+    if (o.pattern === 'chain') {
+      for (let e = 0; e <= n; e++) {
+        const lines = [];
+        if (o.bug === 'io') { lines.push(['w', 'HttpClient.GetAsync(...) runs again (episode ' + (e + 1) + ')']); sideEffects++; }
+        if (o.bug === 'guid') { const g = 'key-' + (1000 + e * 137).toString(16); ids.push(g); lines.push([e === 0 ? 'n' : 'w', 'Guid.NewGuid() = ' + g + (e === 0 ? '' : ' (different from the first run)')]); }
+        if (o.bug === 'now' && e > 0) { error = 'NonDeterministicOrchestrationException: the timer’s fire time differs from history'; lines.push(['x', 'DateTime.UtcNow is later than in history → CreateTimer(fireAt) doesn’t match the recorded TimerCreated event']); episodes.push({ e, lines }); break; }
+        if (o.bug === 'now' && e === 0) lines.push(['n', 'DateTime.UtcNow = 10:00:00 → deadline 10:05:00']);
+        for (let a = 1; a <= Math.min(e, n); a++) { lines.push(['r', 'await Activity' + a + ' → result from history']); replayedSteps++; }
+        if (e < n) lines.push(['n', 'await Activity' + (e + 1) + ' → scheduled; orchestrator unloads' + (o.bug === 'guid' ? ' (input uses ' + ids[ids.length - 1] + ')' : '')]);
+        else lines.push(['n', 'return result → orchestration completed']);
+        episodes.push({ e, lines });
+      }
+    } else {
+      for (let e = 0; e <= n; e++) {
+        const lines = [];
+        if (o.bug === 'io') { lines.push(['w', 'HttpClient.GetAsync(...) runs again (episode ' + (e + 1) + ')']); sideEffects++; }
+        if (o.bug === 'guid') { const g = 'key-' + (1000 + e * 137).toString(16); ids.push(g); lines.push([e === 0 ? 'n' : 'w', 'Guid.NewGuid() = ' + g + (e === 0 ? '' : ' (different from the first run)')]); }
+        if (o.bug === 'now' && e > 0) { error = 'NonDeterministicOrchestrationException: the timer’s fire time differs from history'; lines.push(['x', 'DateTime.UtcNow is later than in history → CreateTimer(fireAt) doesn’t match the recorded TimerCreated event']); episodes.push({ e, lines }); break; }
+        if (o.bug === 'now' && e === 0) lines.push(['n', 'DateTime.UtcNow = 10:00:00 → deadline 10:05:00']);
+        if (e === 0) lines.push(['n', 'schedule Activity1..' + n + ' in parallel; await Task.WhenAll → orchestrator unloads']);
+        else { lines.push(['r', 'schedule Activity1..' + n + ' → already in history']); replayedSteps += n; lines.push(e < n ? ['r', e + ' of ' + n + ' completed; WhenAll still waiting → unloads'] : ['n', 'all ' + n + ' completed → aggregate and return']); }
+        episodes.push({ e, lines });
+      }
+    }
+    const historyEvents = 2 + 2 * episodes.length + 2 * n + (o.bug === 'now' ? 2 : 0);
+    return { episodes, executions: episodes.length, historyEvents, replayedSteps, sideEffects, error, distinctKeys: new Set(ids).size };
+  }
+
+  const fmtS = v => v >= 60 ? (v / 60).toFixed(1) + ' min' : v >= 10 ? Math.round(v) + ' s' : v.toFixed(1) + ' s';
+  const kpi = ([l, v, c, i]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b><i>' + i + '</i></div>';
+  function draw(r) {
+    const W = 600, H = 200, P = 30, tl = r.timeline;
+    const mr = Math.max(1, ...tl.map(x => Math.max(x.rate, x.waiting / 10)));
+    const mi = Math.max(1, ...tl.map(x => x.ready));
+    const X = i => P + i / (tl.length - 1) * (W - 2 * P);
+    const Y = (v, m) => H - 18 - v / m * (H - 34);
+    const line = (f, m, col, w) => '<polyline fill="none" stroke="' + col + '" stroke-width="' + w + '" points="' + tl.map((x, i) => X(i).toFixed(1) + ',' + Y(Math.min(f(x), m), m).toFixed(1)).join(' ') + '"/>';
+    let h = line(x => x.rate, mr, '#94a3b8', 1.5) + line(x => x.waiting / 10, mr, '#dc2626', 2) + line(x => x.ready, mi, '#ca8a04', 2.5);
+    [0, 30, 60, 90, 120, 150].forEach(t => { h += '<text x="' + X(t) + '" y="' + (H - 4) + '">' + t + 's</text>'; });
+    h += '<text x="2" y="12">' + Math.round(mr) + '/s</text><text x="' + (W - 2) + '" y="12" text-anchor="end">' + mi + ' inst</text><text x="2" y="26" style="fill:#dc2626">waiting ÷10</text>';
+    $('fb-chart').innerHTML = h;
+  }
+  function renderBurst() {
+    const o = { plan: $('fb-plan').value, base: +$('fb-base').value, burst: +$('fb-burst').value, burstSec: +$('fb-len').value, exec: +Math.pow(10, +$('fb-exec').value).toFixed(2), conc: +$('fb-conc').value, minInst: +$('fb-min').value, maxInst: +$('fb-max').value, clientTimeout: +$('fb-to').value };
+    $('fb-basev').textContent = o.base + '/s'; $('fb-burstv').textContent = o.burst + '/s'; $('fb-lenv').textContent = o.burstSec + ' s'; $('fb-execv').textContent = fmtS(o.exec);
+    $('fb-concv').textContent = o.conc; $('fb-minv').textContent = PLANS[o.plan].canMin ? o.minInst : 'n/a'; $('fb-maxv').textContent = Math.min(o.maxInst, PLANS[o.plan].cap) + (o.maxInst > PLANS[o.plan].cap ? ' (plan cap)' : ''); $('fb-tov').textContent = o.clientTimeout + ' s';
+    const r = burst(o); draw(r);
+    $('fb-kpis').innerHTML = [
+      ['Requests timed out', Math.round(r.timedOutPct * 100) + '%', r.timedOutPct > 0.05 ? 'bad' : r.timedOutPct > 0 ? 'meh' : 'good', Math.round(r.timedOut).toLocaleString() + ' of ' + Math.round(r.total).toLocaleString()],
+      ['p95 latency', fmtS(r.p95), r.p95 > r.timeoutEff ? 'bad' : r.p95 > o.exec * 2 ? 'meh' : 'good', 'execution alone: ' + fmtS(o.exec)],
+      ['Peak instances', r.peakReady, r.peakReady >= r.maxI ? 'meh' : '', 'burst needs about ' + Math.min(r.needed, 99999)],
+      ['Cold starts', r.coldStarts, r.coldStarts > 20 ? 'meh' : '', 'peak waiting ' + Math.round(r.peakWaiting).toLocaleString()]].map(kpi).join('');
+    const notes = [];
+    if (r.killed) notes.push('Execution time exceeds the plan’s function timeout (' + fmtS(r.fnTimeout) + '): every execution is killed. Move this work to a queue-triggered function on a plan with a longer timeout, or Durable Functions.');
+    if (r.httpCap) notes.push('HTTP responses are cut off at 230 seconds by the load balancer whatever the function timeout: return 202 and process asynchronously.');
+    if (o.plan === 'dedicated') notes.push('Dedicated plans scale with autoscale rules evaluated over minutes, so a 30-second burst is handled only by the instances you already have.');
+    if (r.timedOutPct > 0 && r.peakReady >= r.maxI) notes.push('Instances hit the maximum (' + r.maxI + '); the backlog can only drain at ' + Math.round(r.maxI * o.conc / o.exec) + ' requests/s.');
+    if (r.timedOutPct > 0 && (o.plan === 'consumption' || o.plan === 'premium') && r.peakReady < r.maxI) notes.push('Scale-out adds instances gradually and each needs a cold start, so the burst queues up. Pre-scale with always-ready / minimum instances near ' + Math.min(r.needed, r.maxI) + ', or choose Flex Consumption.');
+    if (r.timedOutPct > 0) notes.push('Requests served after the client gave up still used capacity: wasted work that makes the backlog worse.');
+    if (!r.timedOutPct && !r.killed) notes.push('The burst is absorbed: capacity ramps fast enough (or was already there) to keep waiting time under the client timeout.');
+    if (r.peakReady * o.conc > 1000) notes.push('Peak concurrency is about ' + (r.peakReady * o.conc).toLocaleString() + ' simultaneous executions: check that the database and downstream APIs can take that many connections.');
+    $('fb-note').innerHTML = notes.join(' ');
+    return r;
+  }
+
+  function renderReplay() {
+    const o = { n: +$('dr-n').value, pattern: $('dr-p').value, bug: $('dr-bug').value };
+    $('dr-nv').textContent = o.n;
+    const r = replay(o);
+    $('dr-eps').innerHTML = r.episodes.map(ep => '<div class="ep"><b>Episode ' + (ep.e + 1) + (ep.e === 0 ? ' (first run)' : ' (replay)') + '</b><br>' + ep.lines.map(([c, t]) => '<span class="' + c + '">' + (c === 'r' ? '↺ ' : c === 'x' ? '✗ ' : c === 'w' ? '⚠ ' : '▶ ') + t + '</span>').join('<br>') + '</div>').join('');
+    $('dr-kpis').innerHTML = [
+      ['Orchestrator executions', r.executions, '', 'for ' + o.n + ' activities'],
+      ['Steps replayed from history', r.replayedSteps, r.replayedSteps > 10 ? 'meh' : '', 'cheap, no real work'],
+      ['Real side effects in orchestrator', r.sideEffects, r.sideEffects ? 'bad' : 'good', r.sideEffects ? 'should be 0' : 'all work in activities'],
+      ['Outcome', r.error ? 'failed' : 'completed', r.error ? 'bad' : r.distinctKeys > 1 ? 'meh' : 'good', r.error ? 'non-determinism' : r.distinctKeys > 1 ? r.distinctKeys + ' different keys' : 'deterministic']].map(kpi).join('');
+    const N = {
+      none: 'Each completed activity wakes the orchestrator, which replays from the top; awaits already in history return instantly. Only new work is scheduled. That is why orchestrators can run for days on a consumption plan: they aren’t running while they wait.',
+      io: 'The HTTP call in the orchestrator ran ' + r.sideEffects + ' times for one workflow, once per replay. Move it into an activity, which runs once and has its result recorded.',
+      guid: 'Every replay generates a new GUID, so activities scheduled later receive a different idempotency key than the earlier ones: downstream deduplication breaks. Use ctx.NewGuid(), which is replay-safe.',
+      now: 'On replay DateTime.UtcNow is later than in the first run, so the orchestrator asks for a timer that doesn’t match history and the framework fails the orchestration. Use ctx.CurrentUtcDateTime.'
+    };
+    $('dr-note').innerHTML = N[o.bug] + (o.pattern === 'fanout' && o.bug === 'none' ? ' With fan-out, the orchestrator may wake for each completion (or a batch of them) but only aggregates when all are done.' : '');
+    return r;
+  }
+
+  ['fb-base', 'fb-burst', 'fb-len', 'fb-exec', 'fb-conc', 'fb-min', 'fb-max', 'fb-to'].forEach(id => { $(id).oninput = renderBurst; });
+  $('fb-plan').onchange = renderBurst;
+  $('dr-n').oninput = renderReplay;
+  ['dr-p', 'dr-bug'].forEach(id => { $(id).onchange = renderReplay; });
+  renderBurst(); renderReplay();
+
+  window.__fnSim = { burst, replay, PLANS };
+})();
+</script>
+</body>
+</html>

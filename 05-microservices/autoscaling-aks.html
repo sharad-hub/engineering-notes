@@ -1,0 +1,568 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Autoscaling on AKS</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #326ce5; --c-soft: #dbeafe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #1e3a8a; } }
+  .ctl { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 16px; margin: 10px 0; font-size: .88rem; }
+  .ctl label { display: flex; flex-direction: column; gap: 3px; }
+  .ctl label.chk { flex-direction: row; align-items: center; gap: 6px; }
+  .chart { background: var(--bg); border: 1px solid var(--border); border-radius: 12px; padding: 6px; }
+  .chart svg { display: block; width: 100%; height: auto; }
+  .chart .grid line { stroke: var(--border); }
+  .chart text { fill: var(--muted); font-size: 10px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: .82rem; margin: 6px 4px 0; }
+  .legend i { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+  .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .lag { display: flex; height: 34px; border-radius: 8px; overflow: hidden; font-size: .74rem; font-weight: 700; color: #fff; margin: 8px 0 2px; }
+  .lag div { display: flex; align-items: center; justify-content: center; white-space: nowrap; overflow: hidden; transition: flex .4s; padding: 0 3px; }
+  .calc { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: end; }
+  .calc label { display: flex; flex-direction: column; font-size: .85rem; gap: 3px; }
+  .calc input[type=number] { width: 90px; font: inherit; padding: 5px 7px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); }
+  .formula { font: 600 1rem Consolas, monospace; padding: 10px 14px; background: var(--c-soft); border-radius: 10px; margin-top: 10px; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#326ce5">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Microservices topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>⚖️ Autoscaling on AKS: HPA, KEDA &amp; cluster autoscaler</h1>
+    <p>Part 3 of the Scaling &amp; Production series. How each autoscaler decides, why scale-up is slower than you think, the levers that make it fast (headroom, fast startup, the right signal, pre-scaling), and a flash-sale simulator to prove it</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#layers">1. The autoscaling layers</a>
+    <a href="#hpa">2. How HPA decides ▶</a>
+    <a href="#lag">3. Anatomy of scale-up lag</a>
+    <a href="#sim">4. Flash-sale simulator ▶</a>
+    <a href="#keda">5. KEDA: scale on the cause</a>
+    <a href="#nodes">6. Nodes: cluster autoscaler &amp; headroom</a>
+    <a href="#sizing">7. Requests, limits &amp; VPA</a>
+    <a href="#app">8. Making the app scale-friendly</a>
+    <a href="#runbook">9. Flash-sale runbook</a>
+    <a href="#debug">10. Debugging autoscaling ▶</a>
+    <a href="#incidents">11. Real-world incidents</a>
+    <a href="#qa">12. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="layers">
+    <h2>1. The autoscaling layers</h2>
+    <figure class="fig">
+      <svg viewBox="0 0 740 200" width="100%" role="img" aria-label="Three layers: pods scaled by HPA or KEDA, nodes scaled by cluster autoscaler, and the dependencies that also need capacity">
+        <g font-size="11.5">
+          <rect x="0" y="10" width="740" height="50" rx="10" fill="#dbeafe" stroke="#326ce5"/>
+          <text x="14" y="32" font-weight="700" style="fill:#1e3a8a">Pods: HPA (CPU/memory/custom) · KEDA (queue, lag, RPS, cron) · VPA (right-size requests)</text>
+          <text x="14" y="50" style="fill:#1e40af">Seconds to a minute. Needs room on nodes, or pods sit in Pending.</text>
+          <rect x="0" y="75" width="740" height="50" rx="10" fill="#fef3c7" stroke="#d97706"/>
+          <text x="14" y="97" font-weight="700" style="fill:#78350f">Nodes: cluster autoscaler · node auto-provisioning (Karpenter) · overprovisioning headroom</text>
+          <text x="14" y="115" style="fill:#92400e">Minutes. Triggered by Pending pods; bounded by min/max count, VM quota and subnet IPs.</text>
+          <rect x="0" y="140" width="740" height="50" rx="10" fill="#fee2e2" stroke="#dc2626"/>
+          <text x="14" y="162" font-weight="700" style="fill:#7f1d1d">Dependencies: DB, cache, broker, external APIs. These do NOT autoscale with your pods</text>
+          <text x="14" y="180" style="fill:#991b1b">maxReplicas × pool size must fit the DB limits (see part 1). Scaling pods past this moves the outage downstream.</text>
+        </g>
+      </svg>
+    </figure>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="hpa">
+    <h2>2. How HPA decides ▶</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li>Every <b>15 s</b> (sync period), HPA reads metrics from <b>metrics-server</b> (CPU and memory, scraped about every 15 s) or from the custom/external metrics API (KEDA, Prometheus adapter).</li>
+          <li>CPU utilization = usage ÷ <b>requests</b>. No requests means no CPU scaling; wrong requests mean wrong scaling.</li>
+          <li>With several metrics it computes a count for each and takes the <b>max</b>.</li>
+          <li><b>Tolerance:</b> ignores changes within ±10% of the target.</li>
+          <li>Pods that aren't ready yet are treated conservatively while scaling up, so starting pods don't make HPA scale further.</li>
+          <li><code>behavior</code>: by default it can scale up by max(100%, 4 pods) per 15 s with no stabilization; scale-down waits for a <b>300 s</b> stabilization window.</li>
+        </ul>
+      </div>
+      <div>
+        <div class="calc">
+          <label>Current replicas<input type="number" id="h-cur" value="6" min="1"></label>
+          <label>Current CPU %<input type="number" id="h-util" value="95" min="0"></label>
+          <label>Target CPU %<input type="number" id="h-tgt" value="65" min="1"></label>
+        </div>
+        <div class="formula" id="h-out"></div>
+        <div class="callout warn" style="margin-top:10px"><b>The CPU-limit trap:</b> if limit = request, a pod can never report more than about 100%. When traffic triples, HPA still only sees "100% vs target 65%", so it grows ×1.5 per cycle instead of ×3. Try current CPU 100% vs 300% above.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="lag">
+    <h2>3. Anatomy of scale-up lag</h2>
+    <p class="lead">From "traffic spiked" to "new capacity serving traffic". Toggle the improvements to see what each one removes.</p>
+    <div class="row">
+      <label><input type="checkbox" id="l-keda"> Leading signal (KEDA on RPS or queue)</label>
+      <label><input type="checkbox" id="l-head"> Node headroom (overprovisioning)</label>
+      <label><input type="checkbox" id="l-img"> Small image + ReadyToRun</label>
+    </div>
+    <div class="lag" id="l-bar"></div>
+    <div id="l-total" style="font-weight:700"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="sim">
+    <h2>4. Flash-sale simulator ▶</h2>
+    <p class="lead">An API pod (1 vCPU request) serves 250 req/s at 100% CPU. Nodes fit 7 pods. Traffic is 1,000 req/s, then a flash sale ramps to <b>5,000 req/s</b> from 150 s to 180 s and holds until 390 s. Every second the model runs the HPA loop, scheduling, image pulls, startup, readiness and the cluster autoscaler.</p>
+    <div class="tabs" id="a-presets">
+      <button class="on" data-p="p1">① Defaults</button>
+      <button data-p="p2">② Lower target, no CPU limit</button>
+      <button data-p="p3">③ + Fast startup</button>
+      <button data-p="p4">④ + Node headroom</button>
+      <button data-p="p5">⑤ KEDA on RPS + pre-scale</button>
+    </div>
+    <div class="ctl">
+      <label>Scaling signal <select id="a-sig"><option value="cpu">HPA on CPU</option><option value="rps">KEDA on requests/s (Prometheus)</option></select></label>
+      <label>Target utilization <select id="a-tgt"><option value="0.8">80%</option><option value="0.65">65%</option><option value="0.5">50%</option></select></label>
+      <label>CPU limit <select id="a-lim"><option value="capped">limit = request (metric capped at 100%)</option><option value="burst">no limit (can burst to 200%)</option></select></label>
+      <label>Scale-up policy <select id="a-pol"><option value="default">default: max(100%, 4 pods) / 15 s</option><option value="fast">aggressive: max(300%, 10 pods) / 15 s</option></select></label>
+      <label>Image &amp; startup <select id="a-img"><option value="slow">1.2 GB image, 25 s warm-up</option><option value="fast">150 MB image, 5 s (ReadyToRun)</option></select></label>
+      <label>Node headroom <select id="a-head"><option value="0">none</option><option value="7">1 node of placeholder pods</option><option value="14">2 nodes of placeholder pods</option></select></label>
+      <label class="chk"><input type="checkbox" id="a-pre"> Pre-scale (cron: minReplicas 24 from t=10 s)</label>
+      <button class="btn" id="a-run">▶ Run</button>
+    </div>
+    <div class="chart">
+      <svg id="a-chart" viewBox="0 0 740 260" role="img" aria-label="Demand versus ready capacity over time with pod counts"></svg>
+      <div class="legend">
+        <span><i style="background:#dc2626"></i>Demand (req/s)</span>
+        <span><i style="background:#16a34a;height:8px;opacity:.5"></i>Ready capacity (req/s)</span>
+        <span><i style="background:#326ce5"></i>Desired replicas (right axis)</span>
+        <span><i style="background:#f59e0b"></i>Pending pods (right axis)</span>
+        <span>▲ new node ready</span>
+      </div>
+    </div>
+    <div class="kpis" id="a-kpis"></div>
+    <div class="callout info" id="a-story"></div>
+    <p style="color:var(--muted);font-size:.82rem">Model: metrics averaged over 15 s, HPA sync every 15 s with 10% tolerance, unready pods ignored for scale-up, 300 s scale-down stabilization, cluster autoscaler reacting in 10 s with 120 s node provisioning, image cached on existing nodes, readiness probe 5 s, maxReplicas 40, max 10 nodes. Placeholder pods are preempted instantly.</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="keda">
+    <h2>5. KEDA: scale on the cause, not the symptom</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li>CPU is a <b>lagging</b> signal: it only rises after requests are already queueing. Queue length, consumer lag and incoming RPS <b>lead</b>.</li>
+          <li>KEDA (an AKS add-on) creates and manages an HPA for you, feeding it external metrics from 60+ scalers: Service Bus, Event Hubs, Kafka, Prometheus, Azure Monitor, cron, Redis and more.</li>
+          <li><b>Scale to zero</b> for workers (activation threshold), with <b>ScaledJob</b> for long-running batch items.</li>
+          <li>Authentication via workload identity (<code>TriggerAuthentication</code> with <code>podIdentity: azure-workload</code>).</li>
+          <li>Event Hubs: replicas beyond the <b>partition count</b> sit idle. See the <a href="../04-azure-cloud/eventhub-consumer.html">Event Hubs consumer page</a>.</li>
+        </ul>
+      </div>
+<pre class="yml">apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: { name: orders-api, namespace: shop }
+spec:
+  scaleTargetRef: { name: orders-api }
+  minReplicaCount: 4
+  maxReplicaCount: 40                      # bounded by DB connections!
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:   { stabilizationWindowSeconds: 0, policies: [{ type: Percent, value: 300, periodSeconds: 15 }] }
+        scaleDown: { stabilizationWindowSeconds: 600 }
+  triggers:
+  - type: prometheus                       # leading signal: incoming RPS
+    metadata:
+      serverAddress: http://prometheus.monitoring:9090
+      query: sum(rate(http_server_request_duration_seconds_count{service="orders-api"}[1m]))
+      threshold: "160"                     # RPS per pod at ~65% CPU (from load test)
+  - type: cpu                              # safety net
+    metricType: Utilization
+    metadata: { value: "70" }
+  - type: cron                             # pre-scale for the known event
+    metadata: { timezone: Europe/London, start: "45 8 * * 5", end: "0 12 * * 5", desiredReplicas: "24" }</pre>
+    </div>
+<pre class="yml"># Queue worker: scale on backlog, down to zero when idle
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: { name: invoice-worker }
+spec:
+  scaleTargetRef: { name: invoice-worker }
+  minReplicaCount: 0
+  maxReplicaCount: 30
+  triggers:
+  - type: azure-servicebus
+    metadata: { queueName: invoices, namespace: shop-sb, messageCount: "50", activationMessageCount: "1" }
+    authenticationRef: { name: sb-workload-identity }</pre>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="nodes">
+    <h2>6. Nodes: cluster autoscaler &amp; headroom</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Cluster autoscaler</b> adds nodes when pods are <b>Pending</b> because of insufficient resources, and removes nodes that stay underused (default about 10 min) if their pods can move.</li>
+          <li>Adding a node takes <b>~1–3 min</b> (VMSS provisioning, then node bootstrap, then CNI, then image pull). That's the single biggest lag in most flash-sale failures.</li>
+          <li><b>Overprovisioning:</b> run low-priority "placeholder" pods that reserve space. Real pods preempt them <b>instantly</b>; the evicted placeholders go Pending and trigger a new node in the background.</li>
+          <li><b>Node auto-provisioning</b> (Karpenter-based on AKS) picks VM sizes to fit pending pods, instead of a fixed node-pool SKU.</li>
+          <li>Hidden ceilings: node pool <code>maxCount</code>, the <b>regional vCPU quota</b>, <b>subnet IPs</b> (Azure CNI without overlay uses one IP per pod), and spot capacity running out.</li>
+          <li>Use separate node pools: system vs user, spot for tolerant workers, and zones spread across 3 AZs (the autoscaler balances similar pools).</li>
+        </ul>
+      </div>
+<pre class="yml"># Overprovisioning: placeholders that real workloads evict instantly
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: { name: overprovisioning }
+value: -10                         # lower than every real workload (default 0)
+preemptionPolicy: Never
+globalDefault: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: capacity-reservation, namespace: kube-system }
+spec:
+  replicas: 7                      # ≈ one node of headroom; scale via cron for events
+  selector: { matchLabels: { app: capacity-reservation } }
+  template:
+    metadata: { labels: { app: capacity-reservation } }
+    spec:
+      priorityClassName: overprovisioning
+      terminationGracePeriodSeconds: 0
+      containers:
+      - name: pause
+        image: registry.k8s.io/pause:3.9
+        resources: { requests: { cpu: "1", memory: 1Gi } }   # same shape as a real pod</pre>
+    </div>
+<pre class="sh">$ az aks nodepool update -g rg-shop --cluster-name aks-shop -n user01 \
+    --enable-cluster-autoscaler --min-count 3 --max-count 12
+$ az aks update -g rg-shop -n aks-shop --cluster-autoscaler-profile \
+    scan-interval=10s scale-down-unneeded-time=10m max-graceful-termination-sec=120 expander=least-waste</pre>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="sizing">
+    <h2>7. Requests, limits &amp; VPA</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Setting</th><th>Guidance</th><th>Gets it wrong how?</th></tr>
+      <tr><td>CPU request</td><td>About p50–p70 of real usage at normal load (from metrics or VPA recommendations)</td><td>Too high: HPA never scales and nodes look full. Too low: HPA scales too eagerly, and the scheduler packs pods that then compete for CPU.</td></tr>
+      <tr><td>CPU limit</td><td>Often <b>none</b> for latency-sensitive APIs (rely on requests for fair share), or well above the request</td><td>limit = request: CFS throttling causes latency spikes, and the capped metric slows HPA</td></tr>
+      <tr><td>Memory request = limit</td><td>Set from peak working set plus headroom; memory isn't compressible</td><td>Too low: OOMKilled under load. See <a href="../01-dotnet-csharp/memory-leaks.html">memory leaks</a></td></tr>
+      <tr><td>.NET specifics</td><td>Server GC heap scales with cores; consider <code>DOTNET_GCHeapHardLimitPercent</code> or DATAS (.NET 8+, default in 9) for dense pods</td><td>Many small pods with Server GC waste memory</td></tr>
+      <tr><td>VPA</td><td>Use in <b>recommendation mode</b> ("Off") to right-size requests; don't combine VPA auto mode with HPA on the same CPU/memory metric</td><td>VPA auto evicts pods to resize them, which fights HPA</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="app">
+    <h2>8. Making the app scale-friendly</h2>
+    <div class="two">
+      <div>
+        <h3>Fast, safe scale-up</h3>
+        <ul>
+          <li><b>Small images</b>: chiseled or distroless .NET images (~100 MB vs 1 GB+); pull time on a cold node dominates. Use ACR in the same region; consider artifact streaming.</li>
+          <li><b>Fast startup</b>: ReadyToRun or Native AOT, lazy initialization, no blocking work in <code>StartAsync</code>.</li>
+          <li><b>Warm-up before ready</b>: prime caches and the JIT, open DB pools, then flip readiness. Use a <code>startupProbe</code> so slow starts aren't killed.</li>
+          <li><b>Readiness = can serve now</b>, not "all dependencies healthy" (see <a href="resilience.html#health">part 2</a>).</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Safe scale-in</h3>
+        <ul>
+          <li>Scale-in is a deployment-style termination: preStop sleep, graceful drain, and SIGTERM handling. See <a href="../04-azure-cloud/zero-downtime-deployments.html#termination">zero-downtime deployments</a>.</li>
+          <li><b>PodDisruptionBudget</b> so node scale-down never removes too many replicas at once.</li>
+          <li><b>topologySpreadConstraints</b> across zones and nodes, so scale-up doesn't stack every pod on one node.</li>
+          <li>Long-running work belongs in queue workers (KEDA ScaledJob), not in API pods that may be scaled in mid-task.</li>
+          <li>A long scale-down stabilization (5–10 min) avoids flapping on spiky traffic.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="runbook">
+    <h2>9. Flash-sale / known-event runbook</h2>
+    <div class="steps">
+      <div class="step"><b>T−2 weeks: capacity plan</b><br>Expected peak × 2. Load test at that rate. Check maxReplicas, node pool maxCount, vCPU quota, subnet IPs, DB tier and connection limits, Redis, Service Bus units and third-party rate limits.</div>
+      <div class="step"><b>T−1 day: freeze</b><br>Deployment freeze; feature flags ready to switch off non-critical features (recommendations, reviews); runbook and on-call roster confirmed.</div>
+      <div class="step"><b>T−30 min: pre-scale</b><br>KEDA cron or manual bump of minReplicas; scale the placeholder pods so nodes are already there; scale up the DB and cache tiers; warm caches.</div>
+      <div class="step"><b>T: protect</b><br>Rate limits at the edge, a <b>waiting room / queue</b> for checkout if demand exceeds what you can serve, and load shedding of non-critical endpoints.</div>
+      <div class="step"><b>T+: watch and scale down</b><br>Dashboards: desired vs ready replicas, Pending pods, p99, error rate, DB utilization. Return minReplicas to normal after the event; the long scale-down window prevents a cliff.</div>
+    </div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="debug">
+    <h2>10. Debugging autoscaling ▶</h2>
+    <div class="term">
+      <div class="bar"><i style="background:#ef4444"></i><i style="background:#f59e0b"></i><i style="background:#22c55e"></i><span>"HPA isn't scaling fast enough" investigation</span><button id="t-play">▶ Play</button></div>
+      <pre id="t-out"></pre>
+    </div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="incidents">
+    <h2>11. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>Sale started at 09:00; errors until 09:06 while the HPA showed "scaling"</td><td>Pods Pending for nodes (3 min), then a 1.2 GB image pull, then a 40 s warm-up</td><td>Pre-scale, overprovisioning, a small image, fast startup</td></tr>
+      <tr><td>HPA stuck at 100% CPU, scaling a few pods at a time</td><td>CPU limit = request caps the metric; HPA sees 100% vs 65% target</td><td>Remove or raise the CPU limit, scale on RPS or queue length (KEDA), aggressive scale-up policy</td></tr>
+      <tr><td><code>&lt;unknown&gt;/65%</code> in <code>kubectl get hpa</code>; never scales</td><td>No CPU request on the container, or metrics-server unhealthy</td><td>Set requests; check <code>kubectl top pods</code> and the metrics-server pods</td></tr>
+      <tr><td>Pods Pending: "0/12 nodes available"; the autoscaler didn't add nodes</td><td>Node pool at maxCount, or regional vCPU quota exhausted, or subnet out of IPs</td><td>Raise limits ahead of time, request quota, use CNI overlay, alert on these limits</td></tr>
+      <tr><td>Replicas oscillating 8 → 20 → 8 every few minutes</td><td>Short scale-down window plus a bursty metric</td><td>Scale-down stabilization of 5–10 min, smoother metrics</td></tr>
+      <tr><td>Scaled to 60 pods; DB connection errors</td><td>maxReplicas not derived from DB limits (part 1)</td><td>Cap replicas, size pools, cache, queue the writes</td></tr>
+      <tr><td>Event Hubs consumers scaled to 30, throughput flat</td><td>Only 8 partitions, so 22 pods sat idle</td><td>maxReplicas ≤ partitions; more partitions (a new hub) if needed</td></tr>
+      <tr><td>502s every time nodes scaled down at night</td><td>No PDB or preStop; the autoscaler drained nodes with in-flight requests</td><td>PDBs, preStop, graceful shutdown</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="qa">
+    <h2>12. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>How does the HPA calculate the desired replica count?</summary>desired = ceil(current × currentMetric / target), computed every 15 s per metric, taking the max across metrics and ignoring changes within 10%. CPU utilization is measured against requests. Unready pods are handled conservatively during scale-up. The result is clamped by min/max replicas and the behavior policies (default scale-up: max of 100% or 4 pods per 15 s; scale-down: 300 s stabilization).</details>
+    <details><summary>Traffic jumps 5× in one minute. Why might AKS take 5+ minutes to catch up, and how do you fix it?</summary>Lag stacks up: metric collection (~15–30 s), HPA sync (15 s), possibly several HPA rounds if the CPU metric is capped by limits, Pending pods waiting for the cluster autoscaler (VM provisioning 1–3 min), image pulls on new nodes (large images take a minute), and app warm-up plus readiness. Fixes: a leading signal (KEDA on RPS or queue), no tight CPU limits, an aggressive scale-up policy, overprovisioning placeholder pods, small images and fast startup, pre-scaling for known events, and headroom from a lower target.</details>
+    <details><summary>HPA vs KEDA vs VPA vs cluster autoscaler?</summary>HPA scales a workload's replica count on resource or custom metrics. KEDA is an event-driven layer that feeds external metrics (queues, lag, Prometheus, cron) into an HPA it manages, and adds scale-to-zero. VPA adjusts a pod's resource requests (use it in recommendation mode alongside HPA). The cluster autoscaler adds and removes nodes based on Pending pods and utilization. They work together: pods scale, then nodes follow.</details>
+    <details><summary>Should you set CPU limits on API pods?</summary>Often not. Limits cause CFS throttling, which shows up as latency spikes even when node CPU is free. With limit = request, utilization can't exceed 100%, which slows HPA scale-up. Set accurate requests for scheduling and fair share; keep memory request = limit. Some platforms require limits by policy, in which case set them well above the request.</details>
+    <details><summary>What is overprovisioning and why use it?</summary>Low-priority placeholder (pause) pods reserve node capacity. When real pods need space, the scheduler preempts placeholders instantly, so real pods start immediately instead of waiting minutes for a node. The evicted placeholders go Pending and make the cluster autoscaler add a node in the background, restoring the headroom. You trade a constant cost for removing node-provisioning lag.</details>
+    <details><summary>Which metric would you autoscale on?</summary>On the one that leads load and is proportional to it. For HTTP APIs: requests per second per pod (or concurrency), with CPU as a safety net. For queue workers: backlog or lag per replica. For Event Hubs: unprocessed events per partition, capped at the partition count. Memory is rarely a good scaling metric for .NET (the GC holds memory), and latency is a lagging, noisy one.</details>
+    <details><summary>What limits how far you can scale out?</summary>maxReplicas, node pool maxCount, regional vCPU quota, subnet IP space, image registry throughput, and above all downstream limits: DB connections and workers, cache connections, broker throughput units, partition counts, SNAT ports and third-party rate limits. Calculate them explicitly and alert before you reach them.</details>
+    <details><summary>How do you avoid errors when the cluster scales in?</summary>Graceful termination: a preStop sleep so endpoints are removed first, SIGTERM handling with request draining, and terminationGracePeriodSeconds longer than the drain time. Add PodDisruptionBudgets so node drains don't remove too many replicas, a long scale-down stabilization to avoid flapping, and keep long-running work out of API pods.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · Microservices · Scaling series part 3: Autoscaling on AKS</footer>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= HPA formula ================= */
+  function hpa() {
+    const cur = Math.max(1, +$('h-cur').value), u = +$('h-util').value, tg = Math.max(1, +$('h-tgt').value);
+    const ratio = u / tg, raw = cur * ratio, desired = Math.ceil(raw);
+    const tol = Math.abs(ratio - 1) <= 0.1;
+    const limited = Math.min(desired, Math.max(cur * 2, cur + 4));
+    $('h-out').innerHTML = 'desired = ceil(' + cur + ' × ' + u + ' / ' + tg + ') = ceil(' + raw.toFixed(2) + ') = <b>' + (tol ? cur + '</b> (within 10% tolerance → no change)' : desired + '</b>') +
+      (!tol && limited < desired ? '<br><small>default policy caps this step at ' + limited + ' (max of +100% or +4 pods per 15 s)</small>' : '');
+  }
+  ['h-cur', 'h-util', 'h-tgt'].forEach(id => $(id).oninput = hpa); hpa();
+
+  /* ================= lag bar ================= */
+  function lag() {
+    const keda = $('l-keda').checked, head = $('l-head').checked, img = $('l-img').checked;
+    const parts = [
+      ['Metric window', keda ? 15 : 30, '#64748b'],
+      ['HPA sync', 15, '#326ce5'],
+      ['Extra HPA rounds', keda ? 0 : 30, '#6366f1'],
+      ['Node provisioning', head ? 0 : 120, '#d97706'],
+      ['Image pull', img ? 8 : 60, '#db2777'],
+      ['Startup + warm-up', img ? 5 : 25, '#9333ea'],
+      ['Readiness', 5, '#16a34a']
+    ].filter(p => p[1] > 0);
+    const total = parts.reduce((a, p) => a + p[1], 0);
+    $('l-bar').innerHTML = parts.map(([n, s, c]) => '<div style="flex:' + s + ';background:' + c + '" title="' + n + ': ' + s + ' s">' + n + ' ' + s + 's</div>').join('');
+    $('l-total').textContent = 'Total ≈ ' + total + ' s (' + (total / 60).toFixed(1) + ' min) before new pods take traffic' + (total < 60 ? ': nice.' : '. During this time, the existing pods are overloaded.');
+  }
+  ['l-keda', 'l-head', 'l-img'].forEach(id => $(id).onchange = lag); lag();
+
+  /* ================= flash-sale simulator ================= */
+  const END = 480, POD_RPS = 250, NODE_SLOTS = 7, MAXR = 40, MAXN = 10, MINR = 4, CA_DELAY = 10, NODE_PROV = 120;
+  const demandAt = t => t < 150 ? 1000 : t < 180 ? 1000 + (t - 150) / 30 * 4000 : t < 390 ? 5000 : t < 420 ? 5000 - (t - 390) / 30 * 4000 : 1000;
+
+  function simulate(c) {
+    const img = c.img === 'fast' ? { full: 8, cached: 2, start: 5 } : { full: 60, cached: 5, start: 25 };
+    const cap = c.lim === 'burst' ? 2.0 : 1.0;
+    const steady = Math.max(MINR, Math.ceil(1000 / (POD_RPS * c.tgt)));
+    const nodes = [];
+    const addNode = (readyAt, cachedAt) => nodes.push({ readyAt, cachedAt, real: 0, ph: 0 });
+    for (let i = 0; i < Math.ceil((steady + c.head) / NODE_SLOTS); i++) addNode(-1, 0);   // existing nodes: image already cached
+    let pods = [];                                   // {state:'pending'|'starting'|'ready', node, readyAt}
+    for (let i = 0; i < steady; i++) pods.push({ state: 'ready', node: null });
+    // place existing pods + placeholders
+    let k = 0; for (const p of pods) { const n = nodes[Math.floor(k++ / NODE_SLOTS)]; n.real++; p.node = n; }
+    let phWant = c.head;
+    for (const n of nodes) { while (phWant > 0 && n.real + n.ph < NODE_SLOTS) { n.ph++; phWant--; } }
+    let phPending = phWant;                          // placeholders without a slot
+    let desired = steady, caPendingSince = null;
+    const recs = [];                                 // recommendation history for scale-down stabilization
+    const out = [], nodeMarks = [];
+    let utilAcc = 0, demAcc = 0, accN = 0;
+
+    for (let t = 0; t < END; t++) {
+      const demand = demandAt(t);
+      const ready = pods.filter(p => p.state === 'ready').length;
+      const util = ready ? Math.min(demand / (ready * POD_RPS), cap) : cap;
+      utilAcc += util; demAcc += demand; accN++;
+      const minR = c.pre && t >= 10 ? 24 : MINR;
+
+      // HPA sync
+      if (t % 15 === 0 && t > 0) {
+        const avgUtil = utilAcc / accN, avgDem = demAcc / accN; utilAcc = demAcc = accN = 0;
+        let rec = c.sig === 'rps' ? Math.ceil(avgDem / (POD_RPS * c.tgt))
+                                  : (Math.abs(avgUtil / c.tgt - 1) <= 0.1 ? desired : Math.ceil(ready * avgUtil / c.tgt));
+        if (c.sig === 'rps') rec = Math.max(rec, Math.abs(avgUtil / 0.7 - 1) <= 0.1 ? 0 : Math.ceil(ready * avgUtil / 0.7)); // CPU safety-net trigger
+        rec = Math.min(MAXR, Math.max(minR, rec));
+        recs.push({ t, rec });
+        while (recs.length && recs[0].t < t - 300) recs.shift();
+        if (rec > desired) {
+          const lim = c.pol === 'fast' ? Math.max(desired * 4, desired + 10) : Math.max(desired * 2, desired + 4);
+          desired = Math.min(rec, lim);
+        } else if (rec < desired) {
+          desired = Math.max(Math.max(...recs.map(r => r.rec)), minR);   // stabilization: highest recommendation in window
+        }
+      }
+      if (minR > desired) desired = minR;
+
+      // reconcile pod count
+      while (pods.length < desired) pods.push({ state: 'pending', node: null });
+      if (pods.length > desired) {
+        const order = ['pending', 'starting', 'ready'];
+        pods.sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state));
+        const gone = pods.splice(0, pods.length - desired);
+        gone.forEach(p => { if (p.node) p.node.real--; });
+      }
+
+      // schedule pending pods: free slot → else preempt placeholder
+      for (const p of pods) {
+        if (p.state !== 'pending') continue;
+        const live = nodes.filter(n => n.readyAt <= t);
+        let n = live.find(n => n.real + n.ph < NODE_SLOTS && n.cachedAt >= 0 && n.cachedAt <= t) || live.find(n => n.real + n.ph < NODE_SLOTS);
+        if (!n) { n = live.find(n => n.ph > 0); if (n) { n.ph--; phPending++; } }
+        if (!n) continue;
+        n.real++; p.node = n; p.state = 'starting';
+        let pulled;
+        if (n.cachedAt >= 0 && n.cachedAt <= t) pulled = t + img.cached;
+        else { if (n.cachedAt < 0) n.cachedAt = t + img.full; pulled = Math.max(n.cachedAt, t + img.cached); }
+        p.readyAt = pulled + img.start + 5;
+      }
+      // placeholders re-take free slots
+      for (const n of nodes) while (phPending > 0 && n.readyAt <= t && n.real + n.ph < NODE_SLOTS) { n.ph++; phPending--; }
+      pods.forEach(p => { if (p.state === 'starting' && t >= p.readyAt) p.state = 'ready'; });
+
+      // cluster autoscaler
+      const pendingReal = pods.filter(p => p.state === 'pending').length;
+      const pendingAll = pendingReal + phPending;
+      const provisioning = nodes.filter(n => n.readyAt > t).length;
+      if (pendingAll > 0) {
+        if (caPendingSince === null) caPendingSince = t;
+        if (t - caPendingSince >= CA_DELAY) {
+          const need = Math.ceil(pendingAll / NODE_SLOTS) - provisioning;
+          for (let i = 0; i < need && nodes.length < MAXN; i++) { const r = t + NODE_PROV; addNode(r, -1); nodeMarks.push(r); }
+        }
+      } else caPendingSince = null;
+
+      const readyNow = pods.filter(p => p.state === 'ready').length;
+      out.push({ t, demand, capacity: readyNow * POD_RPS, desired, ready: readyNow, pending: pendingReal, nodes: nodes.filter(n => n.readyAt <= t).length });
+    }
+    // KPIs
+    const spike = out.filter(p => p.t >= 150 && p.t < 420);
+    const over = spike.reduce((a, p) => a + Math.max(0, p.demand - p.capacity), 0), tot = spike.reduce((a, p) => a + p.demand, 0);
+    let caught = null;
+    for (const p of out) if (p.t >= 150 && p.t < 390) { if (p.capacity >= p.demand) { if (caught === null) caught = p.t; } else caught = null; }
+    const podSec = out.reduce((a, p) => a + p.desired, 0);
+    return { out, nodeMarks: nodeMarks.filter(m => m < END), overPct: over / tot, caught, peakPods: Math.max(...out.map(p => p.desired)),
+             nodesAdded: nodeMarks.length, podHours: podSec / 3600, nodesStart: out[0].nodes };
+  }
+
+  const PRESETS = {
+    p1: { sig: 'cpu', tgt: '0.8', lim: 'capped', pol: 'default', img: 'slow', head: '0', pre: false,
+          story: '<b>① Defaults:</b> 80% target with CPU limit = request. HPA only ever sees "100% vs 80%", so each 15 s round asks for just 25% more pods, and it waits for those to become ready before asking again. Then new pods sit Pending for 2+ minutes while nodes provision, and pull a 1.2 GB image on arrival. A large share of the sale\'s traffic is over capacity.' },
+    p2: { sig: 'cpu', tgt: '0.65', lim: 'burst', pol: 'default', img: 'slow', head: '0', pre: false,
+          story: '<b>② 65% target, no CPU limit:</b> more headroom before the spike, and the metric can show the real overload (up to 200%), so HPA asks for far more pods per round. But most of them still wait for <b>new nodes</b>, and then for the image pull. The bottleneck is now infrastructure lag.' },
+    p3: { sig: 'cpu', tgt: '0.65', lim: 'burst', pol: 'fast', img: 'fast', head: '0', pre: false,
+          story: '<b>③ Fast startup + aggressive policy:</b> a 150 MB image and ReadyToRun mean pods are ready in seconds once scheduled. What\'s left is the ~2 minutes of node provisioning: pods are Pending (orange) while the VMs boot.' },
+    p4: { sig: 'cpu', tgt: '0.65', lim: 'burst', pol: 'fast', img: 'fast', head: '14', pre: false,
+          story: '<b>④ Node headroom:</b> two nodes of placeholder pods are preempted instantly, so the first wave of new pods starts at once while the autoscaler adds nodes in the background. Catch-up time drops sharply, for the constant cost of the reserved capacity.' },
+    p5: { sig: 'rps', tgt: '0.65', lim: 'burst', pol: 'fast', img: 'fast', head: '7', pre: true,
+          story: '<b>⑤ KEDA on RPS + pre-scale:</b> the sale is a known event, so a KEDA cron raises minReplicas to 24 well before it starts; nodes and pods are ready and warm. RPS is a leading signal, so anything beyond the forecast is handled faster than with CPU. Near-zero impact. Note the higher pod-hours: that\'s the price of preparing.' }
+  };
+  const W = 740, X = t => 40 + t / END * 650, Y = v => 220 - v / 6000 * 200, YR = v => 220 - v / 40 * 200;
+  function draw(sim, upTo) {
+    const pts = sim.out.filter(p => p.t <= upTo);
+    let g = '<g class="grid">' + [0, 2000, 4000, 6000].map(v => '<line x1="40" x2="690" y1="' + Y(v) + '" y2="' + Y(v) + '"/>').join('') + '</g>';
+    g += [0, 2000, 4000, 6000].map(v => '<text x="2" y="' + (Y(v) + 3) + '">' + (v / 1000) + 'k</text>').join('');
+    g += [0, 10, 20, 30, 40].map(v => '<text x="696" y="' + (YR(v) + 3) + '">' + v + '</text>').join('');
+    g += [0, 60, 120, 180, 240, 300, 360, 420, 480].map(v => '<text x="' + (X(v) - 8) + '" y="236">' + v + 's</text>').join('');
+    g += '<text x="696" y="12">pods</text><text x="2" y="12">req/s</text>';
+    if (pts.length) {
+      g += '<polygon fill="#16a34a" opacity=".22" points="' + X(0) + ',' + Y(0) + ' ' + pts.map(p => X(p.t).toFixed(1) + ',' + Y(Math.min(p.capacity, 6000)).toFixed(1)).join(' ') + ' ' + X(pts[pts.length - 1].t) + ',' + Y(0) + '"/>';
+      // over-capacity shading
+      pts.forEach(p => { if (p.demand > p.capacity) g += '<line x1="' + X(p.t) + '" x2="' + X(p.t) + '" y1="' + Y(p.demand) + '" y2="' + Y(p.capacity) + '" stroke="#dc2626" stroke-opacity=".25" stroke-width="1.4"/>'; });
+      const line = (f, col, yf, dash) => '<polyline fill="none" stroke="' + col + '" stroke-width="2"' + (dash ? ' stroke-dasharray="4 3"' : '') + ' points="' + pts.map(p => X(p.t).toFixed(1) + ',' + yf(f(p)).toFixed(1)).join(' ') + '"/>';
+      g += line(p => p.demand, '#dc2626', Y) + line(p => p.desired, '#326ce5', YR, true) + line(p => p.pending, '#f59e0b', YR);
+    }
+    sim.nodeMarks.filter(m => m <= upTo).forEach(m => g += '<text x="' + (X(m) - 4) + '" y="250" style="fill:#d97706;font-size:11px">▲</text>');
+    $('a-chart').innerHTML = g;
+  }
+  function kpis(sim) {
+    const k = [
+      ['Sale traffic over capacity', (sim.overPct * 100).toFixed(1) + '%', sim.overPct < 0.02 ? 'good' : sim.overPct < 0.15 ? 'meh' : 'bad'],
+      ['Caught up after spike start', sim.caught === null ? 'never' : '+' + (sim.caught - 150) + ' s', sim.caught === null ? 'bad' : sim.caught - 150 <= 30 ? 'good' : sim.caught - 150 <= 120 ? 'meh' : 'bad'],
+      ['Peak replicas', sim.peakPods, ''],
+      ['Nodes added', sim.nodesAdded + ' (start ' + sim.nodesStart + ')', ''],
+      ['Cost (pod-hours)', sim.podHours.toFixed(1), '']
+    ];
+    $('a-kpis').innerHTML = k.map(([l, v, c]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+  }
+  const cfg = () => ({ sig: $('a-sig').value, tgt: +$('a-tgt').value, lim: $('a-lim').value, pol: $('a-pol').value, img: $('a-img').value, head: +$('a-head').value, pre: $('a-pre').checked });
+  let anim = null;
+  function run(animate) {
+    clearInterval(anim);
+    const sim = simulate(cfg());
+    if (!animate) { draw(sim, END); kpis(sim); return; }
+    $('a-kpis').innerHTML = ''; let t = 0;
+    anim = setInterval(() => { t += 8; draw(sim, t); if (t >= END) { clearInterval(anim); kpis(sim); } }, 40);
+  }
+  const mark = p => document.querySelectorAll('#a-presets button').forEach(b => b.classList.toggle('on', b.dataset.p === p));
+  function preset(p) {
+    const v = PRESETS[p];
+    $('a-sig').value = v.sig; $('a-tgt').value = v.tgt; $('a-lim').value = v.lim; $('a-pol').value = v.pol; $('a-img').value = v.img; $('a-head').value = v.head; $('a-pre').checked = v.pre;
+    $('a-story').innerHTML = v.story; mark(p);
+  }
+  document.querySelectorAll('#a-presets button').forEach(b => b.onclick = () => { preset(b.dataset.p); run(true); });
+  ['a-sig', 'a-tgt', 'a-lim', 'a-pol', 'a-img', 'a-head', 'a-pre'].forEach(id => $(id).onchange = () => { mark(null); $('a-story').innerHTML = 'Custom combination: compare the summary numbers with the presets.'; run(false); });
+  $('a-run').onclick = () => run(true);
+  preset('p1'); run(false);
+
+  /* ================= debugging terminal ================= */
+  Deep.terminal($('t-out'), $('t-play'), [
+    ['note', '# 09:01 Flash sale started. p99 4.8 s, 5xx 7%. "Isn\'t autoscaling on?"'],
+    ['cmd', '$ kubectl get hpa orders-api -n shop'],
+    ['out', 'NAME         REFERENCE               TARGETS          MINPODS   MAXPODS   REPLICAS   AGE\norders-api   Deployment/orders-api   cpu: <hot>100%/80%</hot>   4         40        <hot>9</hot>          41d'],
+    ['note', '# 100%, exactly? Suspicious. The metric looks capped.'],
+    ['cmd', '$ kubectl get deploy orders-api -n shop -o jsonpath="{.spec.template.spec.containers[0].resources}"'],
+    ['out', '{"limits":{"cpu":"1","memory":"1Gi"},"requests":{"cpu":"1","memory":"1Gi"}}'],
+    ['note', '# limit = request: usage can\'t exceed 100%, so HPA only adds ~25% per round'],
+    ['cmd', '$ kubectl describe hpa orders-api -n shop | tail -6'],
+    ['out', 'Conditions:\n  AbleToScale     True   SucceededRescale   the HPA controller was able to update the target scale to 12\n  ScalingActive   True   ValidMetricFound\n  ScalingLimited  False  DesiredWithinRange\nEvents:\n  Normal  SuccessfulRescale  15s  New size: 12; reason: cpu resource utilization above target'],
+    ['cmd', '$ kubectl get pods -n shop -l app=orders-api --field-selector=status.phase=Pending'],
+    ['out', 'NAME                          READY   STATUS    RESTARTS   AGE\norders-api-6d9f7c8b5-4xkzp    0/1     <hot>Pending</hot>   0          95s\norders-api-6d9f7c8b5-9hq2m    0/1     <hot>Pending</hot>   0          95s\norders-api-6d9f7c8b5-tw7rd    0/1     <hot>Pending</hot>   0          95s'],
+    ['cmd', '$ kubectl get events -n shop --field-selector reason=TriggeredScaleUp,involvedObject.name=orders-api-6d9f7c8b5-4xkzp'],
+    ['out', 'Normal  TriggeredScaleUp  pod/orders-api-6d9f7c8b5-4xkzp  pod triggered scale-up: [{aks-user01-vmss 6->8 (max: 12)}]'],
+    ['note', '# Nodes are coming (~2–3 min). Then each new node pulls the image:'],
+    ['cmd', '$ kubectl get events -n shop --field-selector reason=Pulled | tail -2'],
+    ['out', 'Normal  Pulled  pod/orders-api-6d9f7c8b5-4xkzp  Successfully pulled image "acrshop.azurecr.io/orders-api:4.12.0" in <hot>58.3s</hot> (image size: 1.21GB)'],
+    ['note', '# Mitigate now: bump minReplicas to absorb the rest of the sale'],
+    ['cmd', '$ kubectl patch hpa orders-api -n shop -p "{\\"spec\\":{\\"minReplicas\\":24}}"'],
+    ['out', '<ok>horizontalpodautoscaler.autoscaling/orders-api patched</ok>'],
+    ['note', '# Follow-ups: remove the CPU limit, KEDA on RPS + cron pre-scale, overprovisioning pods, chiseled image + ReadyToRun (1.2 GB → 140 MB)']
+  ]);
+
+  window.__asSim = { simulate, PRESETS };
+})();
+</script>
+</body>
+</html>

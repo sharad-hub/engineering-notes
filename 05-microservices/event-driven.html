@@ -1,0 +1,553 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Async &amp; Event-Driven</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #ea580c; --c-soft: #ffedd5; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #431407; } }
+  .ctl { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 16px; margin: 10px 0; font-size: .88rem; }
+  .ctl label { display: flex; flex-direction: column; gap: 3px; }
+  .ctl label.chk { flex-direction: row; align-items: center; gap: 6px; }
+  .ctl input[type=range] { accent-color: var(--c); }
+  .chart { background: var(--bg); border: 1px solid var(--border); border-radius: 12px; padding: 6px; }
+  .chart svg { display: block; width: 100%; height: auto; }
+  .chart .grid line { stroke: var(--border); }
+  .chart text { fill: var(--muted); font-size: 10px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: .82rem; margin: 6px 4px 0; }
+  .legend i { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+  .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .ev { font: 12.5px/1.5 Consolas, monospace; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#ea580c">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Microservices topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>📨 Async &amp; event-driven architecture</h1>
+    <p>Part 7 of the Scaling &amp; Production series. Commands vs events, queues vs topics vs streams, load leveling and competing consumers, back-pressure, ordering, poison messages and DLQs, event design and schema evolution, event sourcing, and observing systems that never answer synchronously</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. Why (and why not)</a>
+    <a href="#kinds">2. Commands, events &amp; events</a>
+    <a href="#brokers">3. Queue vs topic vs stream</a>
+    <a href="#sim">4. Consumer simulator ▶</a>
+    <a href="#consumers">5. Competing consumers in .NET</a>
+    <a href="#pressure">6. Back-pressure &amp; flow control</a>
+    <a href="#ordering">7. Ordering</a>
+    <a href="#poison">8. Poison messages &amp; DLQ</a>
+    <a href="#design">9. Event design &amp; evolution</a>
+    <a href="#es">10. Event sourcing</a>
+    <a href="#obs">11. Observing async systems</a>
+    <a href="#incidents">12. Real-world incidents</a>
+    <a href="#qa">13. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. Why event-driven, and what it costs</h2>
+    <div class="two">
+      <div class="callout ok" style="margin:0"><b>You gain</b>
+        <ul style="margin:.4em 0 0">
+          <li><b>Temporal decoupling</b>: the consumer can be down; messages wait</li>
+          <li><b>Load leveling</b>: spikes buffer in the queue; consumers are sized for the average</li>
+          <li><b>Independent scaling</b>: add consumers (competing consumers) or new subscribers without touching the producer</li>
+          <li><b>Extensibility</b>: new features subscribe to existing events</li>
+          <li><b>Resilience</b>: retries and DLQs are built into the broker</li>
+        </ul></div>
+      <div class="callout warn" style="margin:0"><b>You pay</b>
+        <ul style="margin:.4em 0 0">
+          <li><b>Eventual consistency</b>: UX for "processing", read models that lag</li>
+          <li><b>At-least-once delivery</b>: duplicates, so idempotent consumers are mandatory</li>
+          <li><b>Ordering</b> is not free (section 7)</li>
+          <li><b>Debuggability</b>: the flow is spread over time and services; tracing is essential</li>
+          <li><b>Hidden coupling</b>: event schemas are contracts too</li>
+          <li><b>Operations</b>: lag, DLQs, poison messages, replay tooling</li>
+        </ul></div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="kinds">
+    <h2>2. Commands, events, and the three kinds of event</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Command</th><th>Event</th></tr>
+      <tr><td>Meaning</td><td>"Please do X" (intent)</td><td>"X happened" (fact, past tense)</td></tr>
+      <tr><td>Name</td><td><code>ChargePayment</code>, <code>SendInvoice</code></td><td><code>OrderPlaced</code>, <code>PaymentFailed</code></td></tr>
+      <tr><td>Receivers</td><td>Exactly one logical handler (queue)</td><td>Zero to many subscribers (topic)</td></tr>
+      <tr><td>Can be rejected?</td><td>Yes: validation, business rules</td><td>No, it already happened. Subscribers react</td></tr>
+      <tr><td>Coupling</td><td>The sender knows who does the work</td><td>The publisher doesn't know who listens</td></tr>
+    </table></div>
+    <div class="tablewrap"><table>
+      <tr><th>Event style</th><th>Payload</th><th>Pros</th><th>Cons</th></tr>
+      <tr><td><b>Event notification</b> (thin)</td><td><code>{ orderId: 42 }</code></td><td>Small, no data leaks, the schema rarely changes</td><td>Consumers call back for data, which brings back sync coupling and load on the publisher</td></tr>
+      <tr><td><b>Event-carried state transfer</b> (fat)</td><td>The order with lines, totals and customer tier</td><td>Consumers are autonomous (local read models); no callbacks</td><td>Bigger, more schema to evolve, possible stale or sensitive data</td></tr>
+      <tr><td><b>Event sourcing</b></td><td>Every state change, stored as the source of truth</td><td>Full audit, rebuild any view, temporal queries</td><td>Complexity (section 10)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="brokers">
+    <h2>3. Queue vs topic vs stream (Azure options)</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Service</th><th>Model</th><th>Strengths</th><th>Use for</th></tr>
+      <tr><td><b>Storage Queues</b></td><td>Simple queue</td><td>Cheap, huge backlog (≤ 500 TB), simple</td><td>Basic background work; no ordering, sessions or topics needed</td></tr>
+      <tr><td><b>Service Bus queue / topic</b></td><td>Enterprise broker: queue or pub/sub with subscriptions and filters</td><td>Peek-lock, DLQ, sessions (FIFO per key), duplicate detection, scheduled messages, transactions</td><td>Business commands and events: orders, payments, workflows. See the <a href="../04-azure-cloud/servicebus-deep-dive.html">Service Bus deep dive</a></td></tr>
+      <tr><td><b>Event Grid</b></td><td>Push-based event routing (HTTP/webhooks, MQTT)</td><td>Reactive, serverless-friendly, Azure resource events, filtering</td><td>"Blob created" triggers, system events, lightweight notifications</td></tr>
+      <tr><td><b>Event Hubs</b> (Kafka API)</td><td>Partitioned append-only <b>log</b>; consumers track offsets</td><td>Millions of events/s, replay, retention, capture to a lake</td><td>Telemetry, clickstreams, CDC, streaming analytics. See the <a href="../04-azure-cloud/eventhub-consumer.html">Event Hubs consumer page</a></td></tr>
+    </table></div>
+    <div class="callout"><b>Queue vs log, the key difference:</b> a queue <b>deletes</b> a message once it's processed, and competing consumers share the work dynamically. A log <b>keeps</b> events; each consumer group reads at its own offset, parallelism equals the <b>partition count</b>, and you can replay. That's why Event Hubs consumers can't scale past the partitions, and why one slow event blocks its partition.</div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="sim">
+    <h2>4. Consumer simulator ▶</h2>
+    <p class="lead">A producer publishes order events to a Service Bus queue: 200 msg/s, with a burst of <b>1,500 msg/s from 20 s to 50 s</b>. Each consumer pod handles 8 messages concurrently, and the downstream database can absorb at most <b>2,000 msg/s</b> in total. Watch the queue depth, the age of the oldest message, and the DLQ.</p>
+    <div class="tabs" id="c-presets">
+      <button class="on" data-p="p1">① Load leveling</button>
+      <button data-p="p2">② + KEDA autoscale</button>
+      <button data-p="p3">③ Poison, no DLQ</button>
+      <button data-p="p4">④ Poison → DLQ after 10</button>
+      <button data-p="p5">⑤ Ordered sessions, hot key</button>
+    </div>
+    <div class="ctl">
+      <label>Consumer pods (min): <span><input type="range" id="c-n" min="1" max="30" value="6"> <b id="c-nv"></b></span></label>
+      <label>Processing time per message: <span><input type="range" id="c-ms" min="10" max="200" step="10" value="50"> <b id="c-msv"></b></span></label>
+      <label>Poison messages: <select id="c-poison"><option value="0">none</option><option value="0.005">0.5%</option><option value="0.01">1%</option></select></label>
+      <label>Max delivery count: <select id="c-mdc"><option value="10">10 → dead-letter</option><option value="1e9">∞ (DLQ never used)</option></select></label>
+      <label>Ordering: <select id="c-ord"><option value="none">None (competing consumers)</option><option value="sessions">Sessions per customer (FIFO per key)</option><option value="sessions-order">Sessions per order id (finer key)</option></select></label>
+      <label class="chk"><input type="checkbox" id="c-auto"> KEDA autoscale (100 msgs per pod, max 30)</label>
+    </div>
+    <div class="row"><button class="btn" id="c-run">▶ Run 180 s</button></div>
+    <div class="chart">
+      <svg id="c-chart" viewBox="0 0 740 250" role="img" aria-label="Queue depth, oldest message age, consumer count and dead-lettered messages over time"></svg>
+      <div class="legend">
+        <span><i style="background:#ea580c;height:8px;opacity:.4"></i>Queue depth (messages)</span>
+        <span><i style="background:#dc2626"></i>Oldest message age (s, right axis)</span>
+        <span><i style="background:#2563eb"></i>Consumer pods (×100 on left axis)</span>
+        <span><i style="background:#7c3aed"></i>Dead-lettered (cumulative ×10)</span>
+        <span><i style="background:#94a3b8;height:8px;opacity:.3"></i>Burst</span>
+      </div>
+    </div>
+    <div class="kpis" id="c-kpis"></div>
+    <div class="callout info" id="c-story"></div>
+    <p style="color:var(--muted);font-size:.82rem">Model: 100 ms ticks. Each pod gives 8 concurrent slots; total processing is capped at 2,000 msg/s by the database. A poison message fails every attempt and is redelivered immediately, holding a slot until it's dead-lettered. With sessions, each key is processed by one slot at a time, in order, and a poison message at the head of a session blocks that key. Keys follow a Zipf distribution over 50 customers. KEDA: 15 s polling, 20 s pod start.</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="consumers">
+    <h2>5. Competing consumers in .NET (Service Bus)</h2>
+<pre class="hl">var processor = client.CreateProcessor("orders", new ServiceBusProcessorOptions
+{
+    MaxConcurrentCalls = 8,                 // per pod: tune against downstream capacity, not CPU alone
+    PrefetchCount = 16,                     // ≈ 2 × concurrency; too high → lock expiry + uneven distribution
+    AutoCompleteMessages = false,           // complete only after success
+    MaxAutoLockRenewalDuration = TimeSpan.FromMinutes(5)
+});
+
+processor.ProcessMessageAsync += async args =&gt;
+{
+    var msg = args.Message;
+    try
+    {
+        var evt = msg.Body.ToObjectFromJson&lt;OrderPlaced&gt;();
+        await handler.HandleAsync(evt, msg.MessageId, args.CancellationToken);   // idempotent (inbox)
+        await args.CompleteMessageAsync(msg);
+    }
+    catch (Exception ex) when (IsPermanent(ex))                                // bad data: retrying won't help
+    {
+        await args.DeadLetterMessageAsync(msg, "PermanentFailure", ex.Message);
+    }
+    // transient exceptions: let it throw → abandoned → redelivered (DeliveryCount++) → DLQ at MaxDeliveryCount
+};
+processor.ProcessErrorAsync += args =&gt; { logger.LogError(args.Exception, "SB error {Source}", args.ErrorSource); return Task.CompletedTask; };
+await processor.StartProcessingAsync();
+
+// Ordered per key: a session processor (one session = one key, processed sequentially)
+var sessions = client.CreateSessionProcessor("orders-ordered", new ServiceBusSessionProcessorOptions
+{
+    MaxConcurrentSessions = 8,             // parallelism = number of ACTIVE KEYS (up to this many per pod)
+    MaxConcurrentCallsPerSession = 1,      // keeps order within a session
+    SessionIdleTimeout = TimeSpan.FromSeconds(5)
+});
+// Producer side: new ServiceBusMessage(body) { SessionId = order.OrderId.ToString() }</pre>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="pressure">
+    <h2>6. Back-pressure &amp; flow control</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>The queue <i>is</i> the back-pressure buffer.</b> Its depth and the <b>age of the oldest message</b> are your key signals, more than CPU.</li>
+          <li><b>More consumers ≠ more throughput</b> once the downstream (DB, API) saturates. Cap total concurrency = pods × MaxConcurrentCalls against what the DB can absorb, or you'll move the outage (part 1).</li>
+          <li><b>Producer throttling:</b> brokers push back when full (Service Bus <code>ServerBusy</code> / quota exceeded; Event Hubs throughput-unit throttling). Producers must retry with backoff, or buffer and shed.</li>
+          <li><b>Bound everything in-process</b>: <code>Channel.CreateBounded</code>, a limited prefetch, a limited batch size.</li>
+          <li><b>TTL / expiry:</b> some messages lose value with age (a "price changed" event from an hour ago). Set a message TTL and let expired ones go to the DLQ, rather than processing stale work.</li>
+          <li><b>Prioritize</b> with separate queues (payments vs newsletters), each with its own consumers and scaling.</li>
+        </ul>
+      </div>
+<pre class="hl">// Consumer-side protection of the downstream DB across all handlers in a pod
+private static readonly SemaphoreSlim DbGate = new(initialCount: 4);   // ≤ 4 concurrent DB writes per pod
+
+async Task HandleAsync(OrderPlaced e, CancellationToken ct)
+{
+    await DbGate.WaitAsync(ct);
+    try { await repo.UpsertAsync(e, ct); }
+    finally { DbGate.Release(); }
+}
+
+// Producer-side: survive broker throttling
+var sender = client.CreateSender("orders");
+await resilience.ExecuteAsync(async ct =&gt;           // Polly: retry ServiceBusException(ServiceBusy) with backoff + jitter
+    await sender.SendMessageAsync(message, ct), ct);</pre>
+    </div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="ordering">
+    <h2>7. Ordering: usually per entity, never global</h2>
+    <div class="two">
+      <div>
+        <p>Why messages arrive out of order: competing consumers process in parallel; a retried message comes back <i>after</i> its successors; producers on several pods publish concurrently; partitions or sessions are independent.</p>
+        <div class="tablewrap"><table>
+          <tr><th>Technique</th><th>Trade-off</th></tr>
+          <tr><td><b>Design for no ordering</b>: idempotent and commutative handlers, state machines that ignore impossible transitions</td><td>Best scalability; needs careful domain design</td></tr>
+          <tr><td><b>Version checks</b>: apply only if <code>event.Version &gt; current.Version</code> (see the <a href="data-tier-scaling.html#cqrs">projection example</a>)</td><td>Handles reordering and duplicates; drops older events (fine for state, not for deltas)</td></tr>
+          <tr><td><b>Sessions / partition key per entity</b> (orderId)</td><td>FIFO per key; parallelism is limited by the number of active keys; one slow or poison message blocks its key</td></tr>
+          <tr><td><b>Single consumer</b> (global order)</td><td>No scaling at all; rarely truly required</td></tr>
+        </table></div>
+      </div>
+      <div class="callout warn" style="margin:0"><b>Choose the ordering key carefully</b>
+        <p style="margin:.4em 0">The <b>coarser</b> the key (customer, tenant), the more traffic shares one sequential lane, and the more a single hot key becomes your throughput ceiling, no matter how many consumers you add. Try preset ⑤ in the simulator, then switch to <i>Sessions per order id</i>.</p>
+        <p style="margin:0">Order matters for the <b>same entity's</b> events (Created → Paid → Shipped), almost never across different entities. Use the finest key that preserves the invariant.</p></div>
+    </div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="poison">
+    <h2>8. Poison messages &amp; dead-letter queues</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li>A <b>poison message</b> fails every time: bad data, a schema mismatch, a missing referenced entity, a bug. Retrying it forever burns consumer capacity and, with sessions, <b>blocks the key</b>.</li>
+          <li><b>Classify errors:</b> transient (timeout, 503) → let the broker retry; permanent (validation, deserialization) → dead-letter <b>immediately</b> with a reason.</li>
+          <li><b>MaxDeliveryCount</b> (Service Bus default 10) is the safety net for unclassified errors.</li>
+          <li>For transient errors that need a longer wait: re-schedule with a delay (a scheduled message or a deferred retry), rather than hammering the broker with immediate redelivery.</li>
+          <li><b>The DLQ is not a trash can</b>: alert on DLQ count above 0 per queue, build a <b>replay tool</b> (inspect → fix → resubmit), record the reason, and set an owner and an SLA.</li>
+          <li>Event Hubs has no DLQ: catch the error, write the failed event to a "parking" store (Blob or a queue), checkpoint, and move on.</li>
+        </ul>
+      </div>
+<pre class="sh">$ # Peek dead-lettered messages with their reason (Service Bus Explorer in the portal is equivalent)
+$ az servicebus queue show -g rg-shop --namespace-name sb-shop -n orders --query "countDetails"
+{
+  "activeMessageCount": 42,
+  "deadLetterMessageCount": 317,
+  "scheduledMessageCount": 0
+}
+# 317 dead-lettered → alert should have fired at 1
+# Typical properties on a DLQ message:
+#   DeadLetterReason            = MaxDeliveryCountExceeded | PermanentFailure | TTLExpiredException
+#   DeadLetterErrorDescription  = "Customer 991 not found"
+#   DeliveryCount               = 10</pre>
+    </div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="design">
+    <h2>9. Event design &amp; schema evolution</h2>
+    <div class="two">
+<pre class="ev">{
+  "specversion": "1.0",                       // CloudEvents envelope
+  "type": "shop.orders.order-placed.v1",
+  "source": "/services/orders",
+  "id": "8d1f2c0e-…",                          // unique: used for dedupe (inbox)
+  "time": "2026-12-08T09:14:03.120Z",          // when it HAPPENED
+  "subject": "orders/1042",
+  "datacontenttype": "application/json",
+  "traceparent": "00-4bf92f…-00f067aa…-01",   // W3C trace context
+  "correlationid": "1042",                     // saga / business flow id
+  "data": {
+    "orderId": 1042,
+    "customerId": 991,
+    "version": 1,                              // aggregate version → ordering checks
+    "total": { "amount": 120.00, "currency": "GBP" },
+    "lines": [ { "sku": "TSHIRT-M", "qty": 2, "unitPrice": 60.00 } ]
+  }
+}</pre>
+      <ul>
+        <li><b>Name events in the past tense, in business language</b>: <code>OrderPlaced</code>, not <code>OrderTableUpdated</code>.</li>
+        <li>Always include: a unique id, the occurrence time, an entity id plus version, and correlation and causation ids.</li>
+        <li><b>Evolve additively</b>: new optional fields; never repurpose or remove a field; consumers are tolerant readers.</li>
+        <li>For breaking changes, publish <code>.v2</code> alongside <code>.v1</code> until consumers migrate.</li>
+        <li>Streams: use a <b>schema registry</b> (Avro or Protobuf) with compatibility rules enforced at publish time.</li>
+        <li>Don't put secrets or unnecessary PII in fat events; they're copied to every subscriber and retained.</li>
+        <li>Publish through the <a href="saga-outbox.html#outbox">transactional outbox</a>, so the event is published if and only if the state change committed.</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="es">
+    <h2>10. Event sourcing (in brief)</h2>
+    <div class="two">
+      <div>
+        <p>Instead of storing current state, store the <b>sequence of events</b> (<code>OrderPlaced</code>, <code>ItemAdded</code>, <code>OrderPaid</code>); current state = a fold over the events. Read models are projections.</p>
+        <ul>
+          <li><b>Good for:</b> domains needing a full audit or history (finance, ledgers), temporal queries ("what did we know at 10:00?"), and multiple evolving read models.</li>
+          <li><b>Costs:</b> event versioning forever (events are immutable), <b>snapshots</b> for long streams, eventual consistency of projections, GDPR deletion (crypto-shredding), and a steep learning curve.</li>
+          <li><b>Not required</b> for CQRS or event-driven integration. Most systems should publish integration events from a normal database via the outbox.</li>
+          <li>Tooling: Marten (PostgreSQL), EventStoreDB, or Cosmos DB with the change feed as the event store.</li>
+        </ul>
+      </div>
+<pre class="hl">public sealed record OrderState(Guid Id, string Status, decimal Total, int Version)
+{
+    public static OrderState Empty(Guid id) =&gt; new(id, "None", 0m, 0);
+
+    public OrderState Apply(object e) =&gt; e switch
+    {
+        OrderPlaced p =&gt; this with { Status = "Placed", Total = p.Total, Version = Version + 1 },
+        OrderPaid      =&gt; this with { Status = "Paid", Version = Version + 1 },
+        OrderShipped   =&gt; this with { Status = "Shipped", Version = Version + 1 },
+        _              =&gt; this
+    };
+}
+
+// Load = replay (from the last snapshot); append with an expected version (optimistic concurrency)
+var events = await store.ReadStreamAsync($"order-{id}", fromVersion: snapshot.Version + 1, ct);
+var state = events.Aggregate(snapshot.State, (s, e) =&gt; s.Apply(e));
+await store.AppendAsync($"order-{id}", expectedVersion: state.Version, new OrderShipped(id, DateTime.UtcNow), ct);</pre>
+    </div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="obs">
+    <h2>11. Observing async systems</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Signal</th><th>Why</th><th>Alert when</th></tr>
+      <tr><td><b>Age of the oldest message</b> / consumer lag</td><td>The user-facing delay. Depth alone is misleading (10k messages may be 2 s of work)</td><td>&gt; your freshness SLO (e.g. 60 s)</td></tr>
+      <tr><td>Queue depth trend</td><td>Arrival rate &gt; processing rate → backlog growing</td><td>Growing for N minutes</td></tr>
+      <tr><td>DLQ count</td><td>Every message there is a business transaction that didn't happen</td><td>&gt; 0 (per queue, with an owner)</td></tr>
+      <tr><td>End-to-end latency</td><td>Processed time − <code>EnqueuedTime</code> (or event <code>time</code>)</td><td>p95 above the SLO</td></tr>
+      <tr><td>Handler failures and retries</td><td>Rising delivery counts signal a dependency problem</td><td>Retry rate spike</td></tr>
+      <tr><td>Throttling (ServerBusy, 429)</td><td>Broker capacity limits</td><td>Any sustained throttling</td></tr>
+    </table></div>
+    <div class="callout info"><b>Tracing across the broker:</b> the Azure SDKs propagate W3C <code>traceparent</code> in message properties (<code>Diagnostic-Id</code>), so OpenTelemetry links the producer span to the consumer span and you see the whole flow in one trace. Put the business correlation id (order id or saga id) on every log line. Covered further in part 8.</div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="incidents">
+    <h2>12. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>All consumers busy, throughput near zero, queue growing</td><td>A batch of malformed messages retried forever (MaxDeliveryCount set to int.MaxValue "so nothing is lost")</td><td>Dead-letter permanent errors immediately; a sane MaxDeliveryCount; DLQ alerts and a replay tool</td></tr>
+      <tr><td>One big customer's orders delayed 40 minutes, everyone else fine</td><td>Sessions keyed by customerId; that customer's traffic exceeded one session's sequential throughput</td><td>Session key = orderId (ordering is only needed per order)</td></tr>
+      <tr><td>Scaled consumers 4 → 40; DB deadlocks and throughput fell</td><td>Downstream saturation; more concurrent writers increased lock contention</td><td>Cap total concurrency; batch writes; KEDA maxReplicas from the DB limits</td></tr>
+      <tr><td>Messages processed twice after deploys</td><td>Lock lost during shutdown → redelivered; handler not idempotent</td><td>Inbox/idempotency; graceful shutdown stops receiving first</td></tr>
+      <tr><td>"Paid" shown before "Placed" in the order history</td><td>Competing consumers reordered events; the projection overwrote newer state</td><td>Version checks in projections, or sessions per orderId</td></tr>
+      <tr><td>DLQ grew to 50k over 3 weeks, unnoticed</td><td>No alert on dead-letter count; messages expired with TTL</td><td>Alert on DLQ &gt; 0; triage runbook; review TTLs</td></tr>
+      <tr><td>Uneven load: one pod busy, the others idle</td><td>PrefetchCount 500: the first pod grabbed most messages, and locks expired while they waited</td><td>Prefetch ≈ 1–2× concurrency</td></tr>
+      <tr><td>Consumers call back to Orders for each event; Orders overloaded</td><td>Thin events plus 6 subscribers all calling back on every event</td><td>Event-carried state transfer (fat events) for the fields consumers need</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="qa">
+    <h2>13. Interview Q&amp;A</h2>
+    <p class="lead">Try answering each one first, then open it to compare.</p>
+    <details><summary>Command vs event: what's the difference and why does it matter?</summary>A command is a request for one specific handler to do something, and it can be rejected. An event is an immutable fact that something happened, broadcast to any number of subscribers that react but can't reject it. Commands couple the sender to the receiver's capability; events invert the dependency, so the publisher doesn't know its consumers. Use queues for commands and topics for events, and name them accordingly (imperative vs past tense).</details>
+    <details><summary>Queue vs log (Service Bus vs Event Hubs)?</summary>A queue hands each message to one consumer and deletes it on completion; competing consumers share the load dynamically, with per-message locks, retries and a DLQ. A log appends events and retains them; each consumer group tracks its own offset per partition, parallelism equals the partition count, and you can replay. Use Service Bus for business messaging and Event Hubs for high-volume streams and replay.</details>
+    <details><summary>How do you guarantee ordering?</summary>Ideally you design so you don't need it: idempotent, commutative handlers and version checks. When order matters per entity, route all of that entity's messages through one sequential lane (a Service Bus session or an Event Hubs partition key) and choose the finest key that preserves the invariant. Global ordering means one consumer, which doesn't scale. Remember that retries and poison messages interact with ordering: a stuck message blocks its lane.</details>
+    <details><summary>How do you handle poison messages?</summary>Distinguish permanent from transient errors. Dead-letter permanent ones immediately with a reason; let transient ones retry (with a delay via scheduling for longer waits) up to MaxDeliveryCount, then dead-letter them. Alert on DLQ depth, keep a runbook and a replay tool to fix and resubmit, and make handlers idempotent so replays are safe. For Event Hubs, park the failed event elsewhere and checkpoint past it.</details>
+    <details><summary>Your queue backlog keeps growing. What do you check?</summary>The arrival rate vs the processing rate. Are consumers healthy and scaled (KEDA status, maxReplicas)? Are handlers slower than usual (a dependency's latency)? Are poison messages eating capacity (delivery counts, DLQ)? Is a hot session or partition lagging while others are idle? Is the downstream saturated (then more consumers won't help)? Are there lock losses from long processing or prefetch? Then scale, fix the dependency, dead-letter poison messages, or re-key.</details>
+    <details><summary>Exactly-once processing: is it possible?</summary>Not end to end across a broker and your database in general. Brokers give at-least-once delivery. You get exactly-once <i>effects</i> by making the consumer idempotent (an inbox table or natural idempotency, in the same transaction as the state change) and publishing reliably (outbox). Some platforms offer exactly-once within their own boundary (Kafka transactions), but side effects outside it still need idempotency.</details>
+    <details><summary>Thin vs fat events?</summary>Thin events carry identifiers only: small and stable, but consumers must call back for data, reintroducing sync coupling and load. Fat events (event-carried state transfer) include the data consumers need, so they can be autonomous and build local read models, at the cost of bigger payloads, more schema evolution and possible data exposure. A common compromise: include the fields that most consumers need, plus a version.</details>
+    <details><summary>When would you use event sourcing?</summary>When the history itself is valuable: audit and regulatory requirements, financial ledgers, the need to rebuild or add read models from the full history, or temporal questions. Not as a default: it adds event versioning, snapshots, projection lag and complex GDPR handling. Most systems are better served by a state-based database plus outbox-published integration events.</details>
+  </section>
+  </div>
+</div>
+</main>
+<footer>Interview Prep · Microservices · Scaling series part 7: Async &amp; event-driven</footer>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= consumer simulator ================= */
+  const DT = 0.1, END = 180, CONC = 8, DB_CAP = 2000, KEYS = 50, MAXPODS = 30;
+  const rateAt = t => t >= 20 && t < 50 ? 1500 : 200;
+
+  function simulate(c) {
+    let seed = 777; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const zc = []; let H = 0; for (let i = 1; i <= KEYS; i++) { H += 1 / Math.pow(i, 1.1); zc.push(H); }
+    const zipf = () => { const r = rnd() * H; let i = zc.findIndex(v => v >= r); return i < 0 ? KEYS - 1 : i; };
+    const sessions = c.ord !== 'none';
+    // per-lane queues: lane = key (sessions by customer), unique per order (sessions by order id → effectively unordered lanes), or one global lane
+    const lanes = new Map();                       // laneId → [{t, n, poison, attempts}]
+    const lane = id => { if (!lanes.has(id)) lanes.set(id, []); return lanes.get(id); };
+    let poisonAcc = 0, orderSeq = 0, dlq = 0, processed = 0, arrived = 0;
+    let pods = c.n; const podsStarting = [];        // ready times
+    const sec = []; for (let s = 0; s < END; s++) sec.push({ depth: 0, age: 0, pods: 0, dlq: 0, proc: 0, arr: 0 });
+    const perSlot = DT * 1000 / c.ms;                // messages one slot can process per tick
+
+    for (let i = 0; i < END / DT; i++) {
+      const t = +(i * DT).toFixed(2), s = sec[Math.floor(t)];
+      // arrivals
+      const n = rateAt(t) * DT; arrived += n; s.arr += n;
+      poisonAcc += n * c.poison;
+      if (c.ord === 'sessions') {
+        // spread n messages over customer keys (fractional chunks per tick → sample 20 keys)
+        const per = n / 20; for (let k = 0; k < 20; k++) lane('c' + zipf()).push({ t, n: per });
+      } else if (c.ord === 'sessions-order') {
+        // each order is its own session: many short lanes → treat as unordered lanes of 1–3 msgs; model as 40 rotating lanes
+        const per = n / 20; for (let k = 0; k < 20; k++) lane('o' + (orderSeq++ % 400)).push({ t, n: per });
+      } else lane('all').push({ t, n });
+      while (poisonAcc >= 1) {
+        poisonAcc -= 1;
+        const id = c.ord === 'sessions' ? 'c' + zipf() : c.ord === 'sessions-order' ? 'o' + (orderSeq++ % 400) : 'all';
+        lane(id).push({ t, n: 1, poison: true, attempts: 0 });
+      }
+      // autoscale
+      podsStarting.forEach((r, j) => { if (r !== null && t >= r) { pods++; podsStarting[j] = null; } });
+      if (c.auto && i % 150 === 0 && i > 0) {
+        let depth = 0; lanes.forEach(q => q.forEach(m => depth += m.n));
+        const want = Math.min(MAXPODS, Math.max(c.n, Math.ceil(depth / 100)));
+        const pend = podsStarting.filter(r => r !== null).length;
+        if (want > pods + pend) for (let k = pods + pend; k < want; k++) podsStarting.push(t + 20);
+        else if (want < pods) pods = Math.max(c.n, want);
+      }
+      // processing
+      const slots = pods * CONC;
+      let dbLeft = DB_CAP * DT;
+      if (!sessions) {
+        const q = lane('all');
+        // poison messages each hold one slot while being retried
+        const poisonItems = q.filter(m => m.poison);
+        const held = Math.min(poisonItems.length, slots);
+        for (let k = 0; k < held; k++) {
+          const m = poisonItems[k]; m.attempts += perSlot; dbLeft -= perSlot;
+          if (m.attempts >= c.mdc) { m.dead = true; dlq++; }
+        }
+        let cap = Math.min((slots - held) * perSlot, Math.max(0, dbLeft));
+        for (let k = 0; k < q.length && cap > 1e-9; k++) {
+          const m = q[k]; if (m.poison || m.n <= 0) continue;
+          const take = Math.min(m.n, cap); m.n -= take; cap -= take; processed += take; s.proc += take;
+        }
+        lanes.set('all', q.filter(m => !m.dead && (m.poison || m.n > 1e-9)));
+      } else {
+        // each lane with work gets at most one slot (sequential); oldest heads first
+        const active = [...lanes.entries()].filter(([, q]) => q.length).sort((a, b) => a[1][0].t - b[1][0].t);
+        let used = 0;
+        for (const [id, q] of active) {
+          if (used >= slots || dbLeft <= 1e-9) break;
+          used++;
+          let cap = Math.min(perSlot, dbLeft);
+          while (q.length && cap > 1e-9) {
+            const m = q[0];
+            if (m.poison) {                       // head-of-line blocking
+              m.attempts += cap; dbLeft -= cap; cap = 0;
+              if (m.attempts >= c.mdc) { q.shift(); dlq++; }
+              break;
+            }
+            const take = Math.min(m.n, cap); m.n -= take; cap -= take; dbLeft -= take; processed += take; s.proc += take;
+            if (m.n <= 1e-9) q.shift();
+          }
+          if (!q.length) lanes.delete(id);
+        }
+      }
+      // metrics (sampled at end of each second)
+      if ((i + 1) % Math.round(1 / DT) === 0) {
+        let depth = 0, oldest = Infinity;
+        lanes.forEach(q => q.forEach(m => { depth += m.poison ? 1 : m.n; if (m.t < oldest) oldest = m.t; }));
+        s.depth = depth; s.age = depth > 0.5 ? (t + DT - oldest) : 0; s.pods = pods; s.dlq = dlq;
+      }
+    }
+    const series = sec.map((x, i) => ({ t: i, ...x }));
+    const after = series.filter(p => p.t >= 50);
+    let drained = null; for (const p of after) if (p.depth < 50) { drained = p.t; break; }
+    return { series, peakDepth: Math.max(...series.map(p => p.depth)), maxAge: Math.max(...series.map(p => p.age)),
+             dlq, drained, finalDepth: series[END - 1].depth, peakPods: Math.max(...series.map(p => p.pods)), processedPct: processed / arrived };
+  }
+
+  const PRESETS = {
+    p1: { n: 6, ms: 50, poison: '0', mdc: '10', ord: 'none', auto: false,
+          story: '<b>① Load leveling:</b> 6 pods × 8 slots at 50 ms ≈ 960 msg/s. During the burst, arrivals (1,500/s) exceed that and the queue absorbs the difference, about 16k messages. Nobody gets an error; the cost is <b>latency</b> (the oldest message waits about 20 s), and the backlog drains after the burst. That\'s the whole point of a queue.' },
+    p2: { n: 6, ms: 50, poison: '0', mdc: '10', ord: 'none', auto: true,
+          story: '<b>② KEDA autoscale on queue length:</b> notice the peak is <b>no lower</b>. KEDA polls every 15 s and pods need 20 s to start, so the extra pods arrive just as the 30 s burst ends (scale-up lag again, see <a href="autoscaling-aks.html">part 3</a>). They do drain the backlog faster. And it scales to 30 pods although above ~13 pods the <b>database cap of 2,000 msg/s</b> is the real limit: extra consumers add cost and DB contention, not throughput. Set maxReplicas from the downstream capacity; for short bursts, the queue alone is often the right answer.' },
+    p3: { n: 6, ms: 50, poison: '0.01', mdc: '1e9', ord: 'none', auto: false,
+          story: '<b>③ Poison messages without a DLQ:</b> 1% of messages can never succeed, and are redelivered forever. Each one permanently occupies a consumer slot, so within seconds all 48 slots are retrying garbage. <b>Throughput collapses to zero</b> and the queue grows without limit, even after the burst ends. That\'s a real outage caused by "we never want to lose a message".' },
+    p4: { n: 6, ms: 50, poison: '0.01', mdc: '10', ord: 'none', auto: false,
+          story: '<b>④ Poison → DLQ after 10 attempts:</b> each poison message wastes 10 attempts (0.5 s of one slot) and moves to the dead-letter queue. Throughput is nearly unaffected. The DLQ count (purple) climbs, and <b>that</b> should page someone: every dead-lettered message is an order that wasn\'t processed. Even better: dead-letter permanent errors on the first attempt.' },
+    p5: { n: 6, ms: 50, poison: '0', mdc: '10', ord: 'sessions', auto: false,
+          story: '<b>⑤ Sessions per customer (FIFO per key):</b> each customer\'s messages are processed one at a time, so one session handles at most 20 msg/s at 50 ms. The biggest customer sends ~25% of all traffic, about 50 msg/s even at the normal rate, so <b>their lane never catches up</b> (the oldest message age climbs for the whole run) while most of the 48 slots sit idle. Adding pods doesn\'t help (try 30). Switch Ordering to <i>Sessions per order id</i>: ordering is only needed per order, and the lag disappears.' }
+  };
+  const X = t => 40 + t / END * 650;
+  function draw(sim, upTo) {
+    const pts = sim.series.filter(p => p.t <= upTo);
+    const dMax = Math.max(5000, Math.ceil(Math.max(...sim.series.map(p => Math.max(p.depth, p.pods * 100, p.dlq * 10))) / 5000) * 5000);
+    const aMax = Math.max(30, Math.ceil(Math.max(...sim.series.map(p => p.age)) / 30) * 30);
+    const Y = v => 210 - Math.min(v, dMax) / dMax * 190, YA = v => 210 - Math.min(v, aMax) / aMax * 190;
+    let g = '<rect x="' + X(20) + '" y="20" width="' + (X(50) - X(20)) + '" height="190" fill="#94a3b8" opacity=".12"/><text x="' + (X(20) + 4) + '" y="32">burst</text>';
+    g += '<g class="grid">' + [0, .5, 1].map(f => '<line x1="40" x2="690" y1="' + Y(dMax * f) + '" y2="' + Y(dMax * f) + '"/>').join('') + '</g>';
+    g += [0, .5, 1].map(f => '<text x="2" y="' + (Y(dMax * f) + 3) + '">' + (dMax * f >= 1000 ? (dMax * f / 1000) + 'k' : dMax * f) + '</text>').join('');
+    g += [0, .5, 1].map(f => '<text x="696" y="' + (YA(aMax * f) + 3) + '">' + Math.round(aMax * f) + 's</text>').join('');
+    g += [0, 30, 60, 90, 120, 150, 180].map(v => '<text x="' + (X(v) - 6) + '" y="226">' + v + 's</text>').join('');
+    if (pts.length) {
+      g += '<polygon fill="#ea580c" opacity=".3" points="' + X(0) + ',' + Y(0) + ' ' + pts.map(p => X(p.t + 1).toFixed(1) + ',' + Y(p.depth).toFixed(1)).join(' ') + ' ' + X(pts[pts.length - 1].t + 1) + ',' + Y(0) + '"/>';
+      const line = (f, col, yf, dash) => '<polyline fill="none" stroke="' + col + '" stroke-width="2"' + (dash ? ' stroke-dasharray="4 3"' : '') + ' points="' + pts.map(p => X(p.t + 1).toFixed(1) + ',' + yf(f(p)).toFixed(1)).join(' ') + '"/>';
+      g += line(p => p.pods * 100, '#2563eb', Y, true) + line(p => p.dlq * 10, '#7c3aed', Y) + line(p => p.age, '#dc2626', YA);
+    }
+    $('c-chart').innerHTML = g;
+  }
+  function kpis(sim) {
+    const k = [
+      ['Peak queue depth', Math.round(sim.peakDepth).toLocaleString(), sim.peakDepth > 30000 ? 'bad' : sim.peakDepth > 5000 ? 'meh' : 'good'],
+      ['Max oldest-message age', sim.maxAge >= 100 ? Math.round(sim.maxAge) + ' s' : sim.maxAge.toFixed(1) + ' s', sim.maxAge > 60 ? 'bad' : sim.maxAge > 10 ? 'meh' : 'good'],
+      ['Backlog drained at', sim.drained === null ? 'never (' + Math.round(sim.finalDepth).toLocaleString() + ' left)' : sim.drained + ' s', sim.drained === null ? 'bad' : sim.drained <= 80 ? 'good' : 'meh'],
+      ['Dead-lettered', sim.dlq.toLocaleString(), sim.dlq > 0 ? 'meh' : 'good'],
+      ['Peak consumer pods', sim.peakPods, '']
+    ];
+    $('c-kpis').innerHTML = k.map(([l, v, c]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+  }
+  const cfg = () => ({ n: +$('c-n').value, ms: +$('c-ms').value, poison: +$('c-poison').value, mdc: +$('c-mdc').value, ord: $('c-ord').value, auto: $('c-auto').checked });
+  const labels = () => { $('c-nv').textContent = $('c-n').value; $('c-msv').textContent = $('c-ms').value + ' ms'; };
+  let anim = null;
+  function run(animate) {
+    clearInterval(anim); labels();
+    const sim = simulate(cfg());
+    if (!animate) { draw(sim, END); kpis(sim); return; }
+    $('c-kpis').innerHTML = ''; let t = 0;
+    anim = setInterval(() => { t += 3; draw(sim, t); if (t >= END) { clearInterval(anim); kpis(sim); } }, 40);
+  }
+  const mark = p => document.querySelectorAll('#c-presets button').forEach(b => b.classList.toggle('on', b.dataset.p === p));
+  function preset(p) {
+    const v = PRESETS[p];
+    $('c-n').value = v.n; $('c-ms').value = v.ms; $('c-poison').value = v.poison; $('c-mdc').value = v.mdc; $('c-ord').value = v.ord; $('c-auto').checked = v.auto;
+    $('c-story').innerHTML = v.story; mark(p);
+  }
+  document.querySelectorAll('#c-presets button').forEach(b => b.onclick = () => { preset(b.dataset.p); run(true); });
+  ['c-n', 'c-ms'].forEach(id => $(id).oninput = () => { mark(null); $('c-story').innerHTML = 'Custom settings: compare with the presets.'; run(false); });
+  ['c-poison', 'c-mdc', 'c-ord', 'c-auto'].forEach(id => $(id).onchange = () => { mark(null); $('c-story').innerHTML = 'Custom settings: compare with the presets.'; run(false); });
+  $('c-run').onclick = () => run(true);
+  preset('p1'); run(false);
+
+  window.__evSim = { simulate, PRESETS };
+})();
+</script>
+</body>
+</html>

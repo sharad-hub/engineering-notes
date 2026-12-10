@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Docker Images Done Right</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0284c7; --c-soft: #e0f2fe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #082f49; } }
+  .ctl { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 16px; margin: 10px 0; font-size: .88rem; }
+  .ctl label { display: flex; flex-direction: column; gap: 3px; }
+  .ctl label.chk { flex-direction: row; align-items: center; gap: 6px; }
+  .ctl input[type=range] { accent-color: var(--c); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .layers { font: 12.5px/1.45 Consolas, monospace; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .layer { display: grid; grid-template-columns: 26px 1fr 92px 70px 70px; gap: 8px; align-items: center; padding: 5px 10px; border-top: 1px solid var(--border); }
+  .layer:first-child { border-top: 0; }
+  .layer.stage { background: var(--c-soft); font-weight: 700; }
+  .layer .st { font-weight: 700; text-align: center; border-radius: 6px; padding: 1px 0; font-size: .72rem; }
+  .layer.hit .st { background: var(--ok-soft); color: var(--ok); }
+  .layer.miss .st { background: var(--warn-soft); color: var(--warn); }
+  .layer.miss { animation: pop .4s; }
+  .layer .num { text-align: right; color: var(--muted); }
+  .layer.fin .ins::after { content: " ⬢"; color: var(--c); }
+  .layer.head { background: var(--bg); color: var(--muted); font-size: .72rem; text-transform: uppercase; }
+  .bars { display: grid; gap: 6px; margin-top: 8px; }
+  .brow { display: grid; grid-template-columns: 270px 1fr 150px; gap: 10px; align-items: center; font-size: .84rem; }
+  .brow .track { height: 18px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .brow .track div { height: 100%; background: var(--c); opacity: .75; transition: width .35s; }
+  .brow .v { font: 12px Consolas, monospace; color: var(--muted); }
+  .brow.sel { font-weight: 700; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } .brow { grid-template-columns: 1fr; } .layer { grid-template-columns: 22px 1fr 60px; } .layer .num:nth-child(n+4) { display: none; } }
+</style>
+</head>
+<body style="--accent:#0284c7">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Kubernetes &amp; Docker topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🐳 Docker images done right</h1>
+    <p>Part 1 of the Kubernetes &amp; Docker series. What a container really is, how layers and the build cache work, multi-stage Dockerfiles for .NET and Python, choosing a base image, image security and supply chain, registries (ACR and ECR), and the runtime details that bite in Kubernetes</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#what">1. What a container is</a>
+    <a href="#layers">2. Layers &amp; the build cache</a>
+    <a href="#cache">3. Build cache simulator ▶</a>
+    <a href="#dotnet">4. .NET Dockerfile, done right</a>
+    <a href="#python">5. Python Dockerfile</a>
+    <a href="#base">6. Base images &amp; size ▶</a>
+    <a href="#security">7. Image security &amp; supply chain</a>
+    <a href="#registry">8. Registries: ACR &amp; ECR</a>
+    <a href="#runtime">9. Runtime details that bite</a>
+    <a href="#incidents">10. Real-world problems</a>
+    <a href="#qa">11. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="what">
+    <h2>1. What a container really is</h2>
+    <p class="lead">A container is <b>just a Linux process</b> with an isolated view of the system. There's no guest OS: the kernel is shared with the host. Isolation comes from three kernel features.</p>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Namespaces</b>: what the process can <i>see</i>. PID (its own process tree, so your app is PID 1), network (own interfaces and IP), mount (own filesystem), UTS (hostname), IPC, user.</li>
+          <li><b>cgroups</b>: what the process can <i>use</i>. CPU (shares and quota), memory (hard limit → OOM kill), PIDs, I/O. Kubernetes requests and limits become cgroup settings.</li>
+          <li><b>Union filesystem (overlayfs)</b>: read-only image layers stacked, plus a thin writable layer per container. Delete the container and the writable layer is gone.</li>
+        </ul>
+        <p>An <b>image</b> is an ordered list of layer tarballs plus a JSON config (entrypoint, env, user, exposed ports), described by an OCI manifest and identified by a content digest (<code>sha256:…</code>).</p>
+      </div>
+      <div class="tablewrap"><table>
+        <tr><th></th><th>Container</th><th>VM</th></tr>
+        <tr><td>Isolation</td><td>Process-level, shared kernel</td><td>Hardware-level, own kernel</td></tr>
+        <tr><td>Start time</td><td>Milliseconds to seconds</td><td>Tens of seconds to minutes</td></tr>
+        <tr><td>Size</td><td>MBs (app + userland)</td><td>GBs (full OS)</td></tr>
+        <tr><td>Density</td><td>Hundreds per host</td><td>Tens per host</td></tr>
+        <tr><td>Security boundary</td><td>Weaker: a kernel exploit escapes</td><td>Strong</td></tr>
+        <tr><td>Stronger isolation option</td><td colspan="2">Sandboxed containers: Kata Containers / AKS Pod Sandboxing, gVisor, AWS Fargate (one micro-VM per pod)</td></tr>
+      </table></div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="layers">
+    <h2>2. Layers &amp; the build cache</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><code>RUN</code>, <code>COPY</code> and <code>ADD</code> each create a filesystem layer; other instructions only change metadata.</li>
+          <li>Layers are <b>additive</b>: deleting a file in a later layer hides it but doesn't shrink the image. <code>RUN apt-get install … &amp;&amp; rm -rf /var/lib/apt/lists/*</code> must be in the <i>same</i> <code>RUN</code>.</li>
+          <li>The build cache is reused <b>until the first instruction whose inputs changed</b>; every instruction after it rebuilds. For <code>COPY</code> the input is the checksum of the copied files.</li>
+          <li>So: order instructions from <b>least to most frequently changing</b>. Copy the dependency manifests, restore, <i>then</i> copy the source.</li>
+          <li>Registries and nodes store layers by digest, so pushes and pulls only transfer layers they don't already have. Unchanged base layers are free.</li>
+        </ul>
+      </div>
+      <div class="callout info"><b>Multi-stage builds</b> use one image (the SDK, compilers, build tools) to build and a different, minimal image to run. Only what you <code>COPY --from=build</code> reaches the final image. The SDK, the NuGet cache, the source code and any build secrets stay behind.<br><br><b>.dockerignore</b> is just as important: without it, <code>COPY . .</code> sends <code>bin/</code>, <code>obj/</code>, <code>.git/</code>, <code>node_modules/</code> and local <code>.env</code> files into the build context, which slows builds, busts the cache on irrelevant changes, and can leak secrets into the image.</div>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="cache">
+    <h2>3. Build cache simulator ▶</h2>
+    <p class="lead">Three Dockerfiles for the same ASP.NET Core API. Pick a change and see which layers rebuild, how long the CI build takes, and how many MB have to be pushed to the registry and pulled by every node.</p>
+    <div class="tabs" id="c-df">
+      <button class="on" data-d="naive">① Single stage, COPY . . first</button>
+      <button data-d="wrong">② Multi-stage, COPY . . before restore</button>
+      <button data-d="good">③ Multi-stage, restore layer first</button>
+    </div>
+    <div class="ctl">
+      <label>What changed since the last build: <select id="c-chg">
+        <option value="code">Edited a .cs file</option>
+        <option value="csproj">Added a NuGet package (.csproj)</option>
+        <option value="docs">Edited README.md only</option>
+        <option value="base">Base image security patch released</option>
+        <option value="none">Nothing (rebuild)</option>
+      </select></label>
+      <label class="chk"><input type="checkbox" id="c-ign"> .dockerignore excludes docs, .git, bin/obj</label>
+      <label class="chk"><input type="checkbox" id="c-mnt"> BuildKit cache mount for NuGet (<code>--mount=type=cache</code>)</label>
+    </div>
+    <div class="layers" id="c-layers"></div>
+    <div class="kpis" id="c-kpis"></div>
+    <div class="callout info" id="c-story"></div>
+    <p style="color:var(--muted);font-size:.82rem">Model: rebuilt layers are amber; cached layers are green; ⬢ marks layers that end up in the final image. Times and sizes are typical for a mid-sized API on a CI agent (approximate). "Push / pull" counts only rebuilt layers that are part of the final image, because registries and nodes already have the unchanged ones.</p>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="dotnet">
+    <h2>4. .NET Dockerfile, done right</h2>
+<pre class="yml"># syntax=docker/dockerfile:1
+# ---------- build stage: SDK image, never shipped ----------
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
+ARG TARGETARCH
+WORKDIR /src
+
+# 1. Only the files restore needs, so this layer is cached until dependencies change
+COPY Directory.Packages.props NuGet.config ./
+COPY src/Orders.Api/Orders.Api.csproj src/Orders.Api/
+COPY src/Orders.Domain/Orders.Domain.csproj src/Orders.Domain/
+RUN --mount=type=cache,id=nuget,target=/root/.nuget/packages \
+    --mount=type=secret,id=nuget_token,env=NUGET_TOKEN \
+    dotnet restore src/Orders.Api/Orders.Api.csproj -a $TARGETARCH
+
+# 2. Now the source (changes on every commit)
+COPY src/ src/
+RUN --mount=type=cache,id=nuget,target=/root/.nuget/packages \
+    dotnet publish src/Orders.Api/Orders.Api.csproj -c Release -a $TARGETARCH \
+      --no-restore -o /app /p:UseAppHost=false
+
+# ---------- runtime stage: minimal, non-root ----------
+FROM mcr.microsoft.com/dotnet/aspnet:8.0-jammy-chiseled-extra AS final
+WORKDIR /app
+COPY --from=build /app .
+# chiseled images already run as non-root ($APP_UID = 1654); state it explicitly for policy scanners
+USER $APP_UID
+# .NET 8+ listens on 8080 by default (ASPNETCORE_HTTP_PORTS)
+EXPOSE 8080
+ENTRYPOINT ["dotnet", "Orders.Api.dll"]</pre>
+    <div class="two">
+      <div class="callout ok"><b>Why each line matters</b>
+        <ul>
+          <li><b>Restore layer first</b>: code edits don't re-download packages.</li>
+          <li><b>Cache mount</b>: even when the csproj changes, only new packages are downloaded.</li>
+          <li><b>Secret mount</b>: the private feed token exists only during that <code>RUN</code>; it never lands in a layer or in <code>docker history</code>. Build with <code>docker build --secret id=nuget_token,env=NUGET_TOKEN .</code></li>
+          <li><b><code>-a $TARGETARCH</code></b>: <code>docker buildx build --platform linux/amd64,linux/arm64</code> builds natively for each architecture (cheaper Arm nodes: Graviton on EKS, Ampere/Cobalt on AKS).</li>
+          <li><b>Chiseled <code>-extra</code></b>: no shell, no package manager, non-root, ~100 MB, and includes ICU and tzdata (the plain chiseled image doesn't, see section 9).</li>
+          <li><b>Exec-form <code>ENTRYPOINT</code></b>: the app is PID 1 and receives SIGTERM directly.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>No Dockerfile at all: SDK container publishing</h3>
+<pre class="sh">$ dotnet publish src/Orders.Api -c Release --os linux --arch x64 \
+    /t:PublishContainer \
+    -p:ContainerBaseImage=mcr.microsoft.com/dotnet/aspnet:8.0-jammy-chiseled-extra \
+    -p:ContainerRepository=orders-api \
+    -p:ContainerImageTags='"4.13.0;sha-3f9c2e1"' \
+    -p:ContainerRegistry=acrshop.azurecr.io</pre>
+        <p class="sub">The .NET SDK builds the image directly (no Docker daemon needed), non-root by default. Good for simple services; use a Dockerfile when you need OS packages or custom build steps.</p>
+        <h3>Native AOT: the smallest option</h3>
+        <p class="sub">Publish with <code>PublishAot=true</code> on <code>runtime-deps:8.0-jammy-chiseled</code>: ~20–30 MB images and very fast startup, ideal for scale-to-zero and functions. Limits: no runtime reflection-heavy code (some EF Core, serializers need source generators), longer builds, and not every library is AOT-compatible.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="python">
+    <h2>5. Python Dockerfile (FastAPI)</h2>
+<pre class="yml"># syntax=docker/dockerfile:1
+FROM python:3.12-slim AS build
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1
+WORKDIR /app
+RUN python -m venv /venv
+ENV PATH="/venv/bin:$PATH"
+# dependencies first: cached until requirements change; wheels compiled here, not in the final image
+COPY requirements.txt .
+RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt
+
+FROM python:3.12-slim AS final
+ENV PYTHONUNBUFFERED=1 PATH="/venv/bin:$PATH"
+RUN useradd --uid 10001 --no-create-home app
+COPY --from=build /venv /venv
+WORKDIR /app
+COPY --chown=app:app src/ ./src/
+USER 10001
+EXPOSE 8000
+# exec form; one worker per container and let Kubernetes scale pods (or a few workers sized to the CPU limit)
+ENTRYPOINT ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000"]</pre>
+    <div class="callout warn"><b>Alpine for Python is usually a trap:</b> musl libc means many packages (numpy, pandas, cryptography, grpcio) have no prebuilt wheels and compile from source, making builds slow and images <i>bigger</i>, with subtle runtime differences. Prefer <code>-slim</code> (Debian) or distroless Python images. For ML images, put the large model weights in a separate layer (or download from blob storage / mount a volume) so code changes don't re-push gigabytes.</div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="base">
+    <h2>6. Base images &amp; size ▶</h2>
+    <p class="lead">Image size isn't vanity: it's the time a new node needs before it can run your pod during a scale-out (<a href="../05-microservices/autoscaling-aks.html">autoscaling deep dive</a>), the attack surface, and registry egress cost. Choose a base image and a node's download speed.</p>
+    <div class="ctl">
+      <label>Node download speed from the registry: <span><input type="range" id="b-bw" min="10" max="200" step="10" value="40"> <b id="b-bwv"></b></span></label>
+    </div>
+    <div class="bars" id="b-bars"></div>
+    <div class="tablewrap" style="margin-top:12px"><table>
+      <tr><th>Base image</th><th>Shell / package manager</th><th>Non-root by default</th><th>Notes</th></tr>
+      <tr><td><code>dotnet/sdk:8.0</code></td><td>Yes / yes</td><td>No</td><td>Build stage only. Never ship it</td></tr>
+      <tr><td><code>dotnet/aspnet:8.0</code> (Debian)</td><td>Yes / yes</td><td>No (user <code>app</code> exists; set <code>USER</code>)</td><td>Most compatible; easiest to debug</td></tr>
+      <tr><td><code>dotnet/aspnet:8.0-alpine</code></td><td>Yes / apk</td><td>No</td><td>Small; musl libc; set up ICU for globalization</td></tr>
+      <tr><td><code>dotnet/aspnet:8.0-jammy-chiseled(-extra)</code></td><td>No / no</td><td>Yes</td><td>Ubuntu "distroless": minimal packages, far fewer CVEs; <code>-extra</code> adds ICU + tzdata</td></tr>
+      <tr><td><code>dotnet/runtime-deps:8.0-jammy-chiseled</code> + Native AOT</td><td>No / no</td><td>Yes</td><td>Smallest and fastest start; AOT constraints</td></tr>
+      <tr><td><code>python:3.12</code> / <code>-slim</code> / distroless</td><td>Yes / slim yes / no</td><td>No / no / yes</td><td>Full image includes compilers; slim for most services</td></tr>
+    </table></div>
+    <p class="sub">Sizes are approximate uncompressed sizes (registry transfer is compressed, typically 40–50% of this) and change with every release. Check with <code>docker images</code> and <code>docker manifest inspect</code>.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="security">
+    <h2>7. Image security &amp; supply chain</h2>
+    <div class="two">
+      <div>
+        <h3>Build</h3>
+        <ul>
+          <li><b>Minimal base</b> (chiseled, distroless, slim): every package you don't ship is a CVE you don't patch.</li>
+          <li><b>Non-root</b> (<code>USER</code> with a numeric UID so Kubernetes' <code>runAsNonRoot</code> can verify it), and design for a <b>read-only root filesystem</b> (write to <code>/tmp</code> via an emptyDir).</li>
+          <li><b>No secrets in images</b>: not in <code>ENV</code>, not in <code>ARG</code> (both visible in <code>docker history</code>), not in a layer you delete later. Use BuildKit secret mounts; inject runtime secrets via Key Vault / Secrets Manager (<a href="secrets-management.html">part 5</a>).</li>
+          <li><b>Pin base images by digest</b> (<code>FROM …@sha256:…</code>) for reproducibility, and let Dependabot / Renovate raise PRs when a patched base is published. Pinning without automated updates means never patching.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Verify</h3>
+        <ul>
+          <li><b>Scan</b> in CI (Trivy, Grype) and in the registry (Microsoft Defender for Containers on ACR, Amazon Inspector on ECR). Fail the build on fixable critical CVEs; rescan running images daily because new CVEs appear in old images.</li>
+          <li><b>SBOM</b> (<code>docker buildx build --sbom=true</code>, Syft): know which images contain a vulnerable library when the next Log4Shell arrives.</li>
+          <li><b>Sign</b> images (Notation with Azure Key Vault, or Sigstore cosign) and <b>verify at admission</b> (Ratify + Azure Policy on AKS, Kyverno or OPA Gatekeeper on EKS): only signed images from your registry run.</li>
+          <li><b>Provenance</b>: build in CI only (never from a laptop), with SLSA provenance attestations.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="term">
+      <div class="bar"><i style="background:#ef4444"></i><i style="background:#f59e0b"></i><i style="background:#22c55e"></i><span>Why is the image 1.4 GB, and what's that in the history?</span><button id="t-play">▶ Play</button></div>
+      <pre id="t-out"></pre>
+    </div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="registry">
+    <h2>8. Registries: ACR &amp; ECR</h2>
+    <div class="tablewrap"><table>
+      <tr><th></th><th>Azure Container Registry</th><th>Amazon ECR</th></tr>
+      <tr><td>Cluster pull auth</td><td><code>az aks update --attach-acr</code>: grants AcrPull to the kubelet managed identity. No pull secrets</td><td>Node IAM role with ECR read policy. No pull secrets</td></tr>
+      <tr><td>Multi-region</td><td>Geo-replication (Premium): one name, replicas close to each cluster</td><td>Cross-region replication rules</td></tr>
+      <tr><td>Private network</td><td>Private endpoint; disable public access</td><td>VPC interface endpoints (ecr.api, ecr.dkr) + S3 gateway endpoint</td></tr>
+      <tr><td>Scanning</td><td>Defender for Containers</td><td>Basic or enhanced (Amazon Inspector)</td></tr>
+      <tr><td>Clean-up</td><td>Retention policy for untagged manifests; <code>acr purge</code> task</td><td>Lifecycle policies (keep last N, expire untagged)</td></tr>
+      <tr><td>Upstream caching</td><td>Artifact cache (pull-through for Docker Hub, MCR)</td><td>Pull-through cache rules</td></tr>
+      <tr><td>Immutability</td><td>Lock tags (<code>write-enabled false</code>)</td><td>Tag immutability setting</td></tr>
+    </table></div>
+    <div class="callout warn"><b>Tagging:</b> never deploy <code>:latest</code>. Use immutable tags (semantic version + git SHA) and ideally deploy by digest, so "what's running" is unambiguous and a rollback is the previous digest. Mirror public base images into your own registry: Docker Hub rate limits and upstream outages shouldn't break your deployments or node scale-outs.</div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="runtime">
+    <h2>9. Runtime details that bite in Kubernetes</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Topic</th><th>The trap</th><th>Do this</th></tr>
+      <tr><td><b>PID 1 &amp; signals</b></td><td>Shell form <code>ENTRYPOINT dotnet app.dll</code> runs under <code>/bin/sh -c</code>; the shell doesn't forward SIGTERM, so the app is killed hard after the 30 s grace period, dropping in-flight requests</td><td>Exec form <code>["dotnet","app.dll"]</code>; if you need a script, end it with <code>exec "$@"</code>; use <code>tini</code> if you spawn child processes</td></tr>
+      <tr><td><b>Memory limits</b></td><td>Old runtimes ignored cgroup limits and got OOMKilled</td><td>.NET 6+ respects the cgroup limit (GC heap limit ≈ 75% of it); tune with <code>DOTNET_GCHeapHardLimitPercent</code>. Consider <code>DOTNET_gcServer=0</code> for many small pods</td></tr>
+      <tr><td><b>CPU limits</b></td><td><code>Environment.ProcessorCount</code> follows the CPU limit; a 500m limit = 1 processor = small thread pool, plus CFS throttling</td><td>Size limits deliberately; watch throttling metrics (see <a href="../05-microservices/autoscaling-aks.html">autoscaling</a>)</td></tr>
+      <tr><td><b>Globalization</b></td><td>Plain chiseled / Alpine images lack ICU; the app runs in invariant mode and culture-specific formatting or time zones silently change (or throw)</td><td><code>-chiseled-extra</code>, or install <code>icu-libs</code> + <code>tzdata</code> on Alpine; test formatting in CI</td></tr>
+      <tr><td><b>Docker HEALTHCHECK</b></td><td>Ignored by Kubernetes</td><td>Use liveness / readiness / startup probes (<a href="pod-lifecycle.html">part 3</a>)</td></tr>
+      <tr><td><b>Debugging distroless</b></td><td>No shell, so <code>kubectl exec … sh</code> fails</td><td><code>kubectl debug -it pod/x --image=busybox --target=app</code> (ephemeral container sharing the process namespace)</td></tr>
+      <tr><td><b>Logs</b></td><td>Writing to files inside the container fills the writable layer and gets the pod evicted</td><td>Log to stdout/stderr as JSON; the node agent ships them</td></tr>
+      <tr><td><b>Writable paths</b></td><td><code>readOnlyRootFilesystem: true</code> breaks apps writing to <code>/tmp</code> or caches</td><td>Mount an <code>emptyDir</code> at the paths the app needs</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="incidents">
+    <h2>10. Real-world problems</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Root cause</th><th>Fix</th></tr>
+      <tr><td>New nodes took 3 minutes to run pods during a traffic spike</td><td>1.4 GB SDK-based image pulled on every new node</td><td>Multi-stage on chiseled (~110 MB); image pre-pull / cached node images; ACR geo-replication</td></tr>
+      <tr><td>CI builds take 9 minutes for a one-line change</td><td><code>COPY . .</code> before <code>dotnet restore</code>; no cache in ephemeral CI agents</td><td>Restore layer first; <code>--cache-from/--cache-to type=registry</code> for a shared BuildKit cache</td></tr>
+      <tr><td>Private NuGet feed token found by a security scan of a public image</td><td><code>ARG NUGET_TOKEN</code> used in a <code>RUN</code>: visible in <code>docker history</code></td><td>Rotate the token; BuildKit secret mounts; scan images for secrets in CI</td></tr>
+      <tr><td>Requests fail with connection resets during every rollout</td><td>Shell-form entrypoint: SIGTERM never reached the app</td><td>Exec form; graceful shutdown + preStop (<a href="pod-lifecycle.html">part 3</a>)</td></tr>
+      <tr><td>Invoice dates and currency formats wrong after moving to chiseled images</td><td>No ICU → invariant globalization mode</td><td><code>-chiseled-extra</code> base; a culture test in CI</td></tr>
+      <tr><td>Deployments failed cluster-wide: "toomanyrequests"</td><td>Pulling base images from Docker Hub hit the anonymous rate limit</td><td>Mirror into ACR / ECR (pull-through cache)</td></tr>
+      <tr><td>Rollback deployed a different build than expected</td><td>Mutable <code>:v2</code> tag overwritten by a rebuild</td><td>Immutable tags; deploy by digest</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="qa">
+    <h2>11. Interview Q&amp;A</h2>
+    <details><summary>What's the difference between a container and a VM?</summary>A VM virtualises hardware and runs its own kernel, giving strong isolation at the cost of size and boot time. A container is a host process isolated with namespaces (what it sees) and limited with cgroups (what it uses), sharing the host kernel, with its filesystem from stacked image layers. Containers are much lighter and faster to start, but the shared kernel is a weaker security boundary; sandboxed runtimes (Kata, gVisor, Fargate micro-VMs) close the gap when needed.</details>
+    <details><summary>How do you make Docker builds fast?</summary>Order instructions from least to most frequently changing (copy dependency manifests, restore, then copy source), use a .dockerignore, multi-stage builds, BuildKit cache mounts for package caches, and a shared remote cache in CI (<code>--cache-to/--cache-from type=registry</code>) because CI agents are ephemeral. Build multi-arch images natively with buildx rather than under emulation where possible.</details>
+    <details><summary>How do you make an image small and secure?</summary>Multi-stage build so only the published output reaches the final stage; a minimal base (chiseled, distroless, slim; Native AOT on runtime-deps for the smallest); non-root numeric user; read-only root filesystem compatible; no secrets in ENV, ARG or layers (BuildKit secret mounts); pinned base digests with automated update PRs; scanning in CI and in the registry, SBOMs, and signing with verification at admission.</details>
+    <details><summary>Why shouldn't you use the latest tag?</summary>It's mutable and ambiguous: you can't tell which build is running, nodes may cache different versions behind the same tag, rollbacks aren't reproducible, and with the default pull policy a restart may silently pull a new version. Use immutable version + commit SHA tags, enable tag immutability in the registry, and deploy by digest.</details>
+    <details><summary>Your container doesn't shut down gracefully in Kubernetes. Why?</summary>Most often a shell-form ENTRYPOINT or wrapper script that doesn't exec: the shell is PID 1 and doesn't forward SIGTERM, so the app never starts graceful shutdown and is SIGKILLed after terminationGracePeriodSeconds. Fix with exec-form ENTRYPOINT, exec in scripts, or an init like tini. Then handle shutdown in the app (IHostApplicationLifetime, HostOptions.ShutdownTimeout) and add a preStop delay so endpoints are removed before the app stops accepting connections.</details>
+    <details><summary>How do you handle secrets needed at build time vs run time?</summary>Build time (private package feeds): BuildKit secret mounts (<code>RUN --mount=type=secret</code>), which never persist in a layer, fed from the CI secret store or a federated identity. Run time: never baked into the image; injected by the platform from Key Vault / Secrets Manager via the CSI driver or the application SDK with workload identity, so images are environment-agnostic and secrets can be rotated without rebuilding.</details>
+    <details><summary>How does a node avoid re-downloading an image on every deploy?</summary>Images are content-addressed layers. A node keeps layers it has already pulled, so a new version only downloads the layers whose digests changed, typically just the application layer if the base is unchanged and the Dockerfile is ordered well. That's why a stable base and a small top layer make rollouts and scale-outs fast, and why a rebuilt base image (security patch) causes one large pull across the fleet.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= Build cache simulator ================= */
+  // each layer: [instruction, inputs it hashes, build seconds, size MB, in final image?, kind]
+  const DF = {
+    naive: [
+      ['FROM mcr.microsoft.com/dotnet/sdk:8.0', ['base'], 25, 880, 1, 'from'],
+      ['WORKDIR /src', [], 0, 0, 1],
+      ['COPY . .', ['code', 'csproj', 'docs'], 2, 35, 1],
+      ['RUN dotnet restore', [], 45, 190, 1, 'restore'],
+      ['RUN dotnet publish -c Release -o /app', [], 40, 60, 1],
+      ['ENTRYPOINT ["dotnet", "/app/Orders.Api.dll"]', [], 0, 0, 1]
+    ],
+    wrong: [
+      ['FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build', ['base'], 25, 880, 0, 'from'],
+      ['WORKDIR /src', [], 0, 0, 0],
+      ['COPY . .', ['code', 'csproj', 'docs'], 2, 35, 0],
+      ['RUN dotnet restore', [], 45, 190, 0, 'restore'],
+      ['RUN dotnet publish -c Release --no-restore -o /app', [], 40, 60, 0],
+      ['FROM mcr.microsoft.com/dotnet/aspnet:8.0-jammy-chiseled-extra', ['base'], 8, 110, 1, 'from'],
+      ['WORKDIR /app', [], 0, 0, 1],
+      ['COPY --from=build /app .', [], 1, 60, 1, 'copyfrom'],
+      ['ENTRYPOINT ["dotnet", "Orders.Api.dll"]', [], 0, 0, 1]
+    ],
+    good: [
+      ['FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build', ['base'], 25, 880, 0, 'from'],
+      ['WORKDIR /src', [], 0, 0, 0],
+      ['COPY *.csproj, Directory.Packages.props', ['csproj'], 1, 0.1, 0],
+      ['RUN dotnet restore', [], 45, 190, 0, 'restore'],
+      ['COPY src/ src/', ['code', 'csproj'], 1, 35, 0],
+      ['RUN dotnet publish -c Release --no-restore -o /app', [], 40, 60, 0],
+      ['FROM mcr.microsoft.com/dotnet/aspnet:8.0-jammy-chiseled-extra', ['base'], 8, 110, 1, 'from'],
+      ['WORKDIR /app', [], 0, 0, 1],
+      ['COPY --from=build /app .', [], 1, 60, 1, 'copyfrom'],
+      ['ENTRYPOINT ["dotnet", "Orders.Api.dll"]', [], 0, 0, 1]
+    ]
+  };
+  function build(df, chg, ign, mnt) {
+    const changed = new Set(chg === 'none' ? [] : [chg]);
+    if (ign) changed.delete('docs');
+    let dirty = false, secs = 0, push = 0, size = 0, rebuilt = 0, publishOut = null;
+    const rows = DF[df].map((l, i) => {
+      const [ins, inputs, s, mb, fin, kind] = l;
+      if (kind === 'from') dirty = changed.has('base');          // a new stage starts a new cache chain
+      let miss = dirty || inputs.some(x => changed.has(x));
+      if (kind === 'copyfrom') {
+        // COPY --from is cached unless the copied files changed (BuildKit compares content)
+        miss = dirty || publishOut;
+      }
+      if (ins.startsWith('RUN dotnet publish')) publishOut = miss;
+      if (miss) dirty = true;
+      let t = miss ? s : 0;
+      if (miss && kind === 'restore' && mnt) t = changed.has('csproj') ? 10 : 3;   // only new packages download
+      secs += t; if (fin) size += mb;
+      if (miss) rebuilt++;
+      if (miss && fin) push += mb;
+      return { ins, miss, t, mb, fin };
+    });
+    return { rows, secs: secs + 4, push, size, rebuilt };
+  }
+  const STORY = {
+    naive: 'Single stage: the SDK, the NuGet cache and the full source ship to production (≈1.2 GB). <code>COPY . .</code> comes first, so <b>any</b> file change (even a README edit without a .dockerignore) invalidates every layer after it, re-running restore and pushing ~285 MB.',
+    wrong: 'Multi-stage fixes the final image size (≈170 MB, no SDK), but <code>COPY . .</code> still sits before <code>dotnet restore</code>, so every code edit re-downloads every package. Builds stay slow even though pushes are small.',
+    good: 'Restore depends only on the project files, so code edits reuse the cached restore layer: build time is dominated by compilation, and only the 60 MB app layer is pushed and pulled. This is the shape every Dockerfile should have.'
+  };
+  let df = 'naive';
+  function runCache() {
+    const chg = $('c-chg').value, r = build(df, chg, $('c-ign').checked, $('c-mnt').checked);
+    let h = '<div class="layer head"><span></span><span>Instruction</span><span class="num">Status</span><span class="num">Time</span><span class="num">Size</span></div>';
+    r.rows.forEach(x => {
+      const stage = x.ins.startsWith('FROM');
+      h += '<div class="layer ' + (x.miss ? 'miss' : 'hit') + (stage ? ' stage' : '') + (x.fin ? ' fin' : '') + '"><span class="st">' + (x.miss ? 'RUN' : '✓') + '</span><span class="ins">' + x.ins.replace(/</g, '&lt;') + '</span><span class="num">' + (x.miss ? 'rebuilt' : 'cached') + '</span><span class="num">' + (x.t ? x.t + ' s' : '–') + '</span><span class="num">' + (x.mb >= 1 ? x.mb + ' MB' : x.mb ? '&lt;1 MB' : '–') + '</span></div>';
+    });
+    $('c-layers').innerHTML = h;
+    const k = [
+      ['Build time', r.secs + ' s', r.secs > 60 ? 'bad' : r.secs > 30 ? 'meh' : 'good'],
+      ['Layers rebuilt', r.rebuilt + ' / ' + r.rows.length, ''],
+      ['Push + pull per node', r.push + ' MB', r.push > 200 ? 'bad' : r.push > 70 ? 'meh' : 'good'],
+      ['Final image size', r.size + ' MB', r.size > 500 ? 'bad' : r.size > 250 ? 'meh' : 'good']
+    ];
+    $('c-kpis').innerHTML = k.map(([l, v, c]) => '<div class="kpi ' + c + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+    let extra = '';
+    if (chg === 'docs' && !$('c-ign').checked && r.rebuilt) extra = ' <b>Here:</b> a README edit changed the build context, so the cache broke. Tick ".dockerignore".';
+    else if (chg === 'docs' && !r.rebuilt) extra = ' <b>Here:</b> README.md is outside the copied paths, so nothing rebuilds. A .dockerignore still keeps the build context small and secrets out.';
+    else if (chg === 'base') extra = ' <b>Here:</b> a patched base image rebuilds everything after <code>FROM</code>, which is expected: rebuild and redeploy regularly so patches actually reach production.';
+    else if (chg === 'csproj') extra = $('c-mnt').checked ? ' <b>Here:</b> the cache mount keeps previously downloaded packages, so restore only fetches the new one.' : ' <b>Here:</b> a dependency change re-runs restore from scratch. Tick the cache mount.';
+    else if (chg === 'none') extra = ' <b>Here:</b> nothing changed, so everything is cached.';
+    $('c-story').innerHTML = STORY[df] + extra;
+    return r;
+  }
+  document.querySelectorAll('#c-df button').forEach(b => b.onclick = () => {
+    df = b.dataset.d; document.querySelectorAll('#c-df button').forEach(x => x.classList.toggle('on', x === b)); runCache();
+  });
+  ['c-chg', 'c-ign', 'c-mnt'].forEach(id => $(id).onchange = runCache);
+  runCache();
+
+  /* ================= Base image sizes ================= */
+  const BASES = [
+    ['sdk:8.0 (single-stage app)', 1100],
+    ['aspnet:8.0 (Debian)', 220],
+    ['aspnet:8.0-alpine', 115],
+    ['aspnet:8.0-jammy-chiseled-extra', 125],
+    ['aspnet:8.0-jammy-chiseled', 110],
+    ['runtime-deps chiseled + Native AOT app', 35],
+    ['python:3.12 (full)', 1020],
+    ['python:3.12-slim', 130]
+  ];
+  function runBases() {
+    const bw = +$('b-bw').value; $('b-bwv').textContent = bw + ' MB/s';
+    const max = Math.max(...BASES.map(b => b[1]));
+    $('b-bars').innerHTML = BASES.map(([n, mb]) => {
+      const pull = mb * 0.45 / bw + 0.5;   // compressed ≈ 45%; + manifest round trips
+      const ext = mb * 0.55 / 200 + 0.3;    // extraction time (decompress + write)
+      const total = pull + ext;
+      return '<div class="brow"><span><code>' + n + '</code></span><div class="track"><div style="width:' + (mb / max * 100).toFixed(1) + '%"></div></div><span class="v">~' + mb + ' MB · ' + total.toFixed(1) + ' s to start</span></div>';
+    }).join('');
+  }
+  $('b-bw').oninput = runBases; runBases();
+
+  /* ================= Terminal ================= */
+  Deep.terminal($('t-out'), $('t-play'), [
+    ['cmd', '$ docker images acrshop.azurecr.io/orders-api'],
+    ['out', 'REPOSITORY                     TAG      IMAGE ID       CREATED        SIZE\nacrshop.azurecr.io/orders-api  4.12.0   9b1d3c2f7a10   2 days ago     <hot>1.41GB</hot>'],
+    ['cmd', '$ docker history --no-trunc --format "{{.Size}}\\t{{.CreatedBy}}" acrshop.azurecr.io/orders-api:4.12.0 | head -6'],
+    ['out', '0B      ENTRYPOINT ["dotnet" "/app/Orders.Api.dll"]\n62.1MB  RUN /bin/sh -c dotnet publish -c Release -o /app\n<hot>412MB   RUN |1 NUGET_TOKEN=ghp_8Kq2…x9 /bin/sh -c dotnet restore</hot>\n<hot>38.4MB  COPY . . # buildkit</hot>\n0B      ARG NUGET_TOKEN\n0B      WORKDIR /src'],
+    ['note', '# 1) The private feed token is in the image metadata: anyone who can pull the image can read it. Rotate it NOW.'],
+    ['note', '# 2) 412 MB of NuGet packages and the whole SDK ship to production.'],
+    ['cmd', '$ docker run --rm -it --entrypoint ls acrshop.azurecr.io/orders-api:4.12.0 -a /src'],
+    ['out', '<hot>.env  .git  appsettings.Development.json</hot>  Orders.Api  Orders.Domain  README.md  tests'],
+    ['note', '# 3) No .dockerignore: .git history and a local .env file are inside the image too.'],
+    ['cmd', '$ docker buildx build --secret id=nuget_token,env=NUGET_TOKEN -t acrshop.azurecr.io/orders-api:4.12.1 .'],
+    ['out', '<ok>=> exporting to image   0.4s\n=> naming to acrshop.azurecr.io/orders-api:4.12.1</ok>'],
+    ['cmd', '$ docker images acrshop.azurecr.io/orders-api:4.12.1'],
+    ['out', 'REPOSITORY                     TAG      IMAGE ID       CREATED          SIZE\nacrshop.azurecr.io/orders-api  4.12.1   41aa07e3c9d2   10 seconds ago   <ok>173MB</ok>'],
+    ['note', '# Multi-stage + chiseled + .dockerignore + secret mount: 1.41 GB → 173 MB, and no secrets in any layer.']
+  ]);
+
+  window.__dockerSim = { build, DF, runCache, setDf: d => { df = d; } };
+})();
+</script>
+</body>
+</html>

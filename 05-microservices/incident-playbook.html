@@ -1,0 +1,537 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Production Incident Playbook for Microservices</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #dc2626; --c-soft: #fee2e2; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #450a0a; } }
+  .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  .alert { border: 2px solid var(--bad); background: var(--bad-soft); border-radius: 12px; padding: 10px 14px; margin: 10px 0; font-size: .92rem; }
+  .alert b { color: var(--bad); }
+  .acts { display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr)); gap: 6px; margin: 10px 0; }
+  .acts button { text-align: left; border: 1px solid var(--border); background: var(--card); color: var(--text); border-radius: 9px; padding: 7px 10px; font-size: .84rem; cursor: pointer; }
+  .acts button:hover:not(:disabled) { border-color: var(--c); background: var(--c-soft); }
+  .acts button:disabled { opacity: .45; cursor: default; }
+  .acts button small { color: var(--muted); float: right; font-family: Consolas, monospace; }
+  .acts h4 { grid-column: 1 / -1; margin: 6px 0 0; font-size: .8rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  .ilog { background: var(--code-bg); color: var(--code-text); border-radius: 10px; padding: 10px 14px; font: 12.5px/1.55 Consolas, monospace; max-height: 340px; overflow-y: auto; white-space: pre-wrap; }
+  .ilog .tm { color: #93c5fd; } .ilog .ok { color: #4ade80; } .ilog .bad { color: #f87171; } .ilog .meh { color: #fbbf24; } .ilog .info { color: #cbd5e1; }
+  .sev td:first-child { font-weight: 700; white-space: nowrap; }
+  .upd { border-left: 4px solid var(--c); padding: 8px 12px; background: var(--card); border-radius: 0 10px 10px 0; font-size: .9rem; margin: 8px 0; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#dc2626">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← Microservices topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🚨 Production incident playbook for microservices</h1>
+    <p>Part 11, the final part of the Scaling &amp; Production series. Mitigate first, then diagnose: incident roles and severities, the first 15 minutes, mitigation levers, a hands-on incident simulator with four realistic outages, communication, runbooks, a failure-mode cheat sheet, blameless postmortems and how to tell the story in an interview</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#mindset">1. Mindset, roles &amp; severity</a>
+    <a href="#first">2. The first 15 minutes</a>
+    <a href="#levers">3. Mitigation levers</a>
+    <a href="#sim">4. Incident simulator ▶</a>
+    <a href="#changed">5. "What changed?"</a>
+    <a href="#comms">6. Communication</a>
+    <a href="#cheat">7. Failure-mode cheat sheet</a>
+    <a href="#runbook">8. Runbooks</a>
+    <a href="#pm">9. Blameless postmortems</a>
+    <a href="#practice">10. Getting better between incidents</a>
+    <a href="#star">11. Telling the story (STAR)</a>
+    <a href="#qa">12. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="mindset">
+    <h2>1. Mindset, roles &amp; severity</h2>
+    <p class="lead"><b>Stop the bleeding first, understand it later.</b> The goal during an incident is to restore service, not to find the root cause. A rollback you don't fully understand yet beats a perfect diagnosis that takes an hour while customers fail to check out.</p>
+    <div class="two">
+      <div>
+        <h3>Roles (even when it's two people)</h3>
+        <ul>
+          <li><b>Incident commander (IC)</b>: owns decisions and coordination, not the keyboard. Keeps asking "what's the impact, what are we trying next, who's doing it, when do we re-check?"</li>
+          <li><b>Ops / tech lead</b>: drives investigation and mitigation; pulls in service owners.</li>
+          <li><b>Communications lead</b>: status page, stakeholder and customer updates on a fixed cadence.</li>
+          <li><b>Scribe</b>: timeline of observations, decisions and actions with timestamps. It becomes the postmortem.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>The clock you're measured on</h3>
+        <ul>
+          <li><b>TTD</b>, time to detect: the incident starts → the alert fires. SLO burn alerts and synthetic checks shorten it (<a href="observability.html">part 8</a>).</li>
+          <li><b>TTA</b>, time to acknowledge: the alert → a human engages.</li>
+          <li><b>TTM</b>, time to mitigate: engagement → users are no longer impacted. <i>This is the one that matters most.</i></li>
+          <li><b>TTR</b>, time to resolve: the underlying cause is fixed (may be days later).</li>
+        </ul>
+      </div>
+    </div>
+    <div class="tablewrap"><table class="sev">
+      <tr><th>Severity</th><th>Definition (example)</th><th>Response</th><th>Updates</th></tr>
+      <tr><td>SEV1</td><td>Core journey down or data loss/corruption or security breach: checkout failing for many users</td><td>Page on-call immediately, IC assigned, bridge open, leadership informed</td><td>Every 30 min, external status page</td></tr>
+      <tr><td>SEV2</td><td>Major degradation or a core journey down for a subset (one region, one large tenant)</td><td>Page on-call, IC if more than one team involved</td><td>Every 60 min</td></tr>
+      <tr><td>SEV3</td><td>Minor feature broken, workaround exists; SLO at risk but not burning fast</td><td>Business hours, ticket</td><td>As needed</td></tr>
+      <tr><td>SEV4</td><td>Cosmetic, no user impact; near miss</td><td>Backlog</td><td>None</td></tr>
+    </table></div>
+    <div class="callout info"><b>Declare early, downgrade freely.</b> Declaring a SEV1 that turns out to be SEV3 costs a few people 15 minutes. Under-declaring a real SEV1 costs customers and trust. Make declaring cheap: a chat command that opens the channel, bridge and status-page draft.</div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="first">
+    <h2>2. The first 15 minutes</h2>
+    <div class="steps">
+      <div class="step"><b>0–2 min · Acknowledge &amp; declare</b><br>Ack the page. Is it real (check the dashboard, not just the alert)? Declare a severity, open the incident channel and bridge, name an IC.</div>
+      <div class="step"><b>2–5 min · Scope the impact</b><br>Which journeys, which regions, which tenants, since when? SLO / RED dashboards per journey. Partial (one AZ, one tenant, one version) or global?</div>
+      <div class="step"><b>5–10 min · What changed?</b><br>Deploys, config, feature flags, secrets, infrastructure, traffic, dependencies (section 5). Most incidents are caused by a change.</div>
+      <div class="step"><b>≤10 min · First update</b><br>Even "we're investigating elevated checkout errors since 14:00; next update 14:30" is valuable. Silence creates escalations.</div>
+      <div class="step"><b>10–15 min · Mitigate</b><br>Pick the safest lever that plausibly helps (section 3): roll back, flag off, fail over, shed, degrade. Then watch the graphs to confirm it worked.</div>
+    </div>
+    <div class="callout warn"><b>Common traps:</b> everyone debugging the same thing in silence; deep-diving one theory for 40 minutes; making several changes at once (you won't know what helped); restarting everything before capturing a dump (destroys the evidence for memory leaks and deadlocks, see <a href="../01-dotnet-csharp/memory-leaks.html">memory leaks</a>); fixing forward with a hot patch under pressure when a rollback was available.</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="levers">
+    <h2>3. Mitigation levers, safest first</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Lever</th><th>When it helps</th><th>Time</th><th>Risk / caveat</th></tr>
+      <tr><td><b>Roll back</b> the last deploy</td><td>Started shortly after a deploy, even if you can't explain the link yet</td><td>2–10 min</td><td>Needs backward-compatible DB migrations (expand/contract; see <a href="../04-azure-cloud/zero-downtime-deployments.html">zero-downtime deployments</a>)</td></tr>
+      <tr><td><b>Feature flag off</b></td><td>A new feature or code path is implicated</td><td>Seconds</td><td>Only if the change was behind a flag. The cheapest rollback there is</td></tr>
+      <tr><td><b>Degrade gracefully</b></td><td>A non-core or flaky dependency is slow or failing</td><td>Seconds–minutes</td><td>Needs designed fallbacks: cached data, "pay later", hide recommendations (<a href="resilience.html">part 2</a>)</td></tr>
+      <tr><td><b>Shed or limit load</b></td><td>Overload, retry storms, an abusive or buggy client</td><td>Minutes</td><td>Know who you're rejecting; per-tenant limits beat global ones (<a href="rate-limiting-multitenancy.html">part 9</a>)</td></tr>
+      <tr><td><b>Scale out</b></td><td>Genuine capacity shortage in a stateless tier</td><td>2–10 min (nodes)</td><td>Makes things <b>worse</b> if the bottleneck is downstream (DB, a third party)</td></tr>
+      <tr><td><b>Fail over</b> region / AZ / replica</td><td>Regional or zonal infrastructure failure</td><td>Minutes–hour</td><td>Doesn't help if the bug or bad config is in both regions; data loss window (RPO)</td></tr>
+      <tr><td><b>Drain / isolate</b> a node, pod, AZ or tenant</td><td>One bad instance or one bad tenant</td><td>Minutes</td><td>Make sure the remaining capacity can take the load</td></tr>
+      <tr><td><b>Restart</b></td><td>Stuck state: leaked connections, expired credentials cached at startup, a deadlock</td><td>Minutes</td><td>Capture diagnostics first; if the cause persists it comes back</td></tr>
+      <tr><td><b>Pause consumers</b></td><td>A consumer is corrupting data or poison messages are piling up</td><td>Seconds</td><td>Backlog grows; queue TTL; redrive the DLQ later (<a href="event-driven.html">part 7</a>)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="sim">
+    <h2>4. Incident simulator ▶</h2>
+    <p class="lead">You're on call. A page arrives. Every action costs simulated minutes while customers keep being affected. Investigate, mitigate, and keep stakeholders informed: the first update is due within <b>10 minutes</b> and then at least every <b>20 minutes</b> until mitigation. Four different outages share the same set of actions, so you have to work out which lever fits.</p>
+    <div class="tabs" id="g-sc">
+      <button class="on" data-s="deploy">Incident 1</button>
+      <button data-s="psp">Incident 2</button>
+      <button data-s="storm">Incident 3</button>
+      <button data-s="secret">Incident 4</button>
+    </div>
+    <div class="alert" id="g-alert"></div>
+    <div class="kpis" id="g-kpis"></div>
+    <div class="acts" id="g-acts"></div>
+    <div class="row"><button class="btn sec" id="g-reset">↺ Restart this incident</button></div>
+    <div class="ilog" id="g-log"></div>
+    <div class="callout ok" id="g-end" hidden></div>
+    <p style="color:var(--muted);font-size:.82rem">Model: about 120 checkouts per minute. Impact accumulates at the current failure rate for the duration of each action. Investigation results are realistic summaries of what you'd see in Application Insights, the AKS workbook, Azure SQL Insights or the dependency's status page.</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="changed">
+    <h2>5. "What changed?": the most productive question</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Deploys</b>: your services and your dependencies' services. Deployment markers on dashboards; a single "changes" feed across teams.</li>
+          <li><b>Config and feature flags</b>: App Configuration history, flag audit logs.</li>
+          <li><b>Secrets and certificates</b>: rotations, expiries (Key Vault events).</li>
+          <li><b>Infrastructure</b>: Azure Activity Log (scale operations, NSG, policy, AKS upgrades, node image updates), Azure Service Health.</li>
+          <li><b>Traffic</b>: volume, mix, a new client version, a marketing email, a bot.</li>
+          <li><b>Data</b>: a big tenant onboarded, a table crossing a size threshold, statistics out of date, a plan regression.</li>
+          <li><b>Time</b>: midnight UTC batch jobs, month-end, DST, certificate expiry dates.</li>
+        </ul>
+      </div>
+      <div>
+<pre class="kql">// Everything that changed in the last 2 hours (Log Analytics)
+AzureActivity
+| where TimeGenerated &gt; ago(2h) and ActivityStatusValue == "Success"
+| where OperationNameValue has_any ("write", "delete", "action")
+| project TimeGenerated, Caller, OperationNameValue, ResourceGroup, _ResourceId
+| order by TimeGenerated desc
+
+// Which version is failing? (App Insights: deploys usually change AppVersion)
+AppRequests
+| where TimeGenerated &gt; ago(2h)
+| summarize total = count(), failed = countif(Success == false) by AppRoleName, AppVersion, bin(TimeGenerated, 5m)
+| extend failRate = round(100.0 * failed / total, 1)
+| order by TimeGenerated desc</pre>
+      </div>
+    </div>
+    <div class="term">
+      <div class="bar"><i style="background:#ef4444"></i><i style="background:#f59e0b"></i><i style="background:#22c55e"></i><span>Confirm and roll back a bad deploy on AKS</span><button id="t-play">▶ Play</button></div>
+      <pre id="t-out"></pre>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="comms">
+    <h2>6. Communication</h2>
+    <div class="two">
+      <div>
+        <h3>A good update answers five questions</h3>
+        <ol>
+          <li><b>What</b> is impacted, in user terms (not "pod restarts")</li>
+          <li><b>Who</b> and how many (regions, tenants, % of requests)</li>
+          <li><b>Since when</b>, and is it getting better or worse</li>
+          <li><b>What we're doing</b> right now</li>
+          <li><b>When</b> the next update is (and keep that promise even with no news)</li>
+        </ol>
+        <div class="upd"><b>❌</b> "We're seeing some issues with the orders-api pods and SQL DTU, team is looking into it."</div>
+        <div class="upd"><b>✅ 14:12 · SEV1 · Checkout</b><br>Since 13:57, about 1 in 5 checkout attempts fail in all regions. Browsing and accounts are unaffected. The failures began right after a release at 13:55; we are rolling it back now and expect recovery by 14:20. Next update at 14:30 or sooner.</div>
+      </div>
+      <div>
+        <h3>Audiences</h3>
+        <ul>
+          <li><b>Responders</b> (incident channel): facts, hypotheses, who is doing what. Keep chatter in threads.</li>
+          <li><b>Internal stakeholders</b> (support, account managers, leadership): impact, ETA confidence, customer messaging. One owner sends them; leadership should not need to join the bridge.</li>
+          <li><b>Customers</b> (status page): plain language, no blame, no internal names, regular cadence.</li>
+          <li><b>Big tenants</b>: proactive contact by their account manager when they're specifically affected.</li>
+        </ul>
+        <div class="callout"><b>"Leadership wants updates every 5 minutes"</b>: give them a fixed cadence and a single place to read (a pinned summary or a status doc), and route their questions through the comms lead so the IC and engineers can work. Offer more frequent updates only when something material changes.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="cheat">
+    <h2>7. Failure-mode cheat sheet for microservices</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Symptom</th><th>Likely causes</th><th>First check</th><th>Mitigate</th></tr>
+      <tr><td>Errors / latency start right after a deploy</td><td>Code, query plan or config regression</td><td>Fail rate by <code>AppVersion</code>; deployment markers</td><td>Roll back or flag off</td></tr>
+      <tr><td>Latency up everywhere, CPU low, gaps in traces</td><td>Thread pool starvation (sync over async), connection pool exhaustion</td><td>dotnet-counters: thread pool queue length; pool wait time (<a href="../01-dotnet-csharp/async-await.html">async/await</a>)</td><td>Scale out short term; fix blocking code</td></tr>
+      <tr><td>One dependency slow → everything slow</td><td>No timeouts or bulkheads; retries amplifying</td><td>Dependency duration on the caller side; retry counts</td><td>Open the circuit / degrade; cut retries (<a href="resilience.html">part 2</a>)</td></tr>
+      <tr><td>Request rate ×5 without a business reason</td><td>Retry storm, client bug, bot</td><td>Requests by client / tenant / API key / user agent</td><td>Per-tenant limit, block key, WAF rule (<a href="rate-limiting-multitenancy.html">part 9</a>)</td></tr>
+      <tr><td>Pods restarting: OOMKilled / CrashLoopBackOff</td><td>Memory leak, too-small limits, failing startup dependency</td><td><code>kubectl describe pod</code>, last-state reason, events (<a href="../04-azure-cloud/aks-troubleshooting.html">AKS troubleshooting</a>)</td><td>Raise limits temporarily, roll back; dump before restart</td></tr>
+      <tr><td>502 / 503 at ingress during deploys</td><td>No readiness probes, no graceful shutdown / preStop</td><td>Ingress logs; pod termination timing</td><td>Pause the rollout; fix probes and drain</td></tr>
+      <tr><td>Queue age growing, API fine</td><td>Consumer failing (auth, poison messages), downstream slow, too few consumers</td><td>Consumer logs; DLQ count; processing rate vs arrival rate (<a href="event-driven.html">part 7</a>)</td><td>Fix and restart consumers, scale out, pause the producer of bad messages</td></tr>
+      <tr><td>DB CPU 100%</td><td>New query or plan regression, missing index, stampede after cache flush</td><td>Query Store top queries; recent plan changes</td><td>Roll back, force the last good plan, add the index online (<a href="caching-at-scale.html">part 4</a>)</td></tr>
+      <tr><td>Timeouts and deadlocks under load</td><td>Lock contention, long transactions, lock escalation</td><td>Blocking chains, deadlock graphs (<a href="../15-real-world-scenarios/index.html">scenarios</a>)</td><td>Kill the blocking batch job; shorten transactions</td></tr>
+      <tr><td>Sudden 401 / 403 between services</td><td>Expired or rotated secret/cert; managed identity role removed</td><td>Key Vault events; Activity Log role assignments</td><td>Restore the secret or role; restart to reload; move to managed identity</td></tr>
+      <tr><td>Data inconsistent across services</td><td>Dual writes, lost events, non-idempotent consumers</td><td>Outbox backlog; DLQ; reconciliation report</td><td>Pause, repair, replay (<a href="saga-outbox.html">Saga &amp; Outbox</a>)</td></tr>
+      <tr><td>One region or AZ failing</td><td>Azure platform incident, zonal node pool issue</td><td>Azure Service Health; failures by region / node</td><td>Shift traffic (Front Door), cordon the zone's nodes</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="runbook">
+    <h2>8. Runbooks: linked from every alert</h2>
+<pre class="yml"># runbook: checkout-slo-burn.md (linked from the alert payload)
+alert: Checkout availability SLO burn rate &gt; 14.4x (1h) and &gt; 14.4x (5m)
+impact: customers cannot complete purchases; SEV1 if failing &gt; 5% of checkouts
+owner: team-ordering (on-call rotation "ordering-primary")
+dashboards:
+  - Checkout journey RED (App Insights workbook)
+  - Ordering dependencies (SQL, payments-api, inventory-api, Service Bus)
+first checks:
+  - Fail rate by AppVersion and region (KQL link). Recent deploy? -&gt; roll back (step 1)
+  - payments-api -&gt; PSP latency and errors. PSP status page link. Degraded? -&gt; step 2
+  - Top callers by tenant / API key. One tenant &gt; 30%? -&gt; step 3
+  - SQL: Query Store top CPU queries; blocking
+mitigations:
+  1. Roll back: az pipelines run --name ordering-rollback (or: kubectl rollout undo deploy/orders-api -n shop)
+  2. Enable deferred payment: App Configuration flag payments.deferred = true
+  3. Per-tenant limit: APIM product "throttled" -&gt; move the subscription
+  4. Region failover: Front Door origin group weights (requires IC approval)
+escalation: SQL DBA on-call; payments team; PSP support (contract #, phone)
+verify: checkout success &gt; 99% for 10 min; queue age &lt; 30 s</pre>
+    <div class="callout info"><b>Good runbooks</b> are short, start from the symptom, contain links rather than prose, give copy-pasteable commands, say who can approve risky steps, and are updated after every incident that used them. Automate the steps that are always the same (auto-rollback on a failed canary, auto-enable degraded mode when a circuit stays open).</div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="pm">
+    <h2>9. Blameless postmortems</h2>
+    <p class="lead">The purpose is to make the system safer, not to find who to blame. People acted reasonably on the information they had; ask why the system let a reasonable action cause harm. Blame teaches people to hide information, which makes the next incident longer.</p>
+    <div class="two">
+      <div>
+        <h3>Template</h3>
+        <ol>
+          <li><b>Summary</b>: what happened in 3 sentences</li>
+          <li><b>Impact</b>: users, duration, orders/revenue, SLO budget burned, data affected</li>
+          <li><b>Timeline</b>: from the triggering change to resolution, including detection and each decision</li>
+          <li><b>Root cause and contributing factors</b>: usually several. Not "human error"</li>
+          <li><b>What went well / what went poorly / where we got lucky</b></li>
+          <li><b>Action items</b>: owner, priority, due date, tracked to completion</li>
+        </ol>
+      </div>
+      <div>
+        <h3>Example: incident 1 from the simulator</h3>
+        <ul>
+          <li><b>Trigger:</b> v4.13 added an order-history query on a column without an index.</li>
+          <li><b>Contributing:</b> test data had 1,000 orders, prod has 80M; no query performance gate; no canary, so 100% of traffic got the release at once; Polly retried timeouts 3×, tripling DB load; the alert fired 7 minutes after impact began.</li>
+          <li><b>Went well:</b> rollback took 6 minutes; the first update went out within 10 minutes.</li>
+          <li><b>Lucky:</b> it happened at 14:00, not during the evening peak.</li>
+          <li><b>Actions:</b> <i>prevent</i>: index + Query Store regression check in CI with prod-sized data; <i>detect</i>: canary with automatic analysis on DB dependency latency; <i>mitigate</i>: no retries on timeouts for that query, auto-rollback on canary failure.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="callout warn"><b>"Root cause: human error" is never the answer.</b> Ask why the error was possible, why it wasn't caught, why its impact was so large and why it took so long to detect. Each answer is an action item in one of three categories: <b>prevent</b>, <b>detect faster</b>, <b>mitigate faster</b>. Review open action items weekly; a postmortem whose actions never ship is theatre.</div>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="practice">
+    <h2>10. Getting better between incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Practice</th><th>What it gives you</th></tr>
+      <tr><td><b>Error budget policy</b></td><td>When the budget is exhausted, the team prioritises reliability work over features: an agreed, objective rule rather than an argument (<a href="observability.html">part 8</a>)</td></tr>
+      <tr><td><b>Game days &amp; chaos engineering</b></td><td>Azure Chaos Studio: kill pods, add latency to a dependency, fail an AZ, in staging and carefully in production. Tests both the system and the runbooks</td></tr>
+      <tr><td><b>DR drills</b></td><td>Actually fail over a region on a schedule; measure the real RTO and RPO against the documented ones</td></tr>
+      <tr><td><b>Progressive delivery</b></td><td>Canary + automated analysis + auto-rollback turns many SEV1s into "1% of users for 4 minutes"</td></tr>
+      <tr><td><b>On-call health</b></td><td>Track pages per shift, out-of-hours pages and toil; fix noisy alerts; handover notes; follow-the-sun where possible</td></tr>
+      <tr><td><b>Incident trends</b></td><td>Categorise incidents (change, capacity, dependency, config, data) and invest where most of them come from</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="star">
+    <h2>11. Telling the story: "Tell me about a production outage you led"</h2>
+    <div class="two">
+      <div>
+        <h3>STAR, tuned for incidents</h3>
+        <ul>
+          <li><b>Situation</b>: the system, the scale and the business impact in numbers ("checkout for 2M users; 22% of orders failing; ~£40k/hour").</li>
+          <li><b>Task</b>: your role: IC, tech lead, the engineer who found it.</li>
+          <li><b>Action</b>: how you <i>organised</i> the response (roles, comms cadence) <i>and</i> the technical path: the hypothesis, the evidence, why you chose that mitigation over the alternatives.</li>
+          <li><b>Result</b>: TTM, impact contained, and above all <b>what changed afterwards</b> (canaries, query gates, alerting) and the measured effect ("change-related SEV1s went from 6 a quarter to 1").</li>
+        </ul>
+      </div>
+      <div class="callout ok"><b>What interviewers listen for</b>
+        <ul>
+          <li>Calm structure under pressure: mitigation before root cause.</li>
+          <li>Ownership without blame, including your own mistakes.</li>
+          <li>Communication with non-technical stakeholders.</li>
+          <li>Systemic follow-up rather than "we fixed the bug".</li>
+          <li>Real numbers and trade-offs ("we chose rollback over fixing forward because…").</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="qa">
+    <h2>12. Interview Q&amp;A</h2>
+    <details><summary>Checkout error rate jumps to 20% in production. Walk me through what you do.</summary>Acknowledge and confirm on the dashboard; declare a SEV1 and assign roles; scope the impact (journeys, regions, tenants, start time). Ask what changed: deploys, config, flags, secrets, infra, traffic, dependencies. Send a first update within ~10 minutes. Then mitigate with the safest lever that fits the evidence: roll back a recent deploy, flag off a feature, degrade around a failing dependency, rate-limit a misbehaving client, or fail over a broken region, and verify on the graphs. Only after users recover, dig into root cause, and follow up with a blameless postmortem and tracked action items.</details>
+    <details><summary>Why mitigate before finding the root cause?</summary>Users are harmed every minute the incident continues, and most mitigations (rollback, flags, failover) are reversible and safe even when you don't fully understand the cause. Root-cause analysis under pressure is slow and error-prone. Capture evidence before you mitigate (dumps, logs, a snapshot of the failing state) so the investigation can continue afterwards.</details>
+    <details><summary>When is scaling out the wrong mitigation?</summary>When the bottleneck is downstream of the tier you scale: a saturated database, a slow third party, a lock. More instances means more concurrent load on the bottleneck and more connections, so it gets worse. Also during retry storms (more capacity absorbs more retries) and with memory leaks (it only delays the next crash). Scale out when the stateless tier itself is saturated: CPU, thread pool or connection limits per instance.</details>
+    <details><summary>How do you run a blameless postmortem?</summary>Within a few days, with the responders and owners. Build a factual timeline from the scribe's notes and telemetry. Ask why the system allowed the failure, why detection took as long as it did, and why mitigation took as long as it did; look for multiple contributing factors, not one root cause or one person. Record what went well and where you got lucky. Produce a few high-value action items (prevent, detect, mitigate) with owners and dates, track them to completion, and share the write-up widely so other teams learn.</details>
+    <details><summary>How do you reduce MTTR in a microservices system?</summary>Detect faster (SLO burn-rate alerts, synthetic checks, alerts with runbook links); diagnose faster (distributed tracing, deployment markers, a unified change feed, per-tenant and per-version breakdowns); mitigate faster (canaries with auto-rollback, feature flags for every risky change, designed degradation modes, one-click failover, rehearsed runbooks); and organise better (clear on-call ownership per service, IC training, comms templates). Measure TTD, TTM and TTR per incident and track the trend.</details>
+    <details><summary>A dependency owned by another team is causing your outage. What do you do?</summary>Protect your service first: timeouts, open the circuit, degrade (cached data, deferred processing, hide the feature), and stop retries amplifying their problem. Page their on-call through the incident process rather than side channels, and share the evidence (traces, error rates from your side). Keep your own users informed. Afterwards, agree on SLOs and contract expectations between the services and add graceful degradation if it was missing.</details>
+    <details><summary>How do you handle communication with leadership during an outage?</summary>A dedicated comms owner, a fixed update cadence (e.g. 30 minutes for SEV1), and updates in business terms: impact, scope, what we're doing, confidence in the ETA, next update time. One place to read them. Keep leadership off the technical bridge unless a business decision is needed (accepting data loss for a failover, contacting key customers), and bring that decision to them explicitly with the options and trade-offs.</details>
+    <details><summary>Should you fix forward or roll back?</summary>Roll back by default: it's a known-good state and usually faster and safer. Fix forward only when rollback is impossible or riskier (an irreversible schema or data migration, a security fix that must stay, a rollback that would reintroduce a worse bug) and the fix is small, well understood and can go through the normal pipeline quickly. Design deployments (expand/contract migrations, flags) so rollback is always possible.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+
+  /* ================= Incident simulator ================= */
+  const RATE = 120;   // checkouts per minute
+  const ACTS = [
+    ['Investigate', 'dash', '📈 SLO / RED dashboard', 2],
+    ['Investigate', 'changes', '🕑 What changed? (deploys, config, flags)', 3],
+    ['Investigate', 'map', '🗺️ Dependency map & health', 3],
+    ['Investigate', 'traces', '🔍 Exemplar failing traces', 4],
+    ['Investigate', 'logs', '📜 Top exceptions in logs', 4],
+    ['Investigate', 'db', '🗄️ Database metrics', 3],
+    ['Investigate', 'tenants', '👥 Top callers by tenant / key', 3],
+    ['Mitigate', 'rollback', '⏪ Roll back the latest deploy', 6],
+    ['Mitigate', 'scale', '➕ Scale out ×2', 5],
+    ['Mitigate', 'restart', '🔁 Restart the pods', 4],
+    ['Mitigate', 'degrade', '🎚️ Degraded mode: defer payments', 2],
+    ['Mitigate', 'limit', '🚧 Rate-limit / block a tenant key', 3],
+    ['Mitigate', 'failover', '🌍 Fail over to the secondary region', 15],
+    ['Communicate', 'update', '📣 Post a status update', 2]
+  ];
+  // result: [text, tone, newFailRate | undefined, mitigated?]
+  const SC = {
+    deploy: {
+      alert: '<b>🔔 14:02 PAGE · Checkout availability SLO burn rate 220× (1 h and 5 min windows).</b> Ordering on-call (you).',
+      metric: 'failed checkouts', f0: 0.22, pre: 5,
+      res: {
+        dash: ['Checkout errors 22%, p99 4.1 s, all regions, started 13:57. Browsing and accounts healthy. Only POST /api/orders is failing.', 'info'],
+        changes: ['orders-api v4.13.0 deployed to 100% at 13:55 (adds an "order history" panel to the confirmation step). No config or flag changes. 👉 Strong suspect.', 'meh'],
+        map: ['orders-api → SQL (orders-db): p95 3.8 s, normally 40 ms. payments-api, inventory-api and Service Bus are healthy.', 'info'],
+        traces: ['Failed checkouts spend 3–5 s in SELECT … FROM Orders WHERE CustomerId = @p0 ORDER BY CreatedAt (orders-api 4.13.0), retried 3× by Polly, then time out.', 'info'],
+        logs: ['SqlException: Execution Timeout Expired (orders-api, 4.13.0 only). 3 retries per request.', 'info'],
+        db: ['orders-db CPU 100%. Query Store: the new order-history query is #1 by CPU, scanning 80M rows: no index on (CustomerId, CreatedAt).', 'info'],
+        tenants: ['Traffic is normal. No tenant above 6% of requests.', 'info'],
+        rollback: ['Rolled back to v4.12.3. New pods ready, DB CPU drops to 35%, checkout errors fall to 0.4% within 3 minutes. ✅ Mitigated.', 'ok', 0.004, true],
+        scale: ['Scaled orders-api 8 → 16 pods. More pods run more of the heavy query at once: DB CPU still 100%, errors rise to 31%.', 'bad', 0.31],
+        restart: ['Pods restart cleanly and errors come back within a minute: same code, same query. (Any in-memory evidence is gone too.)', 'bad'],
+        degrade: ['Payments are deferred, but orders fail before the payment step. No change.', 'bad'],
+        limit: ['No abusive caller. Limiting normal customers only turns 500s into 429s. No change.', 'bad'],
+        failover: ['After 15 minutes: the secondary region runs the same v4.13.0 against its own replica of the same schema. Same errors there.', 'bad']
+      },
+      ideal: 'dashboard → what changed → roll back (≈ 13 min incl. a status update). Root cause later via Query Store: add the index, then re-release behind a canary.'
+    },
+    psp: {
+      alert: '<b>🔔 14:05 PAGE · Checkout availability SLO burn rate 350×.</b> Ordering on-call (you).',
+      metric: 'failed checkouts', f0: 0.35, pre: 5,
+      res: {
+        dash: ['Checkout errors 35%, p99 9 s, started 14:00, all regions. Order creation works; the payment step fails.', 'info'],
+        changes: ['Nothing deployed since yesterday 16:20. No config, flag, secret or infrastructure changes.', 'info'],
+        map: ['payments-api → PayFast PSP: p95 8.2 s (normally 300 ms), 12% errors. PSP status page: "Investigating degraded performance" posted 14:06. 👉 External dependency.', 'meh'],
+        traces: ['Checkout spans wait 8–10 s on POST psp/v2/charges, then time out. payments-api thread pool queue length growing.', 'info'],
+        logs: ['TaskCanceledException: HttpClient timeout after 10 s (payments-api → PSP). No BrokenCircuitException: there is no circuit breaker on the PSP client.', 'info'],
+        db: ['All databases healthy, CPU 30%.', 'info'],
+        tenants: ['Traffic normal; no unusual callers.', 'info'],
+        rollback: ['Rolled payments-api back to last week\'s build: same code path, same PSP. No change.', 'bad'],
+        scale: ['payments-api 6 → 12 pods. More threads waiting on the same slow PSP. Errors 32%: barely better.', 'meh', 0.32],
+        restart: ['The thread pool clears briefly, then fills up again within 2 minutes. No lasting change.', 'bad'],
+        degrade: ['Flag payments.deferred = true: orders are accepted as "payment pending" and charged asynchronously via the outbox when the PSP recovers (a small fraud-risk exposure, accepted by the business per the runbook). Checkout errors 0.8%. ✅ Mitigated.', 'ok', 0.008, true],
+        limit: ['Nobody is abusing the API; rate limiting customers doesn\'t make the PSP faster. No change.', 'bad'],
+        failover: ['After 15 minutes: the secondary region uses the same PSP. No change.', 'bad']
+      },
+      ideal: 'dashboard → dependency map → degraded mode (≈ 9 min incl. a status update). Follow-up: circuit breaker + shorter timeout on the PSP client, secondary PSP routing, a PSP SLO in the contract.'
+    },
+    storm: {
+      alert: '<b>🔔 14:01 PAGE · API gateway 5xx rate 28%; checkout and browse SLOs burning.</b> Platform on-call (you).',
+      metric: 'failed checkouts', f0: 0.28, pre: 3,
+      res: {
+        dash: ['503s on all endpoints for all tenants. Request rate 6× normal since 13:58. p99 3 s.', 'info'],
+        changes: ['No deploys, config or flag changes in the last 24 hours.', 'info'],
+        map: ['Everything is saturated: gateway CPU 95%, HPA at max replicas (20), cluster autoscaler adding nodes. Downstream services healthy but busy.', 'info'],
+        traces: ['Successful traces look normal. Failed requests are rejected by the gateway (503, queue full) before reaching any service.', 'info'],
+        logs: ['The same request repeating: POST /api/orders/sync from API key …7f3 with header x-retry-attempt: 9.', 'meh'],
+        db: ['orders-db CPU 70%: high, but not the bottleneck.', 'info'],
+        tenants: ['Tenant "Contoso-Integrations" = 81% of requests (normally 4%). Their sync job retries every 100 ms without backoff. 👉 Retry storm from one tenant.', 'meh'],
+        rollback: ['Nothing was deployed; rolling back the previous release changes nothing.', 'bad'],
+        scale: ['New nodes arrive after ~5 minutes. Errors drop to 18%, but the storm grows to fill capacity, and the bill climbs.', 'meh', 0.18],
+        restart: ['Restarting the gateway drops in-flight requests and briefly makes it worse. No lasting change.', 'bad'],
+        degrade: ['Payments aren\'t the problem. No change.', 'bad'],
+        limit: ['APIM: moved Contoso\'s subscription to the "throttled" product (50 req/s, Retry-After). Other tenants recover: errors 0.4%. Their account manager is calling them. ✅ Mitigated.', 'ok', 0.004, true],
+        failover: ['After 15 minutes: the storm follows DNS to the secondary region, which falls over too.', 'bad']
+      },
+      ideal: 'dashboard → top callers → per-tenant limit (≈ 10 min incl. a status update). Follow-up: per-tenant limits by default, client SDK with backoff + jitter, alert on top-tenant share.'
+    },
+    secret: {
+      alert: '<b>🔔 14:02 PAGE · Order confirmation SLO: Service Bus queue "orders" oldest message age 24 min.</b> Ordering on-call (you).',
+      metric: 'delayed orders', f0: 1, pre: 24,
+      res: {
+        dash: ['API is healthy (errors 0.2%), but no orders have been confirmed since 13:38: customers are charged but get no confirmation and nothing ships. Queue depth 2,900 and rising.', 'info'],
+        changes: ['No deploys. Key Vault: secret "sb-orders-conn" rotated at 13:38 by the scheduled rotation function; the old Service Bus key was regenerated. 👉 Suspect.', 'meh'],
+        map: ['orders-api sends to Service Bus with managed identity: OK. order-processor uses a connection string: 100% failing.', 'info'],
+        traces: ['No consumer spans at all since 13:38.', 'info'],
+        logs: ['order-processor: UnauthorizedAccessException: InvalidSignature: The token has an invalid signature. Every 5 s since 13:38.', 'meh'],
+        db: ['Databases healthy.', 'info'],
+        tenants: ['Traffic normal.', 'info'],
+        rollback: ['Nothing to roll back: the app hasn\'t changed.', 'bad'],
+        scale: ['3 → 6 processor pods. The NEW pods read the secret at startup, get the new key and start consuming! Half the processors now work.', 'meh', 0.5],
+        restart: ['Rolling restart: pods read the rotated secret from Key Vault (CSI driver) and reconnect. Processing resumes; the backlog drains in ~12 minutes. ✅ Mitigated. (Here, restarting was the right call.)', 'ok', 0.02, true],
+        degrade: ['Deferring payments doesn\'t help order processing. No change.', 'bad'],
+        limit: ['No abusive caller. No change.', 'bad'],
+        failover: ['After 15 minutes: the secondary region\'s processor uses the same rotated secret and fails the same way.', 'bad']
+      },
+      ideal: 'what changed → logs → restart the consumers (≈ 13 min incl. a status update). Follow-up: managed identity for Service Bus (no secrets), reload secrets on rotation, alert on consumer errors and queue age within 5 minutes, not 24.'
+    }
+  };
+  let sc = 'deploy', S;
+  const hhmm = m => { const base = { deploy: 14 * 60 + 2, psp: 14 * 60 + 5, storm: 14 * 60 + 1, secret: 14 * 60 + 2 }[sc] + m; return String(Math.floor(base / 60)).padStart(2, '0') + ':' + String(base % 60).padStart(2, '0'); };
+  function reset() {
+    const d = SC[sc];
+    S = { t: 0, f: d.f0, impacted: d.pre * RATE * d.f0, done: false, used: new Set(), updates: [], wasted: 0, log: [] };
+    S.log.push('<span class="tm">' + hhmm(0) + '</span> <span class="bad">Paged.</span> <span class="info">Impact started about ' + d.pre + ' min before the alert (TTD).</span>');
+    $('g-alert').innerHTML = d.alert;
+    $('g-end').hidden = true;
+    render();
+  }
+  function act(key) {
+    if (S.done) return;
+    const d = SC[sc], a = ACTS.find(x => x[1] === key), cost = a[3];
+    S.impacted += S.f * RATE * cost; S.t += cost;
+    if (key === 'update') {
+      S.updates.push(S.t);
+      S.log.push('<span class="tm">' + hhmm(S.t) + '</span> <span class="ok">📣 Status update posted</span> <span class="info">(impact, scope, actions, next update time)</span>');
+    } else {
+      const [txt, tone, nf, mit] = d.res[key];
+      S.used.add(key);
+      if (nf !== undefined) S.f = nf;
+      if (tone === 'bad') S.wasted += cost;
+      S.log.push('<span class="tm">' + hhmm(S.t) + '</span> <b>' + a[2] + '</b>\n   <span class="' + tone + '">' + txt + '</span>');
+      if (mit) { S.done = true; finish(); }
+    }
+    render();
+  }
+  function commsScore(end) {
+    const u = S.updates.filter(x => x <= end);
+    const firstOk = u.length && u[0] <= 10;
+    let maxGap = 0, prev = 0;
+    u.forEach(x => { maxGap = Math.max(maxGap, x - prev); prev = x; });
+    maxGap = Math.max(maxGap, end - prev);
+    return { n: u.length, firstOk: !!firstOk, maxGap };
+  }
+  function finish() {
+    const d = SC[sc], c = commsScore(S.t);
+    const grade = S.t <= 15 && c.firstOk ? '🏆 Excellent' : S.t <= 30 ? '👍 Good' : '⚠️ Slow';
+    $('g-end').hidden = false;
+    $('g-end').innerHTML = '<b>' + grade + ': mitigated after ' + S.t + ' min</b> (' + Math.round(S.impacted).toLocaleString() + ' ' + d.metric + ' in total, including ' + d.pre + ' min before detection).<br>' +
+      'Communication: ' + (c.n === 0 ? '❌ no status update was sent' : (c.firstOk ? '✅ first update within 10 min' : '⚠️ first update after 10 min') + (c.maxGap <= 20 ? ', ✅ cadence kept' : ', ⚠️ a gap of ' + c.maxGap + ' min')) + '.<br>' +
+      (S.wasted ? 'Time spent on actions that couldn\'t help: ' + S.wasted + ' min.<br>' : '') +
+      '<b>Fastest sensible path:</b> ' + d.ideal;
+  }
+  function render() {
+    const d = SC[sc], c = commsScore(S.t), last = S.updates.length ? S.updates[S.updates.length - 1] : null;
+    const due = last === null ? 10 : last + 20, overdue = !S.done && S.t > due;
+    const k = [
+      ['Clock', hhmm(S.t) + ' (+' + S.t + ' min)', S.t > 30 ? 'bad' : S.t > 15 ? 'meh' : ''],
+      ['Current failure rate', (S.f * 100).toFixed(S.f < 0.1 ? 1 : 0) + '%', S.f > 0.05 ? 'bad' : 'good'],
+      [d.metric[0].toUpperCase() + d.metric.slice(1), Math.round(S.impacted).toLocaleString(), S.done ? 'meh' : 'bad'],
+      ['Status updates', c.n + (overdue ? ' (overdue!)' : ''), overdue ? 'bad' : c.n ? 'good' : 'meh'],
+      ['State', S.done ? 'Mitigated' : 'Ongoing', S.done ? 'good' : 'bad']
+    ];
+    $('g-kpis').innerHTML = k.map(([l, v, cl]) => '<div class="kpi ' + cl + '"><small>' + l + '</small><b>' + v + '</b></div>').join('');
+    let h = '', grp = '';
+    ACTS.forEach(([g, key, label, cost]) => {
+      if (g !== grp) { h += '<h4>' + g + '</h4>'; grp = g; }
+      const dis = S.done || (key !== 'update' && S.used.has(key));
+      h += '<button data-k="' + key + '"' + (dis ? ' disabled' : '') + '>' + label + ' <small>' + cost + 'm</small></button>';
+    });
+    $('g-acts').innerHTML = h;
+    $('g-acts').querySelectorAll('button').forEach(b => b.onclick = () => act(b.dataset.k));
+    $('g-log').innerHTML = S.log.join('\n');
+    $('g-log').scrollTop = 1e6;
+  }
+  document.querySelectorAll('#g-sc button').forEach(b => b.onclick = () => {
+    sc = b.dataset.s; document.querySelectorAll('#g-sc button').forEach(x => x.classList.toggle('on', x === b)); reset();
+  });
+  $('g-reset').onclick = reset;
+  reset();
+
+  /* ================= Terminal ================= */
+  Deep.terminal($('t-out'), $('t-play'), [
+    ['note', '# 14:04 Checkout errors 22% since 13:57. Which version is serving?'],
+    ['cmd', '$ kubectl rollout history deploy/orders-api -n shop'],
+    ['out', 'REVISION  CHANGE-CAUSE\n41        release 4.12.3 (build 20261201.4)\n<hot>42        release 4.13.0 (build 20261208.2)</hot>'],
+    ['cmd', '$ kubectl get pods -n shop -l app=orders-api -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image,START:.status.startTime'],
+    ['out', 'NAME                          IMAGE                                   START\norders-api-7c9d6f5b8-2kq9x    acrshop.azurecr.io/orders-api:<hot>4.13.0</hot>   2026-12-08T13:55:12Z\norders-api-7c9d6f5b8-8vbn4    acrshop.azurecr.io/orders-api:<hot>4.13.0</hot>   2026-12-08T13:55:14Z\n…'],
+    ['note', '# Started 2 min after the deploy finished. Don\'t debug, roll back. (Migrations for 4.13 were additive only.)'],
+    ['cmd', '$ kubectl rollout undo deploy/orders-api -n shop --to-revision=41'],
+    ['out', '<ok>deployment.apps/orders-api rolled back</ok>'],
+    ['cmd', '$ kubectl rollout status deploy/orders-api -n shop --timeout=5m'],
+    ['out', 'Waiting for deployment "orders-api" rollout to finish: 4 of 8 updated replicas are available...\n<ok>deployment "orders-api" successfully rolled out</ok>'],
+    ['note', '# Verify on the SLO dashboard, not just kubectl: checkout errors 0.4% at 14:11. Post the update.'],
+    ['note', '# Then pause the pipeline so the next merge doesn\'t redeploy 4.13, and keep the evidence for the postmortem.']
+  ]);
+
+  window.__incSim = { SC, ACTS, act, reset, setScenario: s => { sc = s; reset(); }, state: () => S, commsScore };
+})();
+</script>
+</body>
+</html>

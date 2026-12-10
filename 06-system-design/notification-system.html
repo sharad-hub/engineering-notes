@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Design a Notification System</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #e11d48; --c-soft: #ffe4e6; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #4c0519; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .9rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .kpi.good b { color: var(--ok); } .kpi.bad b { color: var(--bad); } .kpi.meh b { color: var(--warn); }
+  td.good { color: var(--ok); font-weight: 700; } td.bad { color: var(--bad); font-weight: 700; } td.meh { color: var(--warn); font-weight: 700; }
+  .chart { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+  .path { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; font-size: .84rem; }
+  .path span { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--card); text-align: center; }
+  .path span small { display: block; color: var(--muted); font-size: .72rem; }
+  .path i { color: var(--muted); font-style: normal; }
+  .states { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font: .8rem Consolas, monospace; margin: 10px 0; }
+  .states span { border: 1px solid var(--c); border-radius: 6px; padding: 3px 8px; background: var(--c-soft); }
+  .states span.bad { border-color: var(--bad); background: transparent; color: var(--bad); }
+  @media (max-width: 860px) { .kpis { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body style="--accent:#e11d48">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← System Design topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🔔 Design a notification system</h1>
+    <p>Part 16 of the System Design series. One platform that sends push, email, SMS and in-app notifications for every team: requirements, API, a queue-based architecture with priority isolation so a marketing blast never delays a login code, provider integration and failover, idempotency, user preferences and fatigue, scheduling, tracking and cost. With a priority-isolation simulator and a broadcast cost and time calculator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#req">1. Requirements &amp; estimates</a>
+    <a href="#api">2. API and event model</a>
+    <a href="#hld">3. High-level design</a>
+    <a href="#prio">4. Priority isolation ▶</a>
+    <a href="#channels">5. Channels and providers</a>
+    <a href="#bcast">6. Broadcast cost &amp; time ▶</a>
+    <a href="#reliable">7. Reliability: retries, idempotency, failover</a>
+    <a href="#prefs">8. Preferences, compliance &amp; fatigue</a>
+    <a href="#sched">9. Templates, localisation &amp; scheduling</a>
+    <a href="#track">10. Tracking and analytics</a>
+    <a href="#clouds">11. Azure &amp; AWS reference</a>
+    <a href="#incidents">12. Real-world incidents</a>
+    <a href="#qa">13. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="req">
+    <h2>1. Requirements &amp; estimates</h2>
+    <div class="two">
+      <div>
+        <h3>Functional</h3>
+        <ul>
+          <li>Any internal service can send a notification to a user (or a segment) by <b>template + data</b>.</li>
+          <li>Channels: <b>mobile push</b> (iOS, Android), <b>email</b>, <b>SMS</b>, <b>in-app inbox</b>, web push; per-user channel routing.</li>
+          <li>Classes: <b>transactional</b> (OTP, password reset, order shipped), <b>operational</b> (security alerts), <b>marketing</b> (campaigns, digests).</li>
+          <li>User preferences and unsubscribe; quiet hours; scheduling ("9 am in the user's time zone").</li>
+          <li>Delivery status and analytics (sent, delivered, opened, clicked, bounced).</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Non-functional</h3>
+        <ul>
+          <li><b>Transactional latency</b>: OTP delivered in seconds, always, even during a 50M-user campaign.</li>
+          <li><b>At-least-once</b> delivery to providers, with <b>no visible duplicates</b> (dedupe).</li>
+          <li><b>Scale</b>: e.g. 100M users; ~1B notifications/day (≈ 12k/s average, campaigns burst to 100k+/s).</li>
+          <li><b>Provider limits and costs</b> respected: APNs / FCM throughput, email reputation, SMS per-number rates and price.</li>
+          <li>Pluggable providers; multi-tenant (many internal teams) with quotas.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="api">
+    <h2>2. API and event model</h2>
+<pre>POST /v1/notifications                      <span class="kw">Idempotency-Key: order-981-shipped</span>
+{
+  "template": "order_shipped",               <span class="kw">// versioned template, owned by the calling team</span>
+  "category": "transactional",                <span class="kw">// drives priority, preference rules and compliance</span>
+  "recipients": [{ "userId": "u_42" }],       <span class="kw">// or "segment": "eu_active_30d" for campaigns</span>
+  "data": { "orderId": "981", "eta": "2026-12-11" },
+  "channels": ["push", "email"],              <span class="kw">// requested; final routing applies user preferences</span>
+  "sendAt": null, "ttlSeconds": 86400,        <span class="kw">// don't deliver a stale "your ride is here"</span>
+  "collapseKey": "order-981"                  <span class="kw">// newer replaces older on the device</span>
+}
+→ 202 Accepted { "notificationId": "ntf_01JF…", "status": "QUEUED" }</pre>
+    <ul>
+      <li><b>Asynchronous</b>: the API validates, persists the request and enqueues; it never calls providers inline.</li>
+      <li>Producers can also publish events (<code>OrderShipped</code>) to a bus and let notification rules decide; useful when many teams emit events, but keep the explicit API for transactional flows.</li>
+      <li>The idempotency key makes producer retries safe: same key within 24 h → same notification ID, nothing re-sent.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="hld">
+    <h2>3. High-level design</h2>
+    <div class="path">
+      <span>Services / events</span><i>→</i>
+      <span>Notification API<small>auth, quota, validate, dedupe</small></span><i>→</i>
+      <span>Requests store + outbox</span><i>→</i>
+      <span>Router<small>prefs, quiet hours, channel choice, render</small></span><i>→</i>
+      <span>Queues per channel × priority</span><i>→</i>
+      <span>Channel workers<small>rate-limited per provider</small></span><i>→</i>
+      <span>APNs / FCM / email / SMS / inbox</span>
+    </div>
+    <div class="path">
+      <span>Provider webhooks<small>delivered, bounced, opened</small></span><i>→</i>
+      <span>Status ingest</span><i>→</i>
+      <span>Delivery log<small>per message state</small></span><i>→</i>
+      <span>Analytics + suppression lists</span>
+    </div>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Segment expansion</b> for campaigns is a batch job that pages through the user store and enqueues per-user work in chunks, throttled, so a 50M-user campaign is a steady stream, not a single 50M-message spike.</li>
+          <li><b>Router</b> loads preferences and contact data (device tokens, verified email / phone), applies quiet hours and frequency caps, picks channels, renders the template per locale.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Queues are separated by channel and priority</b>: a slow SMS provider must not block push, and a campaign must not block OTPs (next section).</li>
+          <li><b>Channel workers</b> hold provider connections (HTTP/2 to APNs, FCM batch APIs, SMTP / email APIs), apply per-provider token-bucket rate limits and classify errors.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="prio">
+    <h2>4. Priority isolation ▶</h2>
+    <p class="lead">Marketing launches a campaign to millions of users at 10:00, while users keep logging in and need one-time passcodes. Workers can send a fixed number of messages per second. What happens to OTP latency under each queueing design? (OTPs are typically valid for 5 minutes.)</p>
+    <div class="form">
+      <label><span>Campaign size <b id="pq-bv"></b></span><input type="range" id="pq-b" min="1" max="50" step="1" value="10"></label>
+      <label><span>OTPs per second <b id="pq-ov"></b></span><input type="range" id="pq-o" min="10" max="2000" step="10" value="200"></label>
+      <label><span>Worker capacity (messages/s) <b id="pq-cv"></b></span><input type="range" id="pq-c" min="1000" max="50000" step="1000" value="5000"></label>
+      <label><span>Capacity reserved for transactional lane <b id="pq-rv"></b></span><input type="range" id="pq-r" min="5" max="50" step="5" value="10"></label>
+    </div>
+    <div class="tablewrap"><table id="pq-table"></table></div>
+    <svg id="pq-svg" class="chart" viewBox="0 0 760 240"></svg>
+    <div class="callout info" id="pq-note"></div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="channels">
+    <h2>5. Channels and providers</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Channel</th><th>How</th><th>Gotchas</th></tr>
+      <tr><td><b>iOS push</b></td><td>APNs over HTTP/2 with a token-based (.p8) key; device token per app install</td><td>Tokens change on reinstall; <code>410 Unregistered</code> → delete the token; payload ≤ 4 KB; collapse IDs; best effort, no delivery receipt</td></tr>
+      <tr><td><b>Android / web push</b></td><td>FCM HTTP v1 API (per-message), topics for broadcast</td><td><code>UNREGISTERED</code> tokens; priority high vs normal affects Doze delivery; quotas per project</td></tr>
+      <tr><td><b>Email</b></td><td>ESP API (SES, SendGrid, Azure Communication Services Email) or SMTP</td><td>SPF, DKIM, DMARC; bounce and complaint handling into a suppression list; IP / domain warm-up; one-click unsubscribe for bulk mail; separate domains for transactional vs marketing</td></tr>
+      <tr><td><b>SMS</b></td><td>Twilio, Vonage, ACS SMS, AWS End User Messaging</td><td>Expensive; per-number throughput (short codes ≫ long codes); registration rules (US 10DLC, sender IDs per country); SMS pumping fraud on OTP endpoints</td></tr>
+      <tr><td><b>In-app inbox</b></td><td>Write to an inbox store (user_id, created_at) and push a real-time event if online</td><td>Unread counts, pagination, retention; the record of truth for "what we told the user"</td></tr>
+      <tr><td><b>Webhooks / chat</b></td><td>Slack, Teams, customer webhooks</td><td>Signed payloads, retries with backoff, per-endpoint circuit breakers</td></tr>
+    </table></div>
+<pre><span class="kw">// Channel worker: classify provider errors, never retry permanent failures</span>
+switch (result) {
+    case { Status: 200 }:                           await log.MarkSent(n.Id, result.ProviderId); break;
+    case { Status: 410 } or { Error: "UNREGISTERED" }: await tokens.Remove(n.DeviceToken); await log.MarkFailed(n.Id, "token_invalid"); break;
+    case { Status: 429 } or { Status: &gt;= 500 }:     throw new TransientException(result.RetryAfter);   <span class="kw">// queue redelivers with backoff</span>
+    case { Status: 400 }:                           await log.MarkFailed(n.Id, "bad_request"); break;          <span class="kw">// a bug, alert, no retry</span>
+}</pre>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="bcast">
+    <h2>6. Broadcast cost &amp; time ▶</h2>
+    <p class="lead">A campaign to a large audience, split across channels by user preference. Each channel has its own throughput limit and price. How long does it take, and what does it cost?</p>
+    <div class="form">
+      <label><span>Audience <b id="bc-av"></b></span><input type="range" id="bc-a" min="5" max="8" step="0.1" value="7"></label>
+      <label><span>Push share <b id="bc-pv"></b></span><input type="range" id="bc-p" min="0" max="100" step="5" value="60"></label>
+      <label><span>Email share <b id="bc-ev"></b></span><input type="range" id="bc-e" min="0" max="100" step="5" value="35"></label>
+      <label><span>SMS share (rest) <b id="bc-sv"></b></span><input type="range" id="bc-s" min="0" max="100" step="1" value="5" disabled></label>
+      <label><span>SMS price per message <b id="bc-spv"></b></span><input type="range" id="bc-sp" min="0.002" max="0.08" step="0.001" value="0.008"></label>
+      <label><span>SMS throughput (messages/s across your numbers) <b id="bc-stv"></b></span><input type="range" id="bc-st" min="10" max="3000" step="10" value="300"></label>
+      <label><span>Email sending rate (messages/s) <b id="bc-etv"></b></span><input type="range" id="bc-et" min="100" max="20000" step="100" value="3000"></label>
+    </div>
+    <div class="tablewrap"><table id="bc-table"></table></div>
+    <div class="callout info" id="bc-note"></div>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="reliable">
+    <h2>7. Reliability: retries, idempotency, failover</h2>
+    <div class="states"><span>ACCEPTED</span>→<span>ROUTED</span>→<span>QUEUED</span>→<span>SENT</span>→<span>DELIVERED</span>→<span>OPENED / CLICKED</span> &nbsp; or &nbsp;<span class="bad">SUPPRESSED</span><span class="bad">EXPIRED</span><span class="bad">FAILED</span><span class="bad">BOUNCED</span></div>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Durable from the start</b>: the API writes the request and an outbox row in one transaction (or the producer uses its own outbox); a relay publishes to the queue. No notification exists only in memory.</li>
+          <li><b>At-least-once everywhere</b> (queues redeliver, workers crash after sending but before acking), so <b>dedupe at the edge</b>: before calling a provider, <code>SET notif:{id}:{channel} NX EX 86400</code>; skip if it exists. Providers that accept an idempotency key get it too.</li>
+          <li><b>Retries with exponential backoff and jitter</b> for transient errors only; honour <code>Retry-After</code>; cap attempts; then dead-letter with an alert.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>TTL</b>: drop messages that are no longer useful ("your driver is arriving") instead of delivering them late; mark EXPIRED.</li>
+          <li><b>Provider failover</b>: health-check providers (error rate, latency); for SMS and email keep a secondary provider and switch per country or per traffic class when the primary degrades. Circuit breakers per provider.</li>
+          <li><b>Backpressure</b>: per-provider token buckets in workers (shared limits via Redis when many workers send through one account); queue depth autoscaling (KEDA) bounded by provider limits, not just CPU.</li>
+          <li><b>Fallback channels</b>: OTP via push failed or not opened in 30 s → offer SMS or voice.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="prefs">
+    <h2>8. Preferences, compliance &amp; fatigue</h2>
+    <div class="two">
+      <div>
+        <ul>
+          <li><b>Preference model</b>: per user × category × channel (e.g. "marketing: email on, push off; security: everything, cannot opt out"). Cache it; it's read for every notification.</li>
+          <li><b>Consent and law</b>: opt-in for marketing (GDPR / ePrivacy), one-click unsubscribe headers for bulk email (required by major mailbox providers since 2024), STOP handling for SMS, honouring suppression lists from bounces and complaints.</li>
+          <li><b>Quiet hours</b> in the user's time zone for non-urgent classes; hold until morning.</li>
+        </ul>
+      </div>
+      <div>
+        <ul>
+          <li><b>Frequency caps</b> per user and category (e.g. ≤ 3 marketing pushes per week), implemented with counters per user and window.</li>
+          <li><b>Digests</b>: batch low-value events ("12 people liked your post") into one notification per window instead of 12.</li>
+          <li><b>Dedupe across channels</b>: if the user read it in-app, cancel the email reminder scheduled for an hour later.</li>
+          <li>Fatigue shows up as uninstalls and push opt-outs: measure them per campaign.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="sched">
+    <h2>9. Templates, localisation &amp; scheduling</h2>
+    <ul>
+      <li><b>Templates</b> versioned per channel (push title/body, email HTML + text, SMS ≤ 160 GSM-7 characters or 70 UCS-2), rendered with a sandboxed engine (Liquid, Handlebars, Scriban); preview and test sends; owned by product teams, reviewed for compliance.</li>
+      <li><b>Localisation</b>: render per user locale with fallback; right-to-left layouts in email; SMS encoding changes cost (non-Latin characters halve the length per segment).</li>
+      <li><b>Scheduling</b>: store <code>sendAt</code>; a scheduler scans due items by time bucket (minute partitions) and enqueues them. For "9 am local time", expand by time zone into 24+ buckets; at 9:00 in each zone, release that bucket gradually.</li>
+      <li><b>Cancellation</b>: scheduled notifications must be cancellable (the order was cancelled before the reminder fired): check a cancellation flag at send time.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 10 ============ -->
+  <section id="track">
+    <h2>10. Tracking and analytics</h2>
+    <ul>
+      <li><b>Delivery log</b> keyed by notification ID: state transitions with timestamps; wide-column / document store with TTL (90 days), partitioned by user for "what did we send this user" support queries.</li>
+      <li><b>Provider callbacks</b> (email delivered / bounced / complained, SMS delivery reports) arrive asynchronously, sometimes out of order: apply transitions idempotently and only forward (DELIVERED never goes back to SENT).</li>
+      <li><b>Opens and clicks</b>: tracked links via a redirect service (the URL shortener lesson), pixel opens are unreliable (privacy proxies pre-fetch images).</li>
+      <li><b>Metrics</b>: send latency p50 / p99 per class, provider error rates, bounce and complaint rates (keep complaints &lt; 0.1–0.3% or mailbox providers start filtering), opt-out rate per campaign.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 11 ============ -->
+  <section id="clouds">
+    <h2>11. Azure &amp; AWS reference</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Component</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Push fan-out to APNs / FCM</td><td>Azure Notification Hubs (tags, templates, broadcast)</td><td>SNS mobile push, Pinpoint / End User Messaging</td></tr>
+      <tr><td>Email and SMS</td><td>Azure Communication Services (Email, SMS)</td><td>SES, End User Messaging SMS</td></tr>
+      <tr><td>Queues with priority lanes</td><td>Service Bus (separate queues, sessions, scheduled messages, DLQ)</td><td>SQS (separate queues, delay queues, DLQ), EventBridge Scheduler</td></tr>
+      <tr><td>Events from producers</td><td>Event Grid / Event Hubs</td><td>EventBridge / Kinesis</td></tr>
+      <tr><td>Workers</td><td>Container Apps / Functions with KEDA scaling on queue length</td><td>Lambda / ECS with queue-based scaling</td></tr>
+      <tr><td>Preferences, delivery log</td><td>Cosmos DB with TTL, Azure Managed Redis for caps and dedupe</td><td>DynamoDB with TTL, ElastiCache</td></tr>
+      <tr><td>In-app real-time</td><td>Web PubSub / SignalR Service</td><td>API Gateway WebSockets / AppSync</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 12 ============ -->
+  <section id="incidents">
+    <h2>12. Real-world incidents</h2>
+    <div class="tablewrap"><table>
+      <tr><th>What happened</th><th>Root cause</th><th>Lesson</th></tr>
+      <tr><td>Logins failed for 40 minutes during Black Friday</td><td>OTP SMS queued behind a 20M-message promo in the same queue</td><td>Separate transactional lanes with reserved capacity; strict priority</td></tr>
+      <tr><td>Every user got the same push notification three times</td><td>Worker timeout shorter than the provider call; queue redelivered; no dedupe</td><td>Dedupe key per notification and channel before sending; visibility timeout &gt; max processing time</td></tr>
+      <tr><td>SMS bill of $300k in a weekend</td><td>SMS pumping: bots requested OTPs to premium-rate numbers via the signup form</td><td>Rate limit per IP / device / country, CAPTCHA, block high-risk prefixes, verify API fraud guards</td></tr>
+      <tr><td>Marketing email started landing in spam for everyone</td><td>Sent to an old purchased list; bounce and complaint rates spiked; shared domain with transactional mail</td><td>Suppression lists, list hygiene, separate subdomains / IPs for marketing and transactional</td></tr>
+      <tr><td>"Good morning" campaign arrived at 3 am</td><td>Scheduled in the server's time zone, not the user's</td><td>Store user time zones; schedule by zone buckets; test with zone-shifted users</td></tr>
+      <tr><td>Push delivery rate slowly dropped to 60%</td><td>Never removed unregistered tokens; retries on dead tokens consumed quota</td><td>Handle 410 / UNREGISTERED by deleting tokens; refresh tokens on app start</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 13 ============ -->
+  <section id="qa">
+    <h2>13. Interview Q&amp;A</h2>
+    <details><summary>How do you make sure OTPs are not delayed by marketing campaigns?</summary>Isolate by priority class: separate queues (or topics) and dedicated worker pools for transactional traffic, with capacity reserved and autoscaling on queue age; campaigns are throttled at segment expansion so they become a steady stream. Strict priority within shared workers works too, as long as it can't starve campaigns indefinitely. Set a TTL on OTPs, and alert on transactional queue age, not just depth.</details>
+    <details><summary>How do you avoid sending duplicates with at-least-once queues?</summary>Give every notification a stable ID (from the producer's idempotency key), and before each provider call do an atomic set-if-absent on (notification ID, channel) with a TTL; skip if present. Make the visibility timeout longer than the worst-case send. Pass idempotency keys to providers that support them, and use collapse keys so devices replace rather than stack duplicates.</details>
+    <details><summary>How do you send a notification to 50 million users quickly?</summary>Don't enqueue 50M messages at once. A campaign job pages through the segment (or uses precomputed segment exports) and enqueues per-user work in chunks at a controlled rate matching downstream limits; workers batch provider calls (FCM / APNs over multiplexed HTTP/2, topic messaging where personalisation isn't needed, Notification Hubs tags). Time is bounded by the slowest channel's limit (often email reputation or SMS throughput), so stagger by channel and region and monitor errors to pause if something is wrong.</details>
+    <details><summary>Where do user preferences live, and how are they applied?</summary>In a preference service backed by a key-value store, keyed by user, with category × channel settings, quiet hours and time zone, cached aggressively. The router applies them after receiving the request and before rendering: drop or reroute channels, hold for quiet hours, apply frequency caps. Mandatory categories (security alerts, legal notices) bypass opt-outs but still respect channel availability.</details>
+    <details><summary>What happens when the SMS provider goes down?</summary>Circuit breaker opens on error rate or latency; traffic fails over to a secondary provider (configured per country, since coverage and sender registration differ). Queued messages are retried with backoff; those past their TTL expire. For OTPs, fall back to another channel (email, voice, authenticator). Alert, and reconcile delivery reports afterwards.</details>
+    <details><summary>How do you track whether a notification was delivered and read?</summary>A delivery log with a forward-only state machine per notification and channel: accepted, routed, sent (provider accepted), delivered (provider callback where available), opened / clicked (app events, tracked links). Callbacks are idempotent and may arrive out of order. Push has no reliable delivery receipt from APNs, so measure via app-side acknowledgement events if it matters.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const big = v => v >= 1e9 ? (v / 1e9).toFixed(1) + 'B' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(v >= 1e4 ? 0 : 1) + 'k' : Math.round(v).toString();
+  const dur = s => s === Infinity ? 'never' : s >= 3600 ? (s / 3600).toFixed(1) + ' h' : s >= 60 ? (s / 60).toFixed(1) + ' min' : s.toFixed(s < 10 ? 1 : 0) + ' s';
+
+  /* ---------- 4. Priority isolation ---------- */
+  function priority(blast, otp, C, reserve) {
+    const T = Math.min(6 * 3600, Math.max(600, Math.ceil(blast / (C * 0.5)) + 120)), dt = Math.max(1, Math.ceil(T / 1500));
+    const strategies = [
+      { id: 'fifo', name: 'One shared FIFO queue', col: '#dc2626' },
+      { id: 'prio', name: 'Strict priority (transactional first)', col: '#2563eb' },
+      { id: 'lanes', name: 'Separate lanes, ' + reserve + '% reserved', col: '#16a34a' }
+    ];
+    return { T, dt, list: strategies.map(st => {
+      let mk = blast, ok = 0, fifoBacklog = blast, done = null, maxLat = 0, expired = 0, totalOtp = 0;
+      const lat = [];
+      for (let t = 0; t < T; t += dt) {
+        const arrive = otp * dt; totalOtp += arrive;
+        let l;
+        if (st.id === 'fifo') {
+          l = fifoBacklog / C;                                         // an OTP arriving now waits behind the backlog
+          fifoBacklog = Math.max(0, fifoBacklog + arrive - C * dt);
+          mk = Math.max(0, mk - Math.max(0, C * dt - 0) * (mk / Math.max(1, mk + ok + arrive)));
+          if (fifoBacklog <= arrive && done === null && t > 0) done = t;
+        } else if (st.id === 'prio') {
+          const otpCap = Math.min(C * dt, ok + arrive); ok = ok + arrive - otpCap;
+          l = ok / C + (otp > C ? dt : 0);
+          mk = Math.max(0, mk - (C * dt - otpCap)); if (mk === 0 && done === null) done = t;
+        } else {
+          const oc = C * reserve / 100;
+          ok = Math.max(0, ok + arrive - oc * dt); l = ok / oc;
+          mk = Math.max(0, mk - (C - oc) * dt); if (mk === 0 && done === null) done = t;
+        }
+        lat.push(l); maxLat = Math.max(maxLat, l); if (l > 300) expired += arrive;
+      }
+      return { ...st, lat, maxLat, done, expired, expiredShare: expired / totalOtp };
+    }) };
+  }
+  function renderPq() {
+    const blast = +$('pq-b').value * 1e6, otp = +$('pq-o').value, C = +$('pq-c').value, rsv = +$('pq-r').value;
+    $('pq-bv').textContent = big(blast) + ' messages'; $('pq-ov').textContent = otp + '/s'; $('pq-cv').textContent = big(C) + '/s'; $('pq-rv').textContent = rsv + '% (' + big(C * rsv / 100) + '/s)';
+    const r = priority(blast, otp, C, rsv);
+    $('pq-table').innerHTML = '<tr><th>Design</th><th>Worst OTP delay</th><th>OTPs arriving after 5 min (expired)</th><th>Campaign finished after</th></tr>' +
+      r.list.map(s => '<tr><td><span style="color:' + s.col + '">■</span> <b>' + s.name + '</b></td><td class="' + (s.maxLat > 300 ? 'bad' : s.maxLat > 10 ? 'meh' : 'good') + '">' + dur(s.maxLat) + '</td><td class="' + (s.expired > 0 ? 'bad' : 'good') + '">' + (s.expired > 0 ? big(s.expired) + ' (' + Math.round(s.expiredShare * 100) + '%)' : 'none') + '</td><td>' + (s.done === null ? '> ' + dur(r.T) : dur(s.done)) + '</td></tr>').join('');
+    const W = 760, H = 240, X0 = 56, Y0 = 14, PW = W - X0 - 14, PH = H - Y0 - 38, n = r.list[0].lat.length;
+    const maxY = Math.max(60, ...r.list.map(s => Math.min(s.maxLat, 7200)));
+    const x = i => X0 + i / Math.max(1, n - 1) * PW, y = v => Y0 + PH - Math.min(1, v / maxY) * PH;
+    let s = '';
+    [0, 0.25, 0.5, 0.75, 1].forEach(f => s += '<line x1="' + X0 + '" x2="' + (X0 + PW) + '" y1="' + y(maxY * f) + '" y2="' + y(maxY * f) + '" stroke="var(--border)"/><text x="' + (X0 - 6) + '" y="' + (y(maxY * f) + 4) + '" font-size="10" text-anchor="end" fill="var(--muted)">' + dur(maxY * f) + '</text>');
+    if (300 < maxY) s += '<line x1="' + X0 + '" x2="' + (X0 + PW) + '" y1="' + y(300) + '" y2="' + y(300) + '" stroke="var(--bad)" stroke-dasharray="5 4"/><text x="' + (X0 + 4) + '" y="' + (y(300) - 4) + '" font-size="10" fill="var(--bad)">OTP expires (5 min)</text>';
+    for (let k = 0; k <= 4; k++) s += '<text x="' + x((n - 1) * k / 4) + '" y="' + (H - 22) + '" font-size="10" text-anchor="middle" fill="var(--muted)">' + dur(r.T * k / 4) + '</text>';
+    s += '<text x="' + (X0 + PW) + '" y="' + (H - 4) + '" font-size="10" text-anchor="end" fill="var(--muted)">time since the campaign started · delay of an OTP requested at that moment</text>';
+    r.list.forEach(st => s += '<polyline fill="none" stroke="' + st.col + '" stroke-width="2.2" points="' + st.lat.map((v, i) => x(i).toFixed(1) + ',' + y(v).toFixed(1)).join(' ') + '"/>');
+    $('pq-svg').innerHTML = s;
+    const f = r.list[0], l = r.list[2];
+    $('pq-note').innerHTML = 'In a shared FIFO an OTP waits behind the whole campaign backlog: up to ' + dur(f.maxLat) + '. Strict priority keeps OTPs instant but the campaign only gets leftover capacity. Separate lanes give a guaranteed floor to each' + (otp > C * rsv / 100 ? ', but <b>your reserved lane (' + big(C * rsv / 100) + '/s) is smaller than the OTP rate (' + otp + '/s)</b>, so OTPs queue anyway: size the lane from the transactional peak, or let lanes borrow idle capacity.' : '; the reserve is idle capacity most of the time, which is the price of isolation (or let the campaign lane borrow it while the transactional queue is empty).');
+    return r;
+  }
+  ['pq-b', 'pq-o', 'pq-c', 'pq-r'].forEach(id => { $(id).onchange = renderPq; });
+  ['pq-b', 'pq-o', 'pq-c', 'pq-r'].forEach(id => { $(id).oninput = () => { $('pq-bv').textContent = big(+$('pq-b').value * 1e6) + ' messages'; $('pq-ov').textContent = $('pq-o').value + '/s'; $('pq-cv').textContent = big(+$('pq-c').value) + '/s'; $('pq-rv').textContent = $('pq-r').value + '%'; }; });
+  renderPq();
+
+  /* ---------- 6. Broadcast cost & time ---------- */
+  function broadcast(aud, pushPct, emailPct, smsPrice, smsRate, emailRate) {
+    const smsPct = Math.max(0, 100 - pushPct - emailPct);
+    const ch = [
+      { id: 'push', name: 'Mobile push', n: aud * pushPct / 100, rate: 50000, price: 0, note: 'APNs / FCM are free; batch and multiplex' },
+      { id: 'email', name: 'Email', n: aud * emailPct / 100, rate: emailRate, price: 0.0001, note: 'rate set by domain / IP reputation and warm-up' },
+      { id: 'sms', name: 'SMS', n: aud * smsPct / 100, rate: smsRate, price: smsPrice, note: 'per-number throughput limits; registration rules' },
+      { id: 'inapp', name: 'In-app inbox (everyone)', n: aud, rate: 100000, price: 0.000001, note: 'database writes + real-time push to online users' }
+    ];
+    ch.forEach(c => { c.time = c.n / c.rate; c.cost = c.n * c.price; });
+    return { ch, smsPct, total: ch.reduce((a, c) => a + c.cost, 0), longest: Math.max(...ch.map(c => c.time)) };
+  }
+  const usd = v => v >= 1e6 ? '$' + (v / 1e6).toFixed(2) + 'M' : v >= 1000 ? '$' + (v / 1000).toFixed(1) + 'k' : '$' + v.toFixed(v < 10 ? 2 : 0);
+  function renderBc() {
+    let p = +$('bc-p').value, e = +$('bc-e').value;
+    if (p + e > 100) { e = 100 - p; $('bc-e').value = e; }
+    const aud = Math.round(Math.pow(10, +$('bc-a').value)), sp = +$('bc-sp').value, st = +$('bc-st').value, et = +$('bc-et').value;
+    const r = broadcast(aud, p, e, sp, st, et);
+    $('bc-av').textContent = big(aud) + ' users'; $('bc-pv').textContent = p + '%'; $('bc-ev').textContent = e + '%'; $('bc-s').value = r.smsPct; $('bc-sv').textContent = r.smsPct + '%'; $('bc-spv').textContent = '$' + sp.toFixed(3); $('bc-stv').textContent = st + '/s'; $('bc-etv').textContent = big(et) + '/s';
+    $('bc-table').innerHTML = '<tr><th>Channel</th><th>Messages</th><th>Throughput</th><th>Time to send</th><th>Cost</th><th>Note</th></tr>' +
+      r.ch.map(c => '<tr><td><b>' + c.name + '</b></td><td>' + big(c.n) + '</td><td>' + big(c.rate) + '/s</td><td class="' + (c.time === r.longest && c.time > 3600 ? 'bad' : c.time > 600 ? 'meh' : 'good') + '">' + (c.n ? dur(c.time) : '—') + '</td><td class="' + (c.cost === Math.max(...r.ch.map(x => x.cost)) && c.cost > 100 ? 'bad' : '') + '">' + usd(c.cost) + '</td><td>' + c.note + '</td></tr>').join('') +
+      '<tr><td><b>Total</b></td><td></td><td></td><td><b>' + dur(r.longest) + '</b></td><td><b>' + usd(r.total) + '</b></td><td>channels run in parallel</td></tr>';
+    const sms = r.ch[2];
+    $('bc-note').innerHTML = (sms.n > 0 ? 'SMS is ' + r.smsPct + '% of messages but ' + Math.round(sms.cost / Math.max(1e-9, r.total) * 100) + '% of the cost' + (sms.time === r.longest ? ' and the slowest channel' : '') + '. Keep SMS for OTPs and critical alerts, and push marketing to push, email and in-app. ' : 'No SMS: the campaign is nearly free, and email throughput sets the pace. ') +
+      'Prices and limits are illustrative: SMS prices vary by more than 10× between countries, and email throughput depends on your sending reputation.';
+    return r;
+  }
+  ['bc-a', 'bc-p', 'bc-e', 'bc-sp', 'bc-st', 'bc-et'].forEach(id => { $(id).oninput = renderBc; $(id).onchange = renderBc; });
+  renderBc();
+
+  window.__notifSim = { priority, broadcast };
+})();
+</script>
+</body>
+</html>
