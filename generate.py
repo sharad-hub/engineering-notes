@@ -460,7 +460,7 @@ def page(title, sub, accent, body, css, back=""):
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(title)}</title><link rel="stylesheet" href="{css}"></head>
 <body style="--accent:{accent}"><header><main style="padding:0">{back}<h1>{html.escape(title)}</h1><p>{html.escape(sub)}</p></main></header>
-<main>{body}</main><footer>Interview Prep · 14 yrs · .NET · Azure/AWS · Data · AI</footer></body></html>"""
+<main>{body}</main><footer>Engineering Notes · 14 yrs · .NET · Azure/AWS · Data · AI</footer></body></html>"""
 
 os.makedirs(ROOT, exist_ok=True)
 open(os.path.join(ROOT, "style.css"), "w", encoding="utf-8").write(CSS)
@@ -481,6 +481,6 @@ for idx, (slug, name, color, icon, secs) in enumerate(T, 1):
     cards.append(f'<a class="card" href="{folder}/index.html" style="--c:{color}"><div class="icon">{icon}</div>'
                  f'<h2>{html.escape(name)}</h2><div class="muted">{n} topics · {html.escape(", ".join(secs))}</div></a>')
 open(os.path.join(ROOT, "index.html"), "w", encoding="utf-8").write(
-    page("Interview Prep Hub", "Senior / Lead / Architect, 14 years of experience", "#4f46e5",
+    page("Engineering Notes", "Senior / Lead / Architect, 14 years of experience", "#4f46e5",
          '<div class="grid">' + "".join(cards) + "</div>", "style.css"))
 print("ok")

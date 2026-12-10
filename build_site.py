@@ -269,7 +269,7 @@ def topbar(root, crumb_html, with_panels):
                   '<button class="tb-btn" data-panel="toc" title="On this page">☰<span class="lbl">On this page</span></button>'
                   '<button class="tb-btn only-desktop" id="sx-btn-layout" title="Move the topics panel left / right">⇄</button>') if with_panels else ''
     return ('<div class="topbar" role="banner">'
-            '<a class="brand" href="' + root + 'index.html"><span class="logo">⎈</span><span class="bt">Interview Prep</span></a>'
+            '<a class="brand" href="' + root + 'index.html"><span class="logo">⎈</span><span class="bt">Engineering Notes</span></a>'
             + crumb_html +
             '<div class="search"><input id="sx-q" type="search" placeholder="Search lessons and questions  ( / )" autocomplete="off" aria-label="Search">'
             '<div class="results" id="sx-res"></div></div>'
@@ -468,7 +468,7 @@ def course_page(c, cd):
             '<li>💬 ' + str(st['qs']) + ' interview questions with answers</li>'
             '<li>☁️ Azure and AWS mappings</li><li>💾 Progress saved in this browser</li></ul></aside>')
     crumb = '<span class="crumb">/ ' + html.escape(c['title']) + '</span>'
-    return (head(c['title'] + ' · Interview Prep') +
+    return (head(c['title'] + ' · Engineering Notes') +
             '<link rel="stylesheet" href="../../style.css">\n<link rel="stylesheet" href="../../deep.css">\n<link rel="stylesheet" href="../assets/site.css">\n'
             '<style>:root{--c:#326ce5;--c-soft:#dbeafe}html[data-theme="dark"]{--c-soft:#172554}</style>\n</head>\n'
             '<body data-root="../" data-course-page="' + cd['id'] + '">\n' + topbar('../', crumb, False) +
@@ -482,7 +482,7 @@ def course_page(c, cd):
             '<p class="muted cc-sub">' + str(st['chapters']) + ' chapters · ' + str(st['lessons']) + ' lessons · about ' + str(st['hours']) + ' hours</p>'
             + ''.join(chapters) +
             '</div>' + side + '</div>\n'
-            '<footer class="muted cp-wrap" style="padding:30px 24px 60px">Built from the interview-prep deep dives · progress is saved in this browser</footer>\n'
+            '<footer class="muted cp-wrap" style="padding:30px 24px 60px">Built from the deep-dive lessons · progress is saved in this browser</footer>\n'
             '<script src="../assets/search-index.js"></script>\n<script src="../assets/site.js"></script>\n</body>\n</html>\n')
 
 
@@ -531,7 +531,7 @@ def home_page(data):
     uniq = [l for c in data['courses'] for l in c['lessons'] if not l['dup']]   # shared lessons counted once
     total = dict(lessons=len(uniq), sims=sum(l['sims'] for l in uniq), qs=sum(len(l['qs']) for l in uniq))
 
-    return (head('Interview Prep · Courses') +
+    return (head('Engineering Notes · Courses') +
             '<link rel="stylesheet" href="../style.css">\n<link rel="stylesheet" href="../deep.css">\n<link rel="stylesheet" href="assets/site.css">\n'
             '<style>:root{--c:#326ce5;--c-soft:#dbeafe}html[data-theme="dark"]{--c-soft:#172554}</style>\n</head>\n<body data-root="./">\n' +
             topbar('', '<span class="crumb">/ All courses</span>', False) +
@@ -543,7 +543,7 @@ def home_page(data):
             '<h2 id="index">🔎 Index</h2><div class="idx-tools"><input id="sx-filter" type="search" placeholder="Filter topics and questions…" aria-label="Filter index"></div>'
             '<h3>Topics A–Z</h3>' + az +
             '<h3 style="margin-top:34px">Interview questions by lesson</h3>' + qs +
-            '\n<footer class="muted">Built from the interview-prep deep dives · progress is saved in this browser</footer>\n</div>\n'
+            '\n<footer class="muted">Built from the deep-dive lessons · progress is saved in this browser</footer>\n</div>\n'
             '<script src="assets/search-index.js"></script>\n<script src="assets/site.js"></script>\n</body>\n</html>\n')
 
 
