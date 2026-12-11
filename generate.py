@@ -162,6 +162,10 @@ footer{text-align:center;color:var(--muted);padding:30px;font-size:.85rem}
 
 # Topic item text -> deep-dive page (relative to the topic folder)
 LINKS = {
+    "LLM costs too high": "cost-latency.html",
+    "Prompt injection risk": "guardrails-ai-security.html",
+    "PII leakage in responses": "guardrails-ai-security.html",
+    "Evaluation and guardrails": "evaluating-llm-apps.html",
     "Semantic Kernel / LangChain": "agent-frameworks-mcp.html",
     "Agents and tool calling": "tool-calling.html",
     "RAG chatbot wrong on 20% of questions": "advanced-rag.html",

@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LLM Cost and Latency Optimization: Tokens, Prompt Caching, Model Routing, Semantic Cache, Batch, Provisioned Throughput</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #65a30d; --c-soft: #ecfccb; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #1a2e05; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form label.ck { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .wf { display: grid; grid-template-columns: 190px 1fr 110px; gap: 8px; align-items: center; font-size: .8rem; margin: 4px 0; }
+  .wf .track { position: relative; height: 20px; background: var(--bg); border: 1px solid var(--border); border-radius: 5px; }
+  .wf .track div { position: absolute; top: 2px; bottom: 2px; border-radius: 3px; }
+  .wf .tot { background: var(--c); } .wf .cut { background: var(--ok-soft); border: 1px dashed var(--ok); }
+  .wf .v { font: 700 .8rem Consolas, monospace; text-align: right; }
+  .wf.zero { opacity: .45; }
+  h4 { margin: 14px 0 4px; }
+  .opts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 0; }
+  .opts div { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; font-size: .82rem; }
+  .opts div.best { border-color: var(--ok); background: var(--ok-soft); }
+  .opts b { display: block; font: 700 1rem Consolas, monospace; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } .wf { grid-template-columns: 110px 1fr 80px; } .opts { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#65a30d">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← AI &amp; ML topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>💸 Cost &amp; latency optimization</h1>
+    <p>Part 13 of the AI Engineering series. Where LLM money and time go and the levers that cut them: token economics, prompt caching, model routing and cascades, trimming context, semantic caching, batch APIs, streaming and time to first token, rate limits and 429s, and pay-as-you-go versus provisioned throughput. With a cost waterfall simulator that also tracks quality and latency</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#tokens">1. Token economics</a>
+    <a href="#levers">2. Cost levers</a>
+    <a href="#sim">3. Cost waterfall ▶</a>
+    <a href="#latency">4. Latency</a>
+    <a href="#limits">5. Rate limits and capacity</a>
+    <a href="#ptu">6. Pay-as-you-go vs provisioned ▶</a>
+    <a href="#qa">7. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="tokens">
+    <h2>1. Token economics</h2>
+    <p>API models are billed per million input and output tokens; output tokens typically cost 3–5× input tokens and are also what makes responses slow. A typical RAG request is input-heavy:</p>
+<pre>system prompt + instructions + few-shot     2,000 tokens   (same on every request)
+retrieved chunks: 10 × 350                  3,500 tokens
+conversation history + question               500 tokens
+output                                        500 tokens
+-------------------------------------------------------
+large model at $2.50 / $10 per 1M tokens:  6,000 × 2.5 + 500 × 10 = $0.020 per request
+100,000 requests a day                   ≈ $2,000 a day ≈ $60,000 a month</pre>
+    <p class="muted">Prices on this page are illustrative round numbers of the right order of magnitude for a large and a small model; check the current price sheet for your provider and region. Reasoning models also bill their hidden reasoning tokens as output.</p>
+    <ul>
+      <li><b>Measure first</b>: log input, cached and output tokens per request, per feature and per customer (gateway or OpenTelemetry), and compute cost per successful task, not per call.</li>
+      <li>Agents multiply cost: each step re-sends the growing context. Ten steps of 8k tokens is 80k input tokens for one task.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="levers">
+    <h2>2. Cost levers</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Lever</th><th>How</th><th>Typical saving</th><th>Risk</th></tr>
+      <tr><td><b>Prompt caching</b></td><td>Put static content (system prompt, tools, documents) first and keep it byte-identical; providers bill cached prefix tokens at a discount (automatic on OpenAI/Azure OpenAI above ~1k tokens; explicit cache points on Anthropic and Bedrock)</td><td>50–90% off the cached part, lower TTFT</td><td>None if prefix is stable; dynamic content at the start breaks it</td></tr>
+      <tr><td><b>Model routing / cascade</b></td><td>Send simple requests to a small model; classify first or try small and escalate on low confidence or failed validation</td><td>Small models are ~10–20× cheaper</td><td>Quality drop on misrouted hard requests — evaluate per category</td></tr>
+      <tr><td><b>Trim context</b></td><td>Fewer, better chunks via reranking; summarise history; shorter instructions</td><td>Proportional to tokens removed</td><td>Recall drops if you cut too far</td></tr>
+      <tr><td><b>Shorter outputs</b></td><td>Ask for concise answers, max_tokens, structured output instead of prose</td><td>Output is the expensive side</td><td>Truncated or unhelpful answers</td></tr>
+      <tr><td><b>Semantic cache</b></td><td>Embed the question; if a previous question is very similar, return its answer (Redis, APIM semantic caching)</td><td>Hit rate × cost</td><td>Wrong answer for similar-but-different questions, stale or personalised data</td></tr>
+      <tr><td><b>Batch API</b></td><td>Submit offline work (classification, enrichment, evals) as a batch with a 24-hour window</td><td>~50%</td><td>Not for interactive use</td></tr>
+      <tr><td><b>Fine-tune or distil</b></td><td>Train a small model on the large model’s outputs for a narrow task</td><td>Large, at volume</td><td>Training and maintenance effort (lesson 16)</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="sim">
+    <h2>3. Cost waterfall ▶</h2>
+    <p class="lead">The RAG assistant from section 1, at 100,000 requests a day on a large model. Apply levers one by one and watch the monthly bill — and the quality and latency, because each lever can be pushed too far.</p>
+    <div class="form">
+      <label><span>Requests per day <b id="c-rv"></b></span><input type="range" id="c-r" min="10000" max="1000000" step="10000" value="100000"></label>
+      <label><span>Retrieved chunks (k) <b id="c-kv"></b></span><input type="range" id="c-k" min="2" max="12" step="1" value="10"></label>
+      <label><span>Output token target <b id="c-ov"></b></span><input type="range" id="c-o" min="100" max="800" step="50" value="500"></label>
+      <label><span>Traffic routed to small model <b id="c-sv"></b></span><input type="range" id="c-s" min="0" max="90" step="5" value="0"></label>
+      <label><span>Semantic cache hit rate <b id="c-hv"></b></span><input type="range" id="c-h" min="0" max="40" step="5" value="0"></label>
+      <label><span>Offline share sent via Batch API <b id="c-bv"></b></span><input type="range" id="c-b" min="0" max="40" step="5" value="0"></label>
+      <label class="ck"><input type="checkbox" id="c-c"> Prompt caching (stable 2,000-token prefix, 75% discount on cached tokens)</label>
+    </div>
+    <div class="row"><button class="btn sec" id="c-reset">Baseline</button><button class="btn" id="c-good">Sensible optimisation</button><button class="btn sec" id="c-max">Push everything to the max</button></div>
+    <div class="kpis" id="c-kpis"></div>
+    <div id="c-wf"></div>
+    <div class="simnote" id="c-note"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="latency">
+    <h2>4. Latency</h2>
+    <ul>
+      <li><b>Time to first token (TTFT)</b> grows with input length (prefill); <b>time per output token</b> sets the rest. Total ≈ TTFT + output tokens ÷ tokens per second. A 500-token answer at 60 tokens/s takes over 8 seconds; at 150 tokens/s about 3.</li>
+      <li><b>Stream</b> responses (server-sent events) so users see text after the TTFT, not after the full answer. With structured output, stream partial JSON or show progress.</li>
+      <li><b>Fewer sequential calls</b>: run retrieval, classification and guardrails in parallel; merge steps; avoid an agent loop when a fixed workflow will do.</li>
+      <li><b>Shorter input and output</b>, prompt caching (cuts prefill time for the cached prefix), smaller or faster models for sub-steps, and regional deployments close to users.</li>
+      <li><b>Measure p50 and p95</b> per step with tracing; agent and tool latency dominates more often than the model itself.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="limits">
+    <h2>5. Rate limits and capacity</h2>
+    <ul>
+      <li>Quotas are in <b>tokens per minute (TPM)</b> and requests per minute per deployment and region. Exceeding them returns <b>HTTP 429</b> with a <code>retry-after</code> header.</li>
+      <li>Handle 429 with <b>exponential backoff and jitter</b> honouring retry-after (Azure SDKs and Polly/Microsoft.Extensions.Http.Resilience do this); set max_tokens realistically because quota is reserved for the requested maximum.</li>
+      <li><b>Spread load</b> across deployments and regions behind a gateway: Azure API Management’s AI gateway can load-balance across Azure OpenAI backends with circuit breakers, prioritise PTU and spill to pay-as-you-go, enforce per-consumer token limits, and emit token metrics. On AWS, Bedrock cross-region inference profiles route automatically.</li>
+      <li>Separate interactive and batch traffic so a backfill job can’t starve users.</li>
+    </ul>
+<pre><span class="kw">// .NET — resilient client with retry on 429 honouring Retry-After</span>
+builder.Services.AddHttpClient("aoai").AddStandardResilienceHandler(o =&gt;
+{
+    o.Retry.MaxRetryAttempts = 5;
+    o.Retry.BackoffType = DelayBackoffType.Exponential;
+    o.Retry.UseJitter = true;            // Retry-After is honoured automatically
+    o.AttemptTimeout.Timeout = TimeSpan.FromSeconds(60);
+    o.TotalRequestTimeout.Timeout = TimeSpan.FromSeconds(180);
+});</pre>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="ptu">
+    <h2>6. Pay-as-you-go vs provisioned ▶</h2>
+    <p>Provisioned throughput (Azure OpenAI PTU, Bedrock Provisioned Throughput) reserves model capacity for a fixed hourly or monthly price, with predictable latency and no noisy neighbours. You must size it for your <b>peak</b>, so it pays off when traffic is steady. A common pattern is PTU for the baseline plus pay-as-you-go spillover for peaks.</p>
+    <div class="form">
+      <label><span>Pay-as-you-go spend if all on demand <b id="p-mv"></b></span><input type="range" id="p-m" min="5000" max="200000" step="5000" value="60000"></label>
+      <label><span>Peak-to-average traffic ratio <b id="p-rv"></b></span><input type="range" id="p-r" min="1" max="6" step="0.25" value="2"></label>
+    </div>
+    <div class="opts" id="p-opts"></div>
+    <div class="simnote" id="p-note"></div>
+    <p class="muted">Illustrative assumption: reserved capacity running at 100% utilization costs 45% of the same tokens on pay-as-you-go. Real break-even depends on model, region, term commitment and discounts.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="qa">
+    <h2>7. Interview Q&amp;A</h2>
+    <details><summary>Your LLM costs are too high. What do you do?</summary>Measure first: tokens and cost per request, feature and customer, and where tokens go (system prompt, retrieved context, history, output, agent steps). Then apply levers in order of risk: prompt caching with a stable prefix, trimming context with reranking, concise outputs, routing simple traffic to a smaller model, semantic caching for repetitive questions, Batch API for offline work, and provisioned capacity if load is steady. Re-run evals after each change so quality doesn’t silently drop.</details>
+    <details><summary>How does prompt caching work and how do you get a high hit rate?</summary>The provider caches the processed prefix of a prompt; later requests with an identical prefix reuse it, billing those tokens at a discount and reducing TTFT. Put static content first (system prompt, tool definitions, fixed documents) and variable content (user question, timestamps, retrieved chunks) last; never put a timestamp or request ID at the top. Caches expire after minutes of inactivity.</details>
+    <details><summary>How do you reduce perceived latency of a chatbot?</summary>Stream tokens, shorten input to cut TTFT, cache prefixes, run independent steps in parallel, use smaller models for intermediate steps like classification or query rewriting, keep answers concise, and show progress for tool calls. Measure TTFT and total latency at p95.</details>
+    <details><summary>How do you handle 429 errors from Azure OpenAI in production?</summary>Retry with exponential backoff and jitter honouring retry-after, set realistic max_tokens, spread traffic across deployments and regions behind a gateway (APIM with load balancing and circuit breakers), use PTU for baseline with pay-as-you-go spillover, separate batch from interactive traffic, and apply per-consumer token limits so one client can’t exhaust the quota.</details>
+    <details><summary>When does provisioned throughput make sense?</summary>When traffic is high and steady enough that reserved capacity is well utilized, or when you need predictable latency. Size for peak (or for baseline with spillover), compare the reserved price with pay-as-you-go at your actual utilization, and watch utilization metrics after go-live.</details>
+    <details><summary>What are the risks of a semantic cache?</summary>Returning a cached answer for a question that is similar but different (“cancel my order” vs “cancel my subscription”), stale answers after the source changes, and leaking personalised answers between users. Use a high similarity threshold, scope the cache by user or tenant when answers are personal, set TTLs and invalidate on content updates, and only cache general, non-personal questions.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const P = { L: { in: 2.5, out: 10, tps: 60 }, S: { in: 0.15, out: 0.6, tps: 150 } }, SYS = 2000, CH = 350, HIST = 500, CACHE_DISC = 0.75, BATCH_DISC = 0.5;
+  const BASE = { r: 100000, k: 10, o: 500, s: 0, h: 0, b: 0, c: false };
+  function perReq(x, model) {
+    const p = P[model], cachedTok = x.c ? SYS * 0.9 : 0, inTok = SYS + x.k * CH + HIST;
+    return ((inTok - cachedTok) * p.in + cachedTok * p.in * (1 - CACHE_DISC) + x.o * p.out) / 1e6;
+  }
+  function monthly(x) {
+    const miss = 1 - x.h / 100, small = x.s / 100, batch = x.b / 100;
+    const per = small * perReq(x, 'S') + (1 - small) * perReq(x, 'L');
+    return x.r * 30 * miss * per * (1 - batch * BATCH_DISC) + x.r * 30 * 0.00000002 * 200 * (x.h > 0 ? 1 : 0);
+  }
+  function quality(x) {
+    let q = 100;
+    if (x.k < 6) q -= (6 - x.k) * 3.5;
+    if (x.o < 300) q -= (300 - x.o) / 20;
+    q -= Math.min(x.s, 60) * 0.03 + Math.max(0, x.s - 60) * 0.45;
+    q -= Math.max(0, x.h - 20) * 0.35;
+    return Math.max(0, q);
+  }
+  function latency(x) {
+    const ttft = m => 0.25 + (SYS * (x.c ? 0.15 : 1) + x.k * CH + HIST) * (m === 'L' ? 0.00008 : 0.00004);
+    const tot = m => ttft(m) + x.o / P[m].tps;
+    const small = x.s / 100, hit = x.h / 100;
+    const mix = f => (1 - hit) * (small * f('S') + (1 - small) * f('L')) + hit * 0.05;
+    return { ttft: mix(ttft), total: mix(tot) };
+  }
+  function model(x) {
+    const steps = [['Baseline', BASE], ['Trim RAG chunks', { ...BASE, k: x.k }], ['Shorter outputs', { ...BASE, k: x.k, o: x.o }], ['Prompt caching', { ...BASE, k: x.k, o: x.o, c: x.c }], ['Route to small model', { ...BASE, k: x.k, o: x.o, c: x.c, s: x.s }], ['Semantic cache', { ...BASE, k: x.k, o: x.o, c: x.c, s: x.s, h: x.h }], ['Batch API (offline)', { ...BASE, k: x.k, o: x.o, c: x.c, s: x.s, h: x.h, b: x.b }]]
+      .map(([n, cfg]) => [n, monthly({ ...cfg, r: x.r })]);
+    return { steps, base: steps[0][1], final: steps[steps.length - 1][1], quality: quality(x), lat: latency(x), latBase: latency({ ...BASE }), perReq: steps[steps.length - 1][1] / (x.r * 30) };
+  }
+  const money = v => v >= 1e6 ? '$' + (v / 1e6).toFixed(2) + 'M' : v >= 1e3 ? '$' + (v / 1e3).toFixed(1) + 'k' : '$' + v.toFixed(0);
+  const S = id => +$(id).value;
+  function read() { return { r: S('c-r') || 100000, k: S('c-k') || 10, o: S('c-o') || 500, s: S('c-s'), h: S('c-h'), b: S('c-b'), c: $('c-c').checked }; }
+  function draw() {
+    const x = read(), m = model(x);
+    $('c-rv').textContent = x.r.toLocaleString('en-US'); $('c-kv').textContent = x.k + ' (' + (x.k * CH).toLocaleString('en-US') + ' tokens)'; $('c-ov').textContent = x.o; $('c-sv').textContent = x.s + '%'; $('c-hv').textContent = x.h + '%'; $('c-bv').textContent = x.b + '%';
+    const qc = m.quality >= 97 ? 'var(--ok)' : m.quality >= 90 ? 'var(--warn)' : 'var(--bad)';
+    $('c-kpis').innerHTML = '<div class="kpi"><small>Monthly cost</small><b>' + money(m.final) + '</b><i>was ' + money(m.base) + ' (−' + (100 * (1 - m.final / m.base)).toFixed(0) + '%)</i></div><div class="kpi"><small>Cost per request</small><b>$' + m.perReq.toFixed(4) + '</b></div>' +
+      '<div class="kpi"><small>Quality index (eval suite)</small><b style="color:' + qc + '">' + m.quality.toFixed(0) + '</b><i>baseline 100</i></div><div class="kpi"><small>Avg TTFT / full answer</small><b>' + m.lat.ttft.toFixed(2) + 's / ' + m.lat.total.toFixed(1) + 's</b><i>was ' + m.latBase.ttft.toFixed(2) + 's / ' + m.latBase.total.toFixed(1) + 's</i></div>';
+    const max = m.base;
+    $('c-wf').innerHTML = m.steps.map(([n, v], i) => {
+      const prev = i ? m.steps[i - 1][1] : v, cut = prev - v;
+      return '<div class="wf' + (i && cut < 1 ? ' zero' : '') + '"><span>' + n + '</span><div class="track"><div class="tot" style="left:0;width:' + (100 * v / max).toFixed(1) + '%"></div>' + (i && cut > 0 ? '<div class="cut" style="left:' + (100 * v / max).toFixed(1) + '%;width:' + (100 * cut / max).toFixed(1) + '%"></div>' : '') + '</div><span class="v">' + (i ? (cut >= 1 ? '−' + money(cut) : '—') : money(v)) + '</span></div>';
+    }).join('') + '<div class="wf"><b>Final</b><div class="track"><div class="tot" style="left:0;width:' + (100 * m.final / max).toFixed(1) + '%"></div></div><b class="v">' + money(m.final) + '</b></div>';
+    const warn = [];
+    if (x.k < 6) warn.push('k = ' + x.k + ' drops retrieval recall — answers start missing facts');
+    if (x.o < 300) warn.push('a ' + x.o + '-token cap truncates multi-step answers');
+    if (x.s > 60) warn.push(x.s + '% routing sends hard questions to the small model (only ~60% of traffic is simple)');
+    if (x.h > 20) warn.push('a ' + x.h + '% semantic-cache hit rate means a loose similarity threshold — similar-but-different questions get wrong cached answers');
+    $('c-note').innerHTML = warn.length ? '<b>Quality warning:</b> ' + warn.join('; ') + '. Cheaper is not better if the eval suite fails.' :
+      m.final < m.base * 0.5 ? 'Cost down ' + (100 * (1 - m.final / m.base)).toFixed(0) + '% with quality held at ' + m.quality.toFixed(0) + '. Biggest wins usually come from routing simple traffic to a small model and caching the static prefix; trimming context and output also cuts latency.' :
+      'Try the levers. Notice that output tokens cost 4× input here, and that the static 2,000-token prefix is paid on every request unless cached.';
+    return m;
+  }
+  ['c-r', 'c-k', 'c-o', 'c-s', 'c-h', 'c-b'].forEach(id => $(id).oninput = draw); $('c-c').onchange = draw;
+  const setC = v => { $('c-k').value = v.k; $('c-o').value = v.o; $('c-s').value = v.s; $('c-h').value = v.h; $('c-b').value = v.b; $('c-c').checked = v.c; draw(); };
+  $('c-reset').onclick = () => setC(BASE);
+  $('c-good').onclick = () => setC({ k: 6, o: 350, s: 55, h: 15, b: 15, c: true });
+  $('c-max').onclick = () => setC({ k: 2, o: 100, s: 90, h: 40, b: 40, c: true });
+  draw();
+
+  // ---------- PTU ----------
+  const RES = 0.45;
+  function ptu(payg, ratio) {
+    const all = payg * ratio * RES;
+    const overflow = (1 - 1 / ratio) * 0.35;
+    const hybrid = payg * RES + payg * overflow;
+    const opts = [['All pay-as-you-go', payg, 'Elastic, no commitment, latency varies with shared load; 429s at quota'], ['All provisioned (sized for peak)', all, 'Predictable latency; idle capacity off-peak (' + (100 / ratio).toFixed(0) + '% average utilization)'], ['Provisioned baseline + pay-as-you-go spillover', hybrid, 'Reserved capacity sized for average load, peaks overflow via the gateway']];
+    const best = opts.reduce((a, b) => b[1] < a[1] ? b : a);
+    return { opts, best: best[0], breakEven: 1 / RES };
+  }
+  function drawPtu() {
+    const pm = S('p-m') || 60000, pr = S('p-r') || 2, r = ptu(pm, pr);
+    $('p-mv').textContent = money(pm) + '/mo'; $('p-rv').textContent = pr.toFixed(2) + '×';
+    $('p-opts').innerHTML = r.opts.map(o => '<div class="' + (o[0] === r.best ? 'best' : '') + '">' + o[0] + '<b>' + money(o[1]) + '/mo</b><small class="muted">' + o[2] + '</small></div>').join('');
+    $('p-note').innerHTML = pr < r.breakEven ? 'Traffic is steady (peak only ' + pr + '× average), so reserved capacity stays busy and is cheaper than pay-as-you-go. Break-even here is a peak-to-average ratio of about ' + r.breakEven.toFixed(1) + '×.' :
+      'Traffic is spiky (peak ' + pr + '× average): capacity sized for peak sits idle most of the day, so all-provisioned costs more than pay-as-you-go. A provisioned baseline with spillover, or plain pay-as-you-go, wins.';
+    return r;
+  }
+  ['p-m', 'p-r'].forEach(id => $(id).oninput = drawPtu);
+  drawPtu();
+
+  window.__costSim = { model, quality, latency, ptu, perReq };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Evaluating LLM Applications: Eval Datasets, LLM-as-Judge, RAG Metrics, Regression Gates, Online Evaluation</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #be185d; --c-soft: #fce7f3; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #500724; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .cat { display: grid; grid-template-columns: 150px 1fr 70px; gap: 8px; align-items: center; font-size: .8rem; margin: 6px 0; }
+  .cat .bars { position: relative; height: 30px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+  .cat .bars div { position: absolute; left: 0; height: 12px; border-radius: 3px; }
+  .cat .bars .v1 { top: 2px; background: var(--idle); } .cat .bars .v2 { top: 15px; background: var(--c); }
+  .cat .bars .ci { position: absolute; height: 2px; background: var(--text); opacity: .55; }
+  .cat .d { font: 700 .82rem Consolas, monospace; text-align: right; }
+  .verdict { font-size: 1.05rem; font-weight: 800; padding: 8px 12px; border-radius: 10px; margin: 8px 0; }
+  .verdict.ship { background: var(--ok-soft); color: var(--ok); } .verdict.block { background: var(--bad-soft); color: var(--bad); } .verdict.wait { background: var(--warn-soft); color: var(--warn); }
+  table.cm { width: auto; font-size: .84rem; } table.cm td, table.cm th { text-align: center; padding: 6px 12px; } table.cm th { font-style: normal; color: var(--text); }
+  td.ag { background: var(--ok-soft); font-weight: 700; } td.dis { background: var(--bad-soft); font-weight: 700; }
+  .pyr { display: grid; gap: 6px; margin: 10px 0; }
+  .pyr div { border: 1px solid var(--c); background: var(--c-soft); border-radius: 10px; padding: 7px 12px; font-size: .84rem; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } .cat { grid-template-columns: 100px 1fr 56px; } }
+</style>
+</head>
+<body style="--accent:#be185d">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← AI &amp; ML topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>📏 Evaluating LLM applications</h1>
+    <p>Part 11 of the AI Engineering series. How to know whether an LLM feature works and whether a change made it better: building evaluation datasets, code-based checks, LLM-as-judge and its biases, RAG and agent metrics, statistics for small test sets, regression gates in CI, and online evaluation with real users. With a release-gate simulator and a judge-calibration lab</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#why">1. Why evals are the core skill</a>
+    <a href="#data">2. Building the dataset</a>
+    <a href="#metrics">3. Kinds of checks</a>
+    <a href="#rag">4. RAG and agent metrics</a>
+    <a href="#gate">5. Release gate ▶</a>
+    <a href="#judge">6. LLM-as-judge</a>
+    <a href="#cal">7. Judge calibration ▶</a>
+    <a href="#online">8. Online evaluation and tools</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="why">
+    <h2>1. Why evals are the core skill</h2>
+    <p>LLM output is non-deterministic and open-ended, and small changes — a prompt edit, a new model version, a different chunk size — can fix one case and break five others. Without an evaluation suite you are shipping on vibes. Teams that ship reliable AI features treat <b>evals as the test suite</b>: every change runs against it, and production failures become new cases.</p>
+    <div class="pyr">
+      <div><b>Level 1 — code checks on every commit</b>: format, schema, forbidden content, citations present, tool called correctly. Fast, cheap, deterministic.</div>
+      <div><b>Level 2 — model-graded and reference-based evals</b> before every release: correctness, groundedness, helpfulness against a golden dataset, with an LLM judge calibrated against humans.</div>
+      <div><b>Level 3 — human review and online metrics</b>: expert review of samples, user feedback, A/B tests, business KPIs.</div>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="data">
+    <h2>2. Building the dataset</h2>
+    <ul>
+      <li><b>Start from real inputs</b>: production logs, support tickets, search queries, questions from SMEs. Synthetic data (LLM-generated questions from your documents) fills gaps but tends to be easier and cleaner than reality.</li>
+      <li><b>Cover categories and edge cases</b>: each intent or document type, ambiguous questions, out-of-scope questions (the right answer is “I can’t help with that”), adversarial inputs, other languages, long inputs.</li>
+      <li><b>Expected outputs</b>: a reference answer, key facts that must appear, the relevant source documents, the expected tool calls, or a rubric — whatever can be checked.</li>
+      <li><b>Size</b>: 50–100 good cases catch big problems; detecting a 5-point change reliably needs several hundred (see the simulator). Track results per category.</li>
+      <li><b>Keep it alive</b>: version the dataset, add every production failure as a case, retire stale ones, keep a held-out set you don’t tune on.</li>
+      <li><b>Error analysis first</b>: read 50–100 real outputs, write down failure modes, then build checks for the failure modes that actually occur.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="metrics">
+    <h2>3. Kinds of checks</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Type</th><th>Examples</th><th>Strengths / limits</th></tr>
+      <tr><td><b>Code-based assertions</b></td><td>Valid JSON against schema, contains a citation, no PII pattern, length limit, correct tool and arguments, SQL executes and returns expected rows</td><td>Deterministic, free, fast. Can’t judge meaning.</td></tr>
+      <tr><td><b>Reference-based</b></td><td>Exact match, F1 over tokens, required key facts present, semantic similarity to the reference answer</td><td>Good for extraction and classification; poor for open-ended answers that can be phrased many ways.</td></tr>
+      <tr><td><b>LLM-as-judge</b></td><td>Rubric scoring (correct? complete? grounded? tone?), pairwise comparison of two versions</td><td>Scales human judgement; has biases and must be calibrated.</td></tr>
+      <tr><td><b>Human review</b></td><td>Domain experts grade samples, label disagreements</td><td>Ground truth for subtle quality; slow and expensive.</td></tr>
+      <tr><td><b>Operational</b></td><td>Latency p50/p95, cost per request, error and refusal rate</td><td>Always measure alongside quality.</td></tr>
+    </table></div>
+    <p>Prefer <b>binary pass/fail</b> criteria (“mentions the 30-day limit”, “no claim unsupported by sources”) over 1–10 scores: they are more consistent for both humans and judges, and easier to act on.</p>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="rag">
+    <h2>4. RAG and agent metrics</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Metric</th><th>Question it answers</th><th>Needs</th></tr>
+      <tr><td><b>Retrieval recall@k / context recall</b></td><td>Did the passages needed for the answer reach the prompt?</td><td>Labelled relevant documents or a reference answer</td></tr>
+      <tr><td><b>Context precision / relevance</b></td><td>How much of the retrieved context is relevant?</td><td>Judge or labels</td></tr>
+      <tr><td><b>Groundedness / faithfulness</b></td><td>Is every claim in the answer supported by the retrieved context?</td><td>Answer + context (no reference needed)</td></tr>
+      <tr><td><b>Answer relevance</b></td><td>Does the answer address the question?</td><td>Question + answer</td></tr>
+      <tr><td><b>Answer correctness</b></td><td>Does it match the reference facts?</td><td>Reference answer</td></tr>
+      <tr><td><b>Agent task success</b></td><td>Did the final state match the goal (ticket created with the right fields, tests pass)?</td><td>Checkable environment state</td></tr>
+      <tr><td><b>Tool-call accuracy, steps, cost per success</b></td><td>Right tools with right arguments, efficiently?</td><td>Traces</td></tr>
+    </table></div>
+    <p>Separate the stages: low recall means fix retrieval; good recall but low groundedness means fix the prompt or model. Libraries such as Ragas, DeepEval and the Azure AI Foundry and Bedrock evaluators implement these metrics.</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="gate">
+    <h2>5. Release gate ▶</h2>
+    <p class="lead">Prompt v2 is being compared with v1 on a support assistant’s eval set with five categories. True pass rates are hidden; each run samples the test set. Change the dataset size and gate rules and decide whether v2 can ship.</p>
+    <div class="form">
+      <label><span>Test cases per category <b id="g-nv"></b></span><input type="range" id="g-n" min="10" max="500" step="10" value="10"></label>
+      <label><span>Block if any category drops more than <b id="g-tv"></b></span><input type="range" id="g-t" min="2" max="20" step="1" value="5"></label>
+      <label><span>Sample (re-run the evaluation) <b id="g-sv"></b></span><input type="range" id="g-s" min="1" max="20" step="1" value="1"></label>
+    </div>
+    <div class="kpis" id="g-kpis"></div>
+    <div id="g-cats"></div>
+    <div class="verdict" id="g-verdict"></div>
+    <div class="simnote" id="g-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="judge">
+    <h2>6. LLM-as-judge</h2>
+    <ul>
+      <li><b>Write a specific rubric</b>: what counts as correct, what is a critical error, with a few graded examples. Ask for reasoning before the verdict and a binary or small-scale output.</li>
+      <li><b>Give the judge what it needs</b>: the reference answer or key facts, the retrieved context for groundedness, the user question.</li>
+      <li><b>Known biases</b>: <b>position</b> (prefers the first or second option in pairwise comparisons — evaluate both orders), <b>verbosity</b> (prefers longer answers), <b>self-preference</b> (prefers its own model family’s style), leniency.</li>
+      <li><b>Calibrate</b>: have humans label 50–200 cases, measure agreement (accuracy, Cohen’s κ, precision/recall on “fail”), iterate on the rubric until agreement is close to human–human agreement. Re-check when you change judge model.</li>
+      <li>Use a strong model as judge, possibly a different family from the one being evaluated; pin its version.</li>
+    </ul>
+<pre>You are grading an answer from an HR policy assistant.
+Question: {question}
+Reference facts: {facts}
+Answer: {answer}
+Criteria — the answer FAILS if any is true:
+1. It states a fact that contradicts the reference facts.
+2. It omits a reference fact the question asks about.
+3. It invents a policy, number or deadline not in the reference.
+Length and style do not matter.
+Think step by step, then output JSON: {"reasoning": "...", "verdict": "pass" | "fail", "failed_criteria": [..]}</pre>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="cal">
+    <h2>7. Judge calibration ▶</h2>
+    <p class="lead">60 answers labelled by human experts (half correct, half wrong; some long, some short). Compare a vague judge prompt with a specific rubric and reference facts, and test position bias in pairwise mode.</p>
+    <div class="form">
+      <label><span>Judge prompt</span><select id="j-p"><option value="vague">Vague: “Rate if this answer is good”</option><option value="rubric">Specific rubric + reference facts</option></select></label>
+      <label><span>Mode</span><select id="j-m"><option value="single">Single answer, pass / fail</option><option value="pair">Pairwise, A vs B (both orders)</option></select></label>
+    </div>
+    <div class="kpis" id="j-kpis"></div>
+    <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start"><table class="cm" id="j-cm"></table><div class="simnote" id="j-note" style="flex:1;min-width:260px;margin-top:0"></div></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="online">
+    <h2>8. Online evaluation and tools</h2>
+    <ul>
+      <li><b>User signals</b>: thumbs up/down with reason, edits to generated text, copy events, follow-up questions that rephrase (dissatisfaction), escalations to humans.</li>
+      <li><b>Sampled production scoring</b>: run groundedness and safety evaluators on a sample of live traffic; alert on drift.</li>
+      <li><b>A/B tests and shadow mode</b>: route a share of traffic to the new version (or run it silently) and compare quality, cost, latency and business metrics.</li>
+      <li><b>Close the loop</b>: failures found online go into the offline dataset.</li>
+      <li><b>Tools</b>: Azure AI Foundry evaluations (built-in quality, RAG, safety and agent evaluators, CI integration), Amazon Bedrock evaluations (model and knowledge-base evaluation with LLM judges), MLflow GenAI evaluation, LangSmith, Langfuse, Ragas, DeepEval, promptfoo.</li>
+    </ul>
+<pre><span class="kw"># CI step: block the merge when quality regresses</span>
+- run: promptfoo eval -c evals/support.yaml --output results.json
+- run: python evals/gate.py results.json --baseline main --max-category-drop 5 --min-groundedness 0.95</pre>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>How do you evaluate an LLM application?</summary>Build a dataset of real, categorized inputs with expected outputs or criteria; run code-based checks for format and hard rules, reference-based or LLM-judge metrics for quality (calibrated against human labels), and track latency and cost. Run it on every change in CI with gates per category, review samples manually, and monitor production with user feedback and sampled online evaluation, feeding failures back into the dataset.</details>
+    <details><summary>What is LLM-as-judge and what are its pitfalls?</summary>Using a model to grade outputs against a rubric or compare two outputs. Pitfalls: position, verbosity and self-preference bias, leniency, inconsistency with vague rubrics, and drift when the judge model changes. Mitigate with specific binary criteria, reference facts, both orders in pairwise mode, a pinned strong judge model, and measured agreement with human labels.</details>
+    <details><summary>How do you evaluate RAG specifically?</summary>Separately for retrieval and generation: retrieval recall@k and context precision using labelled relevant documents; groundedness (are claims supported by the retrieved context), answer relevance and correctness against references for generation. Include unanswerable questions and check the system declines them.</details>
+    <details><summary>Your new prompt improves the average score by 3 points. Do you ship it?</summary>Not on the average alone. Check per-category results for regressions, whether the difference is larger than the noise of the test set (confidence intervals, repeated runs), cost and latency changes, and safety metrics. With 50 cases a 3-point difference is usually noise; you need more cases or repeated runs.</details>
+    <details><summary>How do you get ground truth when you have no labelled data?</summary>Start with error analysis on real outputs, have domain experts write reference answers or key facts for a seed set, generate synthetic questions from documents and have experts review them, mine production feedback (thumbs down, escalations), and use pairwise preference labels, which are easier for humans than absolute scores.</details>
+    <details><summary>How do you evaluate an agent?</summary>On realistic tasks with checkable end states (records created, tests passing, correct final answer), run several times per task because of randomness, and measure success rate, steps, cost and latency per success, tool-call correctness, and policy violations. Inspect failing trajectories in traces and turn them into regression cases.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  function mulberry(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  // ---------- release gate ----------
+  const CATS = [['Orders & delivery', 0.82, 0.88], ['Refunds', 0.86, 0.74], ['Account & login', 0.78, 0.84], ['Product questions', 0.74, 0.80], ['Out of scope', 0.90, 0.91]];
+  const wilson = (k, n) => { const z = 1.96, p = k / n, d = 1 + z * z / n, c = (p + z * z / (2 * n)) / d, h = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d; return [Math.max(0, c - h), Math.min(1, c + h)]; };
+  function gate(n, thr, sample) {
+    const rnd = mulberry(1000 + sample * 7919);
+    const rows = CATS.map(([name, p1, p2]) => {
+      let a = 0, b = 0; for (let i = 0; i < n; i++) { if (rnd() < p1) a++; if (rnd() < p2) b++; }
+      const d = (b - a) / n, se = Math.sqrt((p1 * (1 - p1) + p2 * (1 - p2)) / n);
+      return { name, v1: a / n, v2: b / n, ci1: wilson(a, n), ci2: wilson(b, n), d, sig: Math.abs(d) > 1.96 * Math.sqrt(((a / n) * (1 - a / n) + (b / n) * (1 - b / n)) / n + 1e-9), trueD: p2 - p1 };
+    });
+    const avg1 = rows.reduce((s, r) => s + r.v1, 0) / rows.length, avg2 = rows.reduce((s, r) => s + r.v2, 0) / rows.length;
+    const drops = rows.filter(r => -r.d * 100 > thr);
+    const sigDrops = drops.filter(r => r.sig);
+    const verdict = drops.length ? (sigDrops.length ? 'block' : 'wait') : (avg2 > avg1 ? 'ship' : 'block');
+    return { rows, avg1, avg2, drops, sigDrops, verdict };
+  }
+  function drawGate() {
+    const n = +$('g-n').value || 10, thr = +$('g-t').value || 5, s = +$('g-s').value || 1;
+    $('g-nv').textContent = n + ' (' + n * 5 + ' total)'; $('g-tv').textContent = thr + ' pts'; $('g-sv').textContent = '#' + s;
+    const r = gate(n, thr, s), pct = v => (v * 100).toFixed(0) + '%';
+    $('g-kpis').innerHTML = '<div class="kpi"><small>v1 average</small><b>' + pct(r.avg1) + '</b></div><div class="kpi"><small>v2 average</small><b>' + pct(r.avg2) + '</b><i>' + ((r.avg2 - r.avg1) * 100 >= 0 ? '+' : '') + ((r.avg2 - r.avg1) * 100).toFixed(1) + ' pts</i></div>' +
+      '<div class="kpi"><small>Categories over the drop limit</small><b>' + r.drops.length + '</b><i>' + r.sigDrops.length + ' statistically significant</i></div><div class="kpi"><small>95% CI width per category</small><b>±' + ((r.rows[0].ci2[1] - r.rows[0].ci2[0]) * 50).toFixed(0) + ' pts</b><i>shrinks with √n</i></div>';
+    const X = v => (v * 100).toFixed(1) + '%';
+    $('g-cats').innerHTML = '<div class="cat" style="color:var(--muted);font-size:.74rem"><span>category</span><span>grey = v1, colour = v2, line = 95% interval</span><span>v2 − v1</span></div>' + r.rows.map(x => '<div class="cat"><span>' + x.name + '</span><div class="bars"><div class="v1" style="width:' + X(x.v1) + '"></div><div class="v2" style="width:' + X(x.v2) + '"></div><span class="ci" style="top:8px;left:' + X(x.ci1[0]) + ';width:' + X(x.ci1[1] - x.ci1[0]) + '"></span><span class="ci" style="top:21px;left:' + X(x.ci2[0]) + ';width:' + X(x.ci2[1] - x.ci2[0]) + '"></span></div><span class="d" style="color:' + (x.d * 100 < -thr ? 'var(--bad)' : x.d > 0 ? 'var(--ok)' : 'var(--muted)') + '">' + (x.d >= 0 ? '+' : '') + (x.d * 100).toFixed(0) + '</span></div>').join('');
+    const v = $('g-verdict');
+    v.className = 'verdict ' + r.verdict;
+    v.textContent = r.verdict === 'ship' ? '✓ SHIP v2: better on average, no category regression beyond the limit' : r.verdict === 'wait' ? '? INCONCLUSIVE: a category looks worse, but the difference is within noise — add cases or runs' : '✗ BLOCK v2: ' + (r.drops.length ? r.drops.map(x => x.name).join(', ') + ' regressed beyond ' + thr + ' pts' : 'not better on average');
+    $('g-note').innerHTML = n <= 20 ? 'With ' + n + ' cases per category each pass rate is uncertain by about ±' + ((r.rows[0].ci2[1] - r.rows[0].ci2[0]) * 50).toFixed(0) + ' points. Move the “sample” slider: the verdict changes between runs of the same two versions. Small eval sets catch big breaks, not 5-point changes.' :
+      n < 150 ? 'With ' + n + ' cases per category the intervals are about ±' + ((r.rows[0].ci2[1] - r.rows[0].ci2[0]) * 50).toFixed(0) + ' points: big changes show up, but whether a 5–10 point drop is real still depends on the sample. Try several samples, then go to 200+ cases.' :
+      'With ' + n + ' cases per category the intervals are narrow enough to see what is really happening: v2 is better on average (+' + ((r.avg2 - r.avg1) * 100).toFixed(1) + ' pts) but genuinely worse on Refunds. An average-only gate would have shipped a regression for refund questions.';
+    return r;
+  }
+  ['g-n', 'g-t', 'g-s'].forEach(id => $(id).oninput = drawGate);
+  drawGate();
+
+  // ---------- judge calibration ----------
+  const ITEMS = []; { const rnd = mulberry(77); for (let i = 0; i < 60; i++) ITEMS.push({ correct: i % 2 === 0, long: (i % 4) < 2 ? rnd() < 0.3 : rnd() < 0.7, u: rnd(), u2: rnd() }); }
+  function judge(prompt, mode) {
+    let tp = 0, fn = 0, fp = 0, tn = 0, flips = 0;
+    ITEMS.forEach(it => {
+      let p = prompt === 'vague' ? (it.correct ? 0.78 : 0.42) + (it.long ? 0.18 : -0.08) : (it.correct ? 0.94 : 0.07) + (it.long ? 0.02 : 0);
+      const said = it.u < Math.min(0.99, Math.max(0.01, p));
+      if (it.correct && said) tp++; else if (it.correct) fn++; else if (said) fp++; else tn++;
+      if (mode === 'pair') { const bias = prompt === 'vague' ? 0.34 : 0.07; if (it.u2 < bias) flips++; }
+    });
+    const n = ITEMS.length, acc = (tp + tn) / n, pe = ((tp + fp) / n) * ((tp + fn) / n) + ((fn + tn) / n) * ((fp + tn) / n), kappa = (acc - pe) / (1 - pe);
+    const longPass = ITEMS.filter(i => !i.correct && i.long), longFooled = longPass.filter(it => it.u < Math.min(0.99, (prompt === 'vague' ? 0.42 + 0.18 : 0.07 + 0.02))).length;
+    return { tp, fn, fp, tn, acc, kappa, flips, flipRate: flips / n, longWrong: longPass.length, longFooled };
+  }
+  function drawJudge() {
+    const p = $('j-p').value || 'vague', m = $('j-m').value || 'single', r = judge(p, m);
+    $('j-kpis').innerHTML = '<div class="kpi"><small>Agreement with humans</small><b>' + (r.acc * 100).toFixed(0) + '%</b></div><div class="kpi"><small>Cohen’s κ</small><b>' + r.kappa.toFixed(2) + '</b><i>&gt; 0.8 strong, &lt; 0.4 weak</i></div>' +
+      '<div class="kpi"><small>Wrong answers passed</small><b>' + r.fp + ' / 30</b><i>' + r.longFooled + ' of ' + r.longWrong + ' long wrong answers</i></div>' +
+      '<div class="kpi"><small>' + (m === 'pair' ? 'Verdict flips when order swapped' : 'Correct answers failed') + '</small><b>' + (m === 'pair' ? (r.flipRate * 100).toFixed(0) + '%' : r.fn + ' / 30') + '</b></div>';
+    $('j-cm').innerHTML = '<tr><th></th><th>Judge: pass</th><th>Judge: fail</th></tr><tr><th>Human: correct</th><td class="ag">' + r.tp + '</td><td class="dis">' + r.fn + '</td></tr><tr><th>Human: wrong</th><td class="dis">' + r.fp + '</td><td class="ag">' + r.tn + '</td></tr>';
+    $('j-note').innerHTML = p === 'vague' ? 'The vague judge is lenient and rewards length: confident, long but wrong answers pass. κ around ' + r.kappa.toFixed(1) + ' means its scores are not much better than chance-corrected guessing — a dashboard built on it would mislead.' + (m === 'pair' ? ' In pairwise mode it changes its verdict for ' + (r.flipRate * 100).toFixed(0) + '% of pairs when A and B are swapped: position bias. Always evaluate both orders.' : '') :
+      'A specific rubric with reference facts makes the judge strict about content and indifferent to length: agreement ' + (r.acc * 100).toFixed(0) + '%, κ ' + r.kappa.toFixed(2) + '. Good enough to automate — keep re-checking a sample against humans.' + (m === 'pair' ? ' Position flips drop to ' + (r.flipRate * 100).toFixed(0) + '%.' : '');
+    return r;
+  }
+  ['j-p', 'j-m'].forEach(id => $(id).onchange = drawJudge);
+  drawJudge();
+
+  window.__evalSim = { gate, judge, wilson };
+})();
+</script>
+</body>
+</html>
