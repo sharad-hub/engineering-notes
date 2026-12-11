@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Agents and Orchestration: Workflows vs Agents, ReAct, Planning, Memory, Multi-Agent Patterns, Reliability</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #0369a1; --c-soft: #e0f2fe; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #082f49; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form label span { display: flex; justify-content: space-between; }
+  .form label span b { color: var(--text); font-family: Consolas, monospace; }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .runs { display: flex; flex-direction: column; gap: 3px; margin: 10px 0; font: .72rem Consolas, monospace; }
+  .runs .r { display: flex; align-items: center; gap: 6px; }
+  .runs .r > span:first-child { width: 52px; color: var(--muted); }
+  .runs .cells { display: flex; flex-wrap: wrap; gap: 2px; flex: 1; }
+  .runs .cells i { width: 9px; height: 12px; border-radius: 2px; background: var(--ok); }
+  .runs .cells i.x { background: var(--bad); } .runs .cells i.f { background: var(--warn); } .runs .cells i.h { background: var(--info); } .runs .cells i.z { background: var(--idle); }
+  .runs .res { width: 70px; text-align: right; }
+  .legend { font-size: .76rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 12px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .patterns { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px; margin: 10px 0; }
+  .patterns div { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); font-size: .82rem; }
+  .patterns div b { display: block; color: var(--c); }
+  .drill { border: 2px solid var(--c); border-radius: 12px; padding: 12px 14px; background: var(--c-soft); }
+  .drill .q { font-weight: 600; margin-bottom: 8px; }
+  .drill .opts { display: flex; flex-wrap: wrap; gap: 6px; }
+  .drill .opts button { font: inherit; font-size: .82rem; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); cursor: pointer; }
+  .drill .opts button.ok { border-color: var(--ok); background: var(--ok-soft); } .drill .opts button.no { border-color: var(--bad); background: var(--bad-soft); }
+  .drill .res { margin-top: 8px; font-size: .86rem; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body style="--accent:#0369a1">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← AI &amp; ML topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>🦾 AI agents &amp; orchestration</h1>
+    <p>Part 9 of the AI Engineering series. What makes something an agent, the spectrum from fixed workflows to autonomous agents, the ReAct loop, planning and memory, multi-agent patterns, and the engineering that keeps agents reliable and affordable: verification, checkpoints, budgets and human oversight. With a reliability simulator that shows how errors compound over long runs, and a drill on choosing the right pattern</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#what">1. What an agent is</a>
+    <a href="#spectrum">2. Workflows vs agents</a>
+    <a href="#react">3. The agent loop: ReAct and planning</a>
+    <a href="#memory">4. Memory and context</a>
+    <a href="#rel">5. Reliability simulator ▶</a>
+    <a href="#multi">6. Multi-agent systems</a>
+    <a href="#drill">7. Choose the pattern ▶</a>
+    <a href="#prod">8. Agents in production</a>
+    <a href="#qa">9. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="what">
+    <h2>1. What an agent is</h2>
+    <p>An <b>agent</b> is an LLM that decides its own next steps toward a goal: it calls tools, observes the results, and loops until it judges the task done. The ingredients:</p>
+    <ul>
+      <li><b>Model</b> — reasons and chooses actions.</li>
+      <li><b>Tools</b> — search, APIs, code execution, browser, file system, other agents.</li>
+      <li><b>Loop</b> — act, observe, decide again, with a stopping condition.</li>
+      <li><b>Memory and state</b> — what has been done and learned so far.</li>
+      <li><b>Instructions and guardrails</b> — goal, constraints, permissions, budgets.</li>
+    </ul>
+    <p>The difference from the tool calling in the previous lesson is <b>who controls the flow</b>: in a workflow your code decides the sequence; in an agent the model does.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="spectrum">
+    <h2>2. Workflows vs agents</h2>
+    <p>Most production “agents” are, and should be, <b>workflows</b>: LLM calls orchestrated by code along predefined paths. They are cheaper, faster, testable and predictable. Use an autonomous agent only when the steps can’t be known in advance.</p>
+    <div class="patterns">
+      <div><b>Single call + retrieval/tools</b>Often enough. Start here.</div>
+      <div><b>Prompt chaining</b>Fixed sequence of calls, each using the previous output; checks (“gates”) between steps. E.g. outline → check → draft.</div>
+      <div><b>Routing</b>Classify the input, send it to a specialised prompt, model or tool chain. Simple questions take the cheap path.</div>
+      <div><b>Parallelization</b>Split into independent parts (sectioning) or run several attempts and vote. Faster, more robust.</div>
+      <div><b>Orchestrator–workers</b>An LLM breaks the task into subtasks dynamically, delegates to workers, combines results. Good when subtasks aren’t known upfront.</div>
+      <div><b>Evaluator–optimizer</b>One call generates, another critiques against criteria, loop until good enough. Good when quality criteria are clear.</div>
+      <div><b>Autonomous agent</b>Model plans and acts in a loop with tools and feedback from the environment. Open-ended tasks (coding, research), with guardrails.</div>
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="react">
+    <h2>3. The agent loop: ReAct and planning</h2>
+<pre><span class="kw">Goal:</span> “Why did checkout errors spike at 14:05?”
+<span class="kw">Thought:</span> Check error logs around 14:05 first.
+<span class="kw">Action:</span>  query_logs(service="checkout", from="13:55", to="14:15", level="error")
+<span class="kw">Observation:</span> 4,120 errors “timeout calling payments-api”
+<span class="kw">Thought:</span> Look at payments-api deployments.
+<span class="kw">Action:</span>  list_deployments(service="payments-api", since="13:00")
+<span class="kw">Observation:</span> v2.31 deployed 14:03
+<span class="kw">Thought:</span> Correlates. Check its latency.
+<span class="kw">Action:</span>  get_metric("payments-api", "p95_latency", "13:50-14:20")
+<span class="kw">Observation:</span> 180 ms → 9.8 s at 14:04
+<span class="kw">Answer:</span>  The spike follows the 14:03 deployment of payments-api v2.31 …</pre>
+    <ul>
+      <li><b>ReAct</b> (reason + act): interleave reasoning with tool calls and observations. Modern models do this natively through tool calling, often with internal reasoning.</li>
+      <li><b>Plan-and-execute</b>: write an explicit plan first (a to-do list), execute steps, revise the plan when observations change it. Plans keep long tasks on track and are easy to show to users.</li>
+      <li><b>Reflection</b>: after a step or at the end, check the work against the goal (run the tests, re-read the requirements) and fix problems.</li>
+      <li><b>Stopping</b>: explicit success criteria, maximum steps, time and token budgets, and “ask the user” when blocked.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="memory">
+    <h2>4. Memory and context</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Kind</th><th>Where it lives</th><th>Examples</th></tr>
+      <tr><td><b>Working memory</b></td><td>The context window of the current run</td><td>Conversation, tool results, plan, scratchpad</td></tr>
+      <tr><td><b>Session state</b></td><td>Your database / checkpoint store</td><td>Progress of a long workflow, so it can resume after a crash or human approval</td></tr>
+      <tr><td><b>Long-term memory</b></td><td>Vector store, key-value store, profile</td><td>User preferences, facts learned in earlier sessions, past solutions</td></tr>
+      <tr><td><b>Procedural knowledge</b></td><td>Prompts, skills, documentation files</td><td>How this team deploys, coding conventions, runbooks</td></tr>
+    </table></div>
+    <p><b>Context engineering</b> is the core skill for long-running agents: the context fills up with tool output, quality degrades and cost grows with every step. Techniques: compact or summarize history, keep tool results short, store large artifacts in files and pass references, give sub-agents a fresh context for a subtask and return only their conclusion, and keep a written plan or notes file the agent re-reads.</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="rel">
+    <h2>5. Reliability simulator ▶</h2>
+    <p class="lead">An agent run is a chain of steps; if each step succeeds with probability p, an unchecked run of n steps succeeds with pⁿ. Add verification (the agent checks each step and retries) and human checkpoints, and watch 20 sample runs and the statistics over 1,000 runs.</p>
+    <div class="form">
+      <label><span>Step success rate p <b id="rl-pv"></b></span><input type="range" id="rl-p" min="0.80" max="0.999" step="0.001" value="0.95"></label>
+      <label><span>Steps per task n <b id="rl-nv"></b></span><input type="range" id="rl-n" min="1" max="60" step="1" value="20"></label>
+      <label><span>Self-verification</span><select id="rl-v"><option value="0">off</option><option value="0.6">catches 60% of errors, retry</option><option value="0.85" selected>catches 85% of errors, retry</option></select></label>
+      <label><span>Human checkpoint every <b id="rl-hv"></b></span><input type="range" id="rl-h" min="0" max="20" step="1" value="0"></label>
+    </div>
+    <div class="kpis" id="rl-kpis"></div>
+    <div class="legend"><span><i style="background:var(--ok)"></i>step ok</span><span><i style="background:var(--warn)"></i>error caught, retried</span><span><i style="background:var(--bad)"></i>silent error</span><span><i style="background:var(--info)"></i>human checkpoint</span><span><i style="background:var(--idle)"></i>gave up (retry budget)</span></div>
+    <div class="runs" id="rl-runs"></div>
+    <div class="simnote" id="rl-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="multi">
+    <h2>6. Multi-agent systems</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Pattern</th><th>How</th><th>Use</th></tr>
+      <tr><td><b>Supervisor / orchestrator</b></td><td>A lead agent plans, delegates subtasks to specialist agents (each with own tools and fresh context), merges results</td><td>Research across many sources, large code changes, complex reports</td></tr>
+      <tr><td><b>Handoff</b></td><td>An agent transfers the conversation to another specialist (billing → refunds) with context</td><td>Customer service flows</td></tr>
+      <tr><td><b>Sequential pipeline</b></td><td>Agents in a fixed order (researcher → writer → reviewer)</td><td>Content generation with review</td></tr>
+      <tr><td><b>Group chat / debate</b></td><td>Several agents discuss, a manager picks the next speaker</td><td>Brainstorming, red-teaming; hard to control</td></tr>
+    </table></div>
+    <p><b>Benefits</b>: parallel work, separation of tools and permissions, smaller focused contexts. <b>Costs</b>: many more tokens (often several times a single agent), coordination failures (duplicate work, lost context between agents), harder debugging. Use multiple agents when the task genuinely splits into independent parts or needs isolated permissions, not because it sounds sophisticated.</p>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="drill">
+    <h2>7. Choose the pattern ▶</h2>
+    <div class="drill" id="dr-box"></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="prod">
+    <h2>8. Agents in production</h2>
+    <ul>
+      <li><b>Budgets and limits</b>: maximum steps, tokens, wall time and cost per run; fail gracefully with a summary of progress.</li>
+      <li><b>Durable execution</b>: checkpoint state after each step (LangGraph checkpointers, Durable Functions, Temporal, Step Functions) so runs survive crashes and can pause for approval for hours.</li>
+      <li><b>Human in the loop</b>: approve plans or consequential actions; let users interrupt and redirect.</li>
+      <li><b>Least privilege</b>: per-agent tool sets and credentials; sandboxes for code execution and browsing.</li>
+      <li><b>Observability</b>: trace every step (OpenTelemetry GenAI conventions, LangSmith, Azure AI Foundry tracing, Langfuse) — model calls, tool calls, tokens, latency, errors.</li>
+      <li><b>Evaluation</b>: task success rate on realistic scenarios, cost and steps per success, safety violations; replay traces after changes.</li>
+      <li><b>Deterministic where possible</b>: move known steps into code; let the model handle only the parts that need judgement.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section id="qa">
+    <h2>9. Interview Q&amp;A</h2>
+    <details><summary>What is the difference between an AI workflow and an agent?</summary>In a workflow, code defines the sequence of LLM calls and tools (chaining, routing, parallel steps); the model fills in each step. In an agent, the model decides which tool to call next and when it is done, looping with feedback from the environment. Workflows are more predictable, cheaper and testable; agents handle open-ended tasks whose steps can’t be known in advance.</details>
+    <details><summary>Why do agents fail on long tasks?</summary>Errors compound: at 95% per-step reliability a 20-step task succeeds only about 36% of the time. Context also fills with tool output, degrading reasoning and raising cost, and models can loop, drift from the goal or declare success too early. Mitigate with verification after steps (tests, validators), explicit plans, context compaction, sub-agents with fresh context, checkpoints, and moving deterministic steps into code.</details>
+    <details><summary>Explain ReAct.</summary>Reason + Act: the model alternates between a reasoning step (what to do next and why), an action (tool call), and reading the observation (tool result), repeating until it can answer. It grounds reasoning in real observations and makes the trajectory inspectable.</details>
+    <details><summary>When would you use multiple agents?</summary>When the task splits into parallel, independent subtasks (research across many sources), when subtasks need separate tools, permissions or a fresh context window, or when specialised prompts clearly outperform one general prompt. Not by default: multi-agent systems cost several times more tokens and are harder to debug.</details>
+    <details><summary>How do you add human oversight to an agent?</summary>Approval gates before consequential actions (payments, emails, deployments, deletions), plan approval for long tasks, checkpoints at milestones, the ability to interrupt and redirect, and escalation when confidence is low or the agent is stuck. Durable state lets the run wait for a person without holding resources.</details>
+    <details><summary>How do you evaluate an agent?</summary>Build realistic tasks with checkable outcomes (final state of a database, tests that must pass, correct answer), run each several times because behaviour is stochastic, and measure success rate, cost, steps, latency and policy violations. Inspect traces of failures, add them as regression cases, and compare versions on the same suite.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  // ---------- reliability ----------
+  function mulberry(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  const MAX_RETRY = 2, TOK_STEP = 900, BASE_TOK = 2500;
+  function runOnce(rnd, p, n, verify, every) {
+    const cells = []; let failed = false, gaveUp = false, calls = 0, ctx = BASE_TOK, tokens = 0, humans = 0;
+    for (let s = 0; s < n && !gaveUp; s++) {
+      let tries = 0, done = false;
+      while (!done) {
+        calls++; tokens += ctx; ctx += TOK_STEP;
+        const ok = rnd() < p;
+        if (ok) { cells.push('o'); done = true; }
+        else if (verify > 0 && rnd() < verify) {
+          calls++; tokens += ctx; // the check itself
+          tries++;
+          if (tries > MAX_RETRY) { cells.push('z'); gaveUp = true; done = true; }
+          else cells.push('f');
+        } else { cells.push('x'); failed = true; done = true; }
+      }
+      if (verify > 0 && cells[cells.length - 1] === 'o') { calls++; tokens += ctx; }
+      if (every > 0 && (s + 1) % every === 0 && s + 1 < n) { humans++; cells.push('h'); if (failed) { failed = false; cells.push('f'); } }
+    }
+    return { cells, success: !failed && !gaveUp, gaveUp, calls, tokens, humans };
+  }
+  function simulate(p, n, verify, every, N = 1000, seed = 42) {
+    const rnd = mulberry(seed); let ok = 0, give = 0, calls = 0, tokens = 0, humans = 0; const sample = [];
+    for (let i = 0; i < N; i++) { const r = runOnce(rnd, p, n, verify, every); if (r.success) ok++; if (r.gaveUp) give++; calls += r.calls; tokens += r.tokens; humans += r.humans; if (i < 20) sample.push(r); }
+    return { rate: ok / N, gaveUp: give / N, calls: calls / N, tokens: tokens / N, humans: humans / N, sample, analytic: Math.pow(p, n) };
+  }
+  function drawRel() {
+    const p = +$('rl-p').value || 0.95, n = +$('rl-n').value || 20, v = +$('rl-v').value || 0, h = +$('rl-h').value || 0;
+    $('rl-pv').textContent = (p * 100).toFixed(1) + '%'; $('rl-nv').textContent = n; $('rl-hv').textContent = h ? h + ' steps' : 'off';
+    const r = simulate(p, n, v, h);
+    const fmtT = t => t >= 1e6 ? (t / 1e6).toFixed(2) + 'M' : Math.round(t / 1000) + 'k';
+    $('rl-kpis').innerHTML = '<div class="kpi"><small>Task success rate</small><b>' + (r.rate * 100).toFixed(1) + '%</b><i>unchecked pⁿ = ' + (r.analytic * 100).toFixed(1) + '%</i></div>' +
+      '<div class="kpi"><small>LLM calls per run</small><b>' + r.calls.toFixed(1) + '</b><i>' + n + ' steps</i></div>' +
+      '<div class="kpi"><small>Input tokens per run</small><b>' + fmtT(r.tokens) + '</b><i>context grows every step</i></div>' +
+      '<div class="kpi"><small>Human reviews per run</small><b>' + r.humans.toFixed(1) + '</b><i>' + (r.gaveUp > 0 ? (r.gaveUp * 100).toFixed(1) + '% runs escalated' : 'no escalations') + '</i></div>';
+    $('rl-runs').innerHTML = r.sample.map((s, i) => '<div class="r"><span>run ' + (i + 1) + '</span><span class="cells">' + s.cells.map(c => '<i class="' + (c === 'o' ? '' : c) + '"></i>').join('') + '</span><span class="res" style="color:' + (s.success ? 'var(--ok)' : 'var(--bad)') + '">' + (s.success ? '✓ correct' : s.gaveUp ? '↑ escalated' : '✗ wrong') + '</span></div>').join('');
+    $('rl-note').innerHTML = v === 0 && h === 0 ? 'No checks: any single error silently corrupts the result, so success is ' + (r.analytic * 100).toFixed(0) + '% — and the agent still reports success in the failed runs. Turn on verification.' :
+      r.rate > 0.9 ? 'Verification turns most errors into retries, so long tasks become reliable — at the cost of extra calls. Failed runs escalate instead of silently returning wrong results.' :
+      'Better, but errors the checks miss still slip through. Raise per-step reliability (better tools, clearer prompts), shorten the task, or add human checkpoints.';
+    if (n >= 40) $('rl-note').innerHTML += ' Note the tokens: context grows with every step, so cost grows faster than the number of steps. Long tasks need context compaction or sub-agents.';
+    return r;
+  }
+  ['rl-p', 'rl-n', 'rl-v', 'rl-h'].forEach(id => $(id).oninput = $(id).onchange = drawRel);
+  drawRel();
+
+  // ---------- pattern drill ----------
+  const PATS = ['Single call', 'Prompt chain', 'Routing', 'Parallelization', 'Orchestrator–workers', 'Evaluator–optimizer', 'Autonomous agent'];
+  const DRILL = [
+    ['Extract 12 fields from each incoming invoice PDF and post them to the ERP.', 0, 'One structured-output call (plus code that validates and posts) does it. No loop needed; adding an agent only adds cost and unpredictability.'],
+    ['Support emails arrive about billing, technical problems or sales. Each type needs a different knowledge base and tone.', 2, 'Classify first, then send each email to its specialised prompt and retrieval index. Cheap, testable, and easy to extend with new categories.'],
+    ['Translate 300 product descriptions into 6 languages.', 3, 'Independent pieces of work: run them in parallel (sectioning). Optionally add a second parallel pass to check terminology.'],
+    ['Write marketing copy that must follow 15 brand rules; first drafts usually break a few.', 5, 'Clear criteria + iterative improvement = evaluator–optimizer: one call writes, another checks against the rules and gives feedback, loop until it passes.'],
+    ['Turn a meeting transcript into an outline, check the outline covers all decisions, then write minutes.', 1, 'Fixed steps known in advance with a gate in between: a prompt chain. Each step is simpler and testable.'],
+    ['Produce a market report that needs information from an unknown number of sources and sub-topics.', 4, 'The subtasks are only known after planning: a lead model splits the research, workers investigate in parallel with fresh contexts, the lead combines the results.'],
+    ['Fix a failing integration test in a large repository; nobody knows yet which files are involved.', 6, 'Open-ended, the steps depend on what is found, and the environment gives feedback (tests). A coding agent with tools, a sandbox, a step budget and the tests as success criteria.']
+  ];
+  let di = 0, tried = [], score = 0, done = 0;
+  function drawDrill() {
+    const box = $('dr-box');
+    if (di >= DRILL.length) { box.innerHTML = '<div class="q">Done: ' + score + ' / ' + DRILL.length + ' on the first try.</div><p>Rule of thumb: start with the simplest pattern that works and move right on the spectrum only when evaluation shows you need to.</p><button class="btn" id="dr-again">Try again</button>'; $('dr-again').onclick = () => { di = 0; tried = []; score = 0; drawDrill(); }; return; }
+    const [t, ans, why] = DRILL[di], solved = tried.includes(ans);
+    box.innerHTML = '<div class="q">' + (di + 1) + ' / ' + DRILL.length + ': ' + t + '</div><div class="opts">' + PATS.map((p, i) => '<button data-i="' + i + '" class="' + (tried.includes(i) ? (i === ans ? 'ok' : 'no') : '') + '"' + (solved ? ' disabled' : '') + '>' + p + '</button>').join('') + '</div>' +
+      (tried.length ? '<div class="res">' + (solved ? '<b style="color:var(--ok)">✓ ' + PATS[ans] + '.</b> ' + why : '<b style="color:var(--bad)">✗ Not the best fit.</b> Think about whether the steps are known in advance.') + '</div>' : '') +
+      (solved ? '<div class="row" style="margin-top:8px"><button class="btn" id="dr-next">Next</button></div>' : '') + '<div class="legend" style="margin-top:6px">First-try score: ' + score + ' / ' + done + '</div>';
+    box.querySelectorAll('button[data-i]').forEach(b => b.onclick = () => { const i = +b.dataset.i; if (!tried.length) { done++; if (i === ans) score++; } tried.push(i); drawDrill(); });
+    if (solved) $('dr-next').onclick = () => { di++; tried = []; drawDrill(); };
+  }
+  drawDrill();
+
+  window.__agentSim = { simulate, DRILL, PATS };
+})();
+</script>
+</body>
+</html>

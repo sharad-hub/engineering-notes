@@ -162,6 +162,7 @@ footer{text-align:center;color:var(--muted);padding:30px;font-size:.85rem}
 
 # Topic item text -> deep-dive page (relative to the topic folder)
 LINKS = {
+    "Semantic Kernel / LangChain": "agent-frameworks-mcp.html",
     "Agents and tool calling": "tool-calling.html",
     "RAG chatbot wrong on 20% of questions": "advanced-rag.html",
     "Hybrid search and reranking": "hybrid-search-reranking.html",
