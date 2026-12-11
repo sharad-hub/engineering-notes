@@ -162,6 +162,7 @@ footer{text-align:center;color:var(--muted);padding:30px;font-size:.85rem}
 
 # Topic item text -> deep-dive page (relative to the topic folder)
 LINKS = {
+    "Azure OpenAI / Bedrock": "azure-foundry-aws-bedrock.html",
     "LLM costs too high": "cost-latency.html",
     "Prompt injection risk": "guardrails-ai-security.html",
     "PII leakage in responses": "guardrails-ai-security.html",

@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Azure AI Foundry and AWS Bedrock: Deployment Types, Knowledge Bases, Agents, Guardrails, Identity and Private Networking</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #c2410c; --c-soft: #ffedd5; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #431407; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .clouds { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 10px 0; }
+  .cloud { border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; background: var(--card); }
+  .cloud h4 { margin: 0 0 6px; display: flex; justify-content: space-between; align-items: center; }
+  .cloud h4 span { font-size: .74rem; padding: 2px 8px; border-radius: 999px; }
+  .fit-good { background: var(--ok-soft); color: var(--ok); } .fit-ok { background: var(--warn-soft); color: var(--warn); } .fit-bad { background: var(--bad-soft); color: var(--bad); }
+  .cloud dl { margin: 0; font-size: .8rem; display: grid; grid-template-columns: 96px 1fr; gap: 5px 8px; }
+  .cloud dt { color: var(--muted); font-weight: 600; }
+  .cloud dd { margin: 0; }
+  .cloud dd small { color: var(--muted); display: block; }
+  .flag { color: var(--bad); font-weight: 600; }
+  @media (max-width: 860px) { .clouds { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body style="--accent:#c2410c">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← AI &amp; ML topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>☁️ Azure AI Foundry &amp; AWS Bedrock</h1>
+    <p>Part 15 of the AI Engineering series. The two enterprise platforms side by side: models and deployment types, data residency, retrieval with Azure AI Search and Bedrock Knowledge Bases, managed agents (Foundry Agent Service, Bedrock AgentCore), guardrails, identity, private networking and observability — with .NET and Python code and an architecture chooser that maps requirements to services on both clouds</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#map">1. Service map</a>
+    <a href="#azure">2. Azure AI Foundry</a>
+    <a href="#aws">3. Amazon Bedrock</a>
+    <a href="#code">4. Calling models: code</a>
+    <a href="#chooser">5. Architecture chooser ▶</a>
+    <a href="#enterprise">6. Enterprise checklist</a>
+    <a href="#qa">7. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="map">
+    <h2>1. Service map</h2>
+    <p>Both clouds offer the same building blocks under different names. Learn the mapping once and you can design on either.</p>
+    <div class="tablewrap"><table>
+      <tr><th>Building block</th><th>Azure</th><th>AWS</th></tr>
+      <tr><td>Platform / workspace</td><td>Azure AI Foundry (renamed Microsoft Foundry in late 2025): a Foundry resource with projects</td><td>Amazon Bedrock (console, APIs), SageMaker AI for custom ML</td></tr>
+      <tr><td>Flagship proprietary models</td><td>Azure OpenAI (GPT, reasoning, embeddings, image, audio), plus Claude, Grok, Mistral and others in the Foundry catalog</td><td>Anthropic Claude, Amazon Nova, Titan embeddings, Cohere, plus AI21, Writer and others</td></tr>
+      <tr><td>Open-weight models</td><td>Foundry catalog: serverless pay-per-token or managed compute (Llama, Mistral, Phi, DeepSeek, gpt-oss…)</td><td>Bedrock serverless (Llama, Mistral, gpt-oss, Qwen, DeepSeek…), Custom Model Import, SageMaker endpoints</td></tr>
+      <tr><td>Unified chat API</td><td>Azure OpenAI / OpenAI-compatible endpoint, Azure AI Inference</td><td>Converse API</td></tr>
+      <tr><td>Retrieval</td><td>Azure AI Search (hybrid, semantic ranker, integrated vectorization, indexers)</td><td>Bedrock Knowledge Bases (managed ingestion, OpenSearch Serverless, Aurora pgvector, S3 Vectors…), Kendra</td></tr>
+      <tr><td>Managed agents</td><td>Foundry Agent Service; Microsoft Agent Framework (successor to Semantic Kernel + AutoGen)</td><td>Bedrock AgentCore (Runtime, Gateway, Memory, Identity, Observability); Bedrock Agents; Strands Agents SDK</td></tr>
+      <tr><td>Safety</td><td>Azure AI Content Safety, content filters, Prompt Shields, groundedness detection</td><td>Bedrock Guardrails (content, denied topics, PII, prompt attack, contextual grounding, automated reasoning)</td></tr>
+      <tr><td>Evaluation and tracing</td><td>Foundry evaluations, tracing to Application Insights</td><td>Bedrock evaluations, invocation logging, AgentCore Observability, CloudWatch</td></tr>
+      <tr><td>Fine-tuning</td><td>Azure OpenAI fine-tuning (SFT, DPO, reinforcement), Foundry serverless fine-tuning</td><td>Bedrock model customization (fine-tuning, distillation, continued pre-training)</td></tr>
+      <tr><td>Reserved capacity</td><td>Provisioned throughput units (PTU)</td><td>Provisioned Throughput (model units)</td></tr>
+      <tr><td>Offline jobs</td><td>Batch deployments (~50% lower price, 24-hour target)</td><td>Batch inference (~50% lower price)</td></tr>
+      <tr><td>Gateway</td><td>API Management AI gateway</td><td>API Gateway, or a LiteLLM-style proxy on ECS / Lambda</td></tr>
+    </table></div>
+    <p class="muted">Model catalogs and region availability change monthly; always check the current model and region tables before committing to a design.</p>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="azure">
+    <h2>2. Azure AI Foundry</h2>
+    <h4>Deployment types for Azure OpenAI models</h4>
+    <div class="tablewrap"><table>
+      <tr><th>Type</th><th>Where data is processed</th><th>Billing</th><th>Use for</th></tr>
+      <tr><td><b>Global Standard</b></td><td>Any Azure region worldwide (data at rest stays in your geography)</td><td>Pay per token</td><td>Default: highest quota, newest models first</td></tr>
+      <tr><td><b>Data Zone Standard</b></td><td>Within the EU or US data zone</td><td>Pay per token</td><td>EU / US data-boundary requirements</td></tr>
+      <tr><td><b>Standard (regional)</b></td><td>The deployment’s region only</td><td>Pay per token</td><td>Strict in-region processing; lower quotas, fewer models</td></tr>
+      <tr><td><b>Global / Data Zone / Regional Provisioned</b></td><td>As above</td><td>Reserved PTU, hourly or reservations</td><td>Steady high volume, predictable latency</td></tr>
+      <tr><td><b>Global / Data Zone Batch</b></td><td>As above</td><td>~50% off, async</td><td>Bulk classification, extraction, evals</td></tr>
+    </table></div>
+    <ul>
+      <li><b>Identity</b>: use Entra ID (managed identity from App Service, Functions, Container Apps, AKS workload identity) with the <i>Cognitive Services OpenAI User</i> or <i>Azure AI User</i> role; disable key-based (local) auth.</li>
+      <li><b>Network</b>: private endpoints for the Foundry / OpenAI resource, AI Search and Storage, public network access disabled, private DNS zones; AI Search uses shared private links to reach Storage privately.</li>
+      <li><b>Content filters</b> are on by default for every deployment; tune severity per category and add Prompt Shields, blocklists, protected-material detection.</li>
+      <li><b>Data privacy</b>: prompts and completions are not used to train models; abuse monitoring may store data unless an approved exemption applies.</li>
+      <li><b>Agent Service</b>: managed agents with threads, file search, AI Search, Bing grounding, code interpreter, OpenAPI and MCP tools, Entra-based identity; build locally with Microsoft Agent Framework and host on Foundry.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="aws">
+    <h2>3. Amazon Bedrock</h2>
+    <ul>
+      <li><b>Model access</b>: models are invoked through the <code>bedrock-runtime</code> endpoint; access is controlled by IAM (<code>bedrock:InvokeModel</code>, <code>bedrock:Converse</code> scoped to model or inference-profile ARNs) and, for some models, a one-time access request or marketplace subscription.</li>
+      <li><b>Converse API</b>: one request format for all chat models, with tool use, documents, images and guardrails; <code>ConverseStream</code> for streaming.</li>
+      <li><b>Cross-region inference</b>: invoke an <i>inference profile</i> instead of a model ID. Geographic profiles (US, EU, APAC) keep processing within that geography; global profiles route anywhere for the most capacity. Plain in-region on-demand gives the strictest residency.</li>
+      <li><b>Knowledge Bases</b>: managed RAG — connectors (S3, SharePoint, Confluence, Salesforce, web), chunking strategies, embeddings, vector store choice, metadata filters, reranking, <code>Retrieve</code> and <code>RetrieveAndGenerate</code> APIs.</li>
+      <li><b>Agents</b>: <b>AgentCore</b> hosts agents built with any framework (Strands, LangGraph, CrewAI) with session isolation, a tool <b>Gateway</b> that turns APIs and Lambda functions into MCP tools, managed memory, identity for acting on users’ behalf, and observability. The older Bedrock Agents offer a configuration-driven agent.</li>
+      <li><b>Guardrails</b> apply to any model through Converse or the standalone <code>ApplyGuardrail</code> API — including models outside Bedrock.</li>
+      <li><b>Network and data</b>: VPC interface endpoints (PrivateLink) for <code>bedrock-runtime</code> and <code>bedrock-agent-runtime</code> with endpoint policies, KMS customer-managed keys, CloudTrail for API audit; prompts and outputs are not used to train models or shared with model providers.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="code">
+    <h2>4. Calling models: code</h2>
+<pre><span class="kw">// .NET — Azure OpenAI with managed identity (Azure.AI.OpenAI 2.x)</span>
+var client = new AzureOpenAIClient(new Uri(cfg["AOAI:Endpoint"]!), new DefaultAzureCredential());
+ChatClient chat = client.GetChatClient("gpt-4.1");            <span class="kw">// deployment name</span>
+ChatCompletion done = await chat.CompleteChatAsync(
+    [ new SystemChatMessage("Answer from the provided sources only."),
+      new UserChatMessage(question) ],
+    new ChatCompletionOptions { MaxOutputTokenCount = 500, Temperature = 0.2f });
+Console.WriteLine(done.Content[0].Text);
+Console.WriteLine($"tokens in/out: {done.Usage.InputTokenCount}/{done.Usage.OutputTokenCount}");</pre>
+<pre><span class="kw"># Python — Bedrock Converse via an EU inference profile, with a guardrail</span>
+import boto3
+brt = boto3.client("bedrock-runtime", region_name="eu-west-1")   <span class="kw"># IAM role credentials</span>
+resp = brt.converse(
+    modelId="eu.anthropic.claude-sonnet-4-5-20250929-v1:0",      <span class="kw"># check current model IDs</span>
+    system=[{"text": "Answer from the provided sources only."}],
+    messages=[{"role": "user", "content": [{"text": question}]}],
+    inferenceConfig={"maxTokens": 500, "temperature": 0.2},
+    guardrailConfig={"guardrailIdentifier": "gr-support", "guardrailVersion": "3"},
+)
+print(resp["output"]["message"]["content"][0]["text"])
+print(resp["usage"])    <span class="kw"># inputTokens, outputTokens</span></pre>
+<pre><span class="kw"># Python — Bedrock Knowledge Base: retrieve + generate with a metadata filter for the user's department</span>
+bar = boto3.client("bedrock-agent-runtime")
+resp = bar.retrieve_and_generate(
+    input={"text": question},
+    retrieveAndGenerateConfiguration={"type": "KNOWLEDGE_BASE", "knowledgeBaseConfiguration": {
+        "knowledgeBaseId": KB_ID, "modelArn": MODEL_ARN,
+        "retrievalConfiguration": {"vectorSearchConfiguration": {
+            "numberOfResults": 6,
+            "filter": {"in": {"key": "allowed_groups", "value": user_groups}}}}}})</pre>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="chooser">
+    <h2>5. Architecture chooser ▶</h2>
+    <p class="lead">Describe the workload; get the matching design on both clouds, with the deployment type that satisfies residency and traffic, and warnings where a requirement fights the platform.</p>
+    <div class="form">
+      <label>Organisation’s main cloud<select id="a-home"><option value="azure">Azure / Microsoft 365</option><option value="aws">AWS</option><option value="both">Both / undecided</option></select></label>
+      <label>Workload<select id="a-work"><option value="rag">Chat over company documents (RAG)</option><option value="agent">Agent that takes actions via tools</option><option value="batch">Batch enrichment of millions of records</option></select></label>
+      <label>Model preference<select id="a-model"><option value="any">Best available, no preference</option><option value="openai">OpenAI GPT family</option><option value="claude">Anthropic Claude</option><option value="open">Open-weight (Llama, Mistral, gpt-oss)</option></select></label>
+      <label>Data residency<select id="a-res"><option value="none">No restriction</option><option value="zone" selected>Stay in EU (or US) data zone</option><option value="region">Single region only</option></select></label>
+      <label>Traffic<select id="a-traffic"><option value="spiky">Business hours, spiky</option><option value="steady">High and steady, 24×7</option><option value="offline">Offline / overnight jobs</option></select></label>
+      <label>Network<select id="a-net"><option value="public">Public endpoints with Entra / IAM auth</option><option value="private" selected>Private only (no public endpoints)</option></select></label>
+      <label>Documents live in<select id="a-src"><option value="m365">SharePoint / OneDrive</option><option value="object">Blob Storage / S3</option><option value="db">Databases / SaaS apps</option></select></label>
+    </div>
+    <div class="clouds" id="a-out"></div>
+    <div class="simnote" id="a-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="enterprise">
+    <h2>6. Enterprise checklist</h2>
+    <ul>
+      <li><b>Landing zone</b>: AI resources in the standard subscription / account structure with policy (Azure Policy, AWS SCPs) — e.g. deny public network access, restrict allowed models and regions, require customer-managed keys where mandated.</li>
+      <li><b>Identity everywhere</b>: no API keys in code; managed identities and IAM roles; per-application quotas through the gateway.</li>
+      <li><b>Quota planning</b>: TPM quotas are per subscription / account, model and region; request increases early, spread across regions, use PTU or Provisioned Throughput for critical paths.</li>
+      <li><b>Model lifecycle</b>: track retirement dates, pin versions, plan upgrades with evals (lesson 14).</li>
+      <li><b>Cost governance</b>: tags per application, budgets and alerts, token metrics per consumer from the gateway, showback to teams.</li>
+      <li><b>Responsible AI</b>: content filters and guardrails configured per use case, impact assessment, transparency notes, human oversight for consequential decisions.</li>
+      <li><b>Multi-cloud</b>: abstract the model call behind your own interface (Microsoft.Extensions.AI <code>IChatClient</code>, LiteLLM, LangChain) and keep prompts, evals and traces portable; but use each cloud’s native retrieval, identity and networking rather than fighting it.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="qa">
+    <h2>7. Interview Q&amp;A</h2>
+    <details><summary>Azure OpenAI vs Amazon Bedrock — how do you choose?</summary>Mostly by where the organisation already runs (identity, networking, data, skills, contracts) and which models it needs: GPT-family models are on Azure; Claude has the broadest availability on Bedrock and is also in Foundry; both host many open-weight models. Then check region and residency options, quotas, managed retrieval and agent services, and price for the expected traffic shape. Keep the application portable with an abstraction over the chat API.</details>
+    <details><summary>How do you keep data in the EU with Azure OpenAI?</summary>Use Data Zone (EU) Standard or Provisioned deployments, or regional Standard deployments in an EU region for strict in-region processing; avoid Global deployments. Keep AI Search, Storage and logs in EU regions too, and check abuse-monitoring data handling. On Bedrock, use EU inference profiles or in-region on-demand.</details>
+    <details><summary>How do you secure an Azure OpenAI deployment for an enterprise?</summary>Entra ID auth with managed identity and least-privilege roles, local key auth disabled, private endpoints with public access disabled, APIM in front for per-app quotas, logging and policies, content filters configured, diagnostic logs to Log Analytics, customer-managed keys if required, and Azure Policy to enforce it all.</details>
+    <details><summary>What is a Bedrock inference profile?</summary>An ARN you invoke instead of a model ID that routes requests across a set of regions — geographic (US, EU, APAC) or global — for more throughput and resilience. Application inference profiles also let you tag usage for cost allocation.</details>
+    <details><summary>Azure AI Search or Bedrock Knowledge Bases — what do they give you over a plain vector DB?</summary>Managed ingestion from common sources, chunking and embedding pipelines, hybrid keyword and vector search with reranking, metadata filtering for permissions, and integration with the platform’s identity and networking. A plain vector DB gives more control but you build and run ingestion, hybrid search and security yourself.</details>
+    <details><summary>When would you use Foundry Agent Service or AgentCore instead of hosting agents yourself?</summary>When you want managed conversation state, built-in tools, identity and on-behalf-of access, session isolation, scaling and observability without running that infrastructure — typical for enterprise agents. Self-host (Container Apps, ECS, AKS/EKS) when you need full control of the runtime, unusual dependencies, or portability across clouds.</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  function recommend(o) {
+    const az = { score: 0, rows: [], flags: [] }, aw = { score: 0, rows: [], flags: [] };
+    if (o.home === 'azure') az.score += 3; if (o.home === 'aws') aw.score += 3;
+    // models
+    const azModel = { any: 'Azure OpenAI GPT models (or Claude / others from the Foundry catalog)', openai: 'Azure OpenAI GPT models — first-party on Azure', claude: 'Claude models in the Foundry catalog — check region and data-zone availability', open: 'Foundry catalog: serverless API (pay per token) or managed compute' }[o.model];
+    const awModel = { any: 'Claude, Nova or open-weight models on Bedrock', openai: 'Only OpenAI’s open-weight gpt-oss models — proprietary GPT models aren’t offered', claude: 'Anthropic Claude — widest region and inference-profile coverage', open: 'Bedrock serverless open-weight models, or Custom Model Import' }[o.model];
+    if (o.model === 'openai') { az.score += 3; aw.score -= 2; aw.flags.push('GPT-family requirement: only gpt-oss is available on Bedrock'); }
+    if (o.model === 'claude') { aw.score += 2.5; if (o.res !== 'none') az.flags.push('Claude on Foundry may not offer the residency option you need — check deployment types per region'); }
+    az.rows.push(['Models', azModel]); aw.rows.push(['Models', awModel]);
+    // deployment type
+    const zoneAz = { none: 'Global', zone: 'Data Zone', region: 'Regional' }[o.res];
+    let azDep, awDep;
+    if (o.traffic === 'offline') {
+      azDep = o.res === 'region' ? 'Standard (regional), async workers <small>Batch deployments are Global or Data Zone only</small>' : zoneAz + ' Batch <small>~50% cheaper, 24-hour target, JSONL in Blob</small>';
+      awDep = 'Batch inference job <small>~50% cheaper, JSONL in S3; ' + (o.res === 'region' ? 'in-region model' : o.res === 'zone' ? 'geographic inference profile' : 'any supported region') + '</small>';
+      if (o.res === 'region') az.flags.push('No regional Batch: you lose the batch discount with strict in-region processing');
+    } else if (o.traffic === 'steady') {
+      azDep = zoneAz + ' Provisioned (PTU) <small>reserved capacity, predictable latency; reservations lower the hourly price</small>';
+      awDep = 'Provisioned Throughput <small>model units, hourly or 1/6-month commitment; check the model supports it</small>';
+    } else {
+      azDep = (o.res === 'region' ? 'Standard (regional)' : zoneAz + ' Standard') + ' <small>pay per token' + (o.res === 'region' ? '; lower quotas and fewer models in-region' : '') + '</small>';
+      awDep = (o.res === 'none' ? 'Global cross-region inference profile' : o.res === 'zone' ? 'Geographic inference profile (EU / US)' : 'In-region on-demand') + ' <small>pay per token' + (o.res === 'region' ? '; no cross-region capacity to absorb peaks' : '') + '</small>';
+    }
+    if (o.res === 'region') { az.flags.push('Single-region: plan quota early and use a second deployment in the same region set for failover'); aw.flags.push('Single-region: on-demand quotas are lower without inference profiles — request increases early'); }
+    az.rows.push(['Deployment', azDep]); aw.rows.push(['Deployment', awDep]);
+    // retrieval
+    if (o.work !== 'batch') {
+      const azSrc = { m365: 'SharePoint indexer or Microsoft 365 / Copilot connectors', object: 'Blob indexer with integrated vectorization', db: 'SQL / Cosmos DB indexers, or push API from your pipeline' }[o.src];
+      const awSrc = { m365: 'SharePoint data-source connector', object: 'S3 data source', db: 'Salesforce / Confluence connectors, or custom ingestion via the API' }[o.src];
+      az.rows.push(['Retrieval', 'Azure AI Search, hybrid + semantic ranker <small>' + azSrc + '; permission filter on group-ID field</small>']);
+      aw.rows.push(['Retrieval', 'Bedrock Knowledge Base <small>' + awSrc + '; OpenSearch Serverless or S3 Vectors; metadata filter on allowed groups</small>']);
+      if (o.src === 'm365') { az.score += 2; }
+      if (o.src === 'object') { aw.score += 0.5; az.score += 0.5; }
+    } else { az.rows.push(['Retrieval', 'Not needed <small>records carry their own context</small>']); aw.rows.push(['Retrieval', 'Not needed <small>records carry their own context</small>']); }
+    // orchestration
+    const azOrch = { rag: 'App on Container Apps / App Service with Microsoft Agent Framework or Semantic Kernel', agent: 'Foundry Agent Service <small>managed threads, MCP and OpenAPI tools, Entra identity; or self-host Agent Framework on Container Apps</small>', batch: 'Data Factory or Functions builds JSONL, submits batch jobs, writes results to the lakehouse' }[o.work];
+    const awOrch = { rag: 'App on Lambda / ECS calling Retrieve + Converse (or RetrieveAndGenerate)', agent: 'Bedrock AgentCore Runtime + Gateway <small>Strands or LangGraph agent, tools exposed as MCP via Gateway, AgentCore Identity for user tokens</small>', batch: 'Step Functions or Glue builds JSONL in S3, starts CreateModelInvocationJob, loads results' }[o.work];
+    az.rows.push(['Orchestration', azOrch]); aw.rows.push(['Orchestration', awOrch]);
+    // safety
+    az.rows.push(['Safety', 'Content filters on the deployment + Prompt Shields' + (o.work === 'agent' ? ' (documents too) + approval for write tools' : '')]);
+    aw.rows.push(['Safety', 'Bedrock Guardrails on Converse' + (o.work === 'agent' ? ' + prompt-attack filter on tool results + approval for write tools' : '')]);
+    // identity & network
+    az.rows.push(['Identity / network', o.net === 'private' ? 'Managed identity + RBAC; private endpoints for Foundry, AI Search, Storage; public access disabled; private DNS zones; APIM internal mode' : 'Managed identity + RBAC, key auth disabled; APIM AI gateway in front']);
+    aw.rows.push(['Identity / network', o.net === 'private' ? 'IAM role scoped to model / profile ARNs; VPC interface endpoints for bedrock-runtime and bedrock-agent-runtime with endpoint policies; no internet egress' : 'IAM role scoped to model / profile ARNs; API Gateway with usage plans in front']);
+    if (o.net === 'private' && o.work === 'agent') { az.flags.push('Private Agent Service needs the network-secured setup (your own VNet subnet for the agent)'); aw.flags.push('AgentCore Runtime in VPC mode needs VPC endpoints for every AWS service the agent calls'); }
+    // observability
+    az.rows.push(['Observability', 'Foundry tracing → Application Insights; APIM token metrics; continuous evaluation']);
+    aw.rows.push(['Observability', 'Model invocation logging → CloudWatch / S3' + (o.work === 'agent' ? '; AgentCore Observability (OTel)' : '') + '; Bedrock evaluations']);
+    const fit = (s, blocked) => blocked ? ['bad', 'Fights a requirement'] : s >= 3 ? ['good', 'Natural fit'] : ['ok', 'Works'];
+    az.fit = fit(az.score, false); aw.fit = fit(aw.score, o.model === 'openai');
+    return { az, aw };
+  }
+  const read = () => ({ home: $('a-home').value || 'azure', work: $('a-work').value || 'rag', model: $('a-model').value || 'any', res: $('a-res').value || 'zone', traffic: $('a-traffic').value || 'spiky', net: $('a-net').value || 'private', src: $('a-src').value || 'm365' });
+  function card(name, c) {
+    return '<div class="cloud"><h4>' + name + ' <span class="fit-' + c.fit[0] + '">' + c.fit[1] + '</span></h4><dl>' + c.rows.map(r => '<dt>' + r[0] + '</dt><dd>' + r[1] + '</dd>').join('') + '</dl>' + (c.flags.length ? '<div style="margin-top:8px;font-size:.78rem">' + c.flags.map(f => '<div class="flag">⚠ ' + f + '</div>').join('') + '</div>' : '') + '</div>';
+  }
+  function draw() {
+    const o = read(), r = recommend(o);
+    $('a-out').innerHTML = card('Azure', r.az) + card('AWS', r.aw);
+    const both = r.az.fit[0] === r.aw.fit[0];
+    $('a-note').innerHTML = (o.model === 'openai' ? 'The GPT-family requirement decides it: Azure is the enterprise home for OpenAI’s proprietary models. ' : '') +
+      (both ? 'Both platforms cover this workload with equivalent managed services; let the existing landing zone, identity and team skills decide, and keep the model call behind an abstraction.' :
+        (r.az.fit[0] === 'good' || r.aw.fit[0] === 'bad' ? 'Azure' : 'AWS') + ' fits better here, mainly because of ' + [o.home !== 'both' ? 'where the organisation already runs' : '', o.model !== 'any' ? 'the model preference' : '', o.src === 'm365' && o.work !== 'batch' ? 'documents living in Microsoft 365' : ''].filter(Boolean).join(' and ').replace(/^$/, 'the residency and service options shown') + '. The design patterns — residency-aware deployment type, hybrid retrieval with permission filters, guardrails, private networking — are the same on both.');
+    return r;
+  }
+  ['a-home', 'a-work', 'a-model', 'a-res', 'a-traffic', 'a-net', 'a-src'].forEach(id => $(id).onchange = draw);
+  draw();
+
+  window.__platSim = { recommend };
+})();
+</script>
+</body>
+</html>

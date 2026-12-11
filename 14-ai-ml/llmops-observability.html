@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LLMOps and Observability: Tracing, OpenTelemetry GenAI, Prompt Versioning, Model Upgrades, Monitoring and Incidents</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../deep.css">
+<style>
+  :root { --c: #7e22ce; --c-soft: #f3e8ff; }
+  @media (prefers-color-scheme: dark) { :root { --c-soft: #3b0764; } }
+  .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 14px; margin: 10px 0; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: .84rem; color: var(--muted); }
+  .form select { font: inherit; font-size: .88rem; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .kpi { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+  .kpi small { color: var(--muted); display: block; font-size: .74rem; }
+  .kpi b { font: 700 1.05rem Consolas, monospace; }
+  .kpi i { display: block; font-style: normal; color: var(--muted); font-size: .74rem; }
+  .sigs { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 6px; margin: 10px 0; }
+  .sigs label { display: flex; gap: 8px; align-items: flex-start; border: 1px solid var(--border); border-radius: 10px; padding: 7px 10px; font-size: .82rem; cursor: pointer; background: var(--card); }
+  .sigs label small { display: block; color: var(--muted); font-size: .74rem; }
+  .sigs label.on { border-color: var(--c); background: var(--c-soft); }
+  .inc { display: grid; grid-template-columns: 1fr 190px; gap: 10px; align-items: center; border: 1px solid var(--border); border-left: 5px solid var(--idle); border-radius: 10px; padding: 7px 12px; margin: 6px 0; font-size: .84rem; }
+  .inc small { display: block; color: var(--muted); font-size: .76rem; margin-top: 2px; }
+  .inc .st { font-weight: 800; text-align: right; font-size: .8rem; }
+  .inc.fast { border-left-color: var(--ok); } .inc.fast .st { color: var(--ok); }
+  .inc.slow { border-left-color: var(--warn); } .inc.slow .st { color: var(--warn); }
+  .inc.miss { border-left-color: var(--bad); } .inc.miss .st { color: var(--bad); }
+  .tr { display: grid; grid-template-columns: 210px 1fr; gap: 8px; align-items: center; font-size: .78rem; margin: 3px 0; }
+  .tr .nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tr .lane { position: relative; height: 18px; background: var(--bg); border-radius: 4px; }
+  .tr .lane div { position: absolute; top: 2px; bottom: 2px; border-radius: 3px; background: var(--info); min-width: 2px; }
+  .tr .lane div.llm { background: var(--c); } .tr .lane div.tool { background: var(--warn); } .tr .lane div.err { background: var(--bad); }
+  .tr .lane span { position: absolute; top: 1px; font: .7rem Consolas, monospace; color: var(--muted); white-space: nowrap; }
+  .tr .at { grid-column: 2; font: .72rem Consolas, monospace; color: var(--muted); margin: -2px 0 4px; }
+  .flow { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 10px 0; font-size: .82rem; }
+  .flow div { border: 1px solid var(--c); background: var(--c-soft); border-radius: 10px; padding: 6px 10px; }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } .inc { grid-template-columns: 1fr; } .inc .st { text-align: left; } .tr { grid-template-columns: 120px 1fr; } }
+</style>
+</head>
+<body style="--accent:#7e22ce">
+<header>
+  <main style="padding:0">
+    <a class="back" href="index.html">← AI &amp; ML topics</a> &nbsp; <a class="back" href="../index.html">⌂ All topics</a>
+    <h1>📡 LLMOps &amp; observability</h1>
+    <p>Part 14 of the AI Engineering series. Running LLM applications in production: tracing every request with OpenTelemetry GenAI conventions, what to measure, versioning prompts and models, safe rollouts and model upgrades, feedback loops, and how incidents in AI systems differ from ordinary outages. With a trace explorer and a monitoring-coverage simulator</p>
+  </main>
+</header>
+
+<main>
+<div class="layout">
+  <nav class="toc">
+    <b>On this page</b>
+    <a href="#what">1. What LLMOps adds</a>
+    <a href="#tracing">2. Tracing</a>
+    <a href="#traces">3. Trace explorer ▶</a>
+    <a href="#metrics">4. What to monitor</a>
+    <a href="#monitor">5. Monitoring coverage ▶</a>
+    <a href="#lifecycle">6. Prompt and model lifecycle</a>
+    <a href="#tools">7. Tools on Azure, AWS and open source</a>
+    <a href="#qa">8. Interview Q&amp;A</a>
+  </nav>
+
+  <div>
+  <!-- ============ 1 ============ -->
+  <section id="what">
+    <h2>1. What LLMOps adds</h2>
+    <p>Everything from DevOps still applies — CI/CD, infrastructure as code, monitoring, on-call. LLM applications add new kinds of change and new kinds of failure:</p>
+    <div class="tablewrap"><table>
+      <tr><th>Traditional service</th><th>LLM application</th></tr>
+      <tr><td>Code is the only thing that changes behaviour</td><td>Prompts, model versions, retrieval index content, tool definitions and guardrail settings all change behaviour — each needs versioning and review</td></tr>
+      <tr><td>Unit tests decide correctness</td><td>Evaluation suites with scores and thresholds (lesson 11)</td></tr>
+      <tr><td>Failures are errors and latency</td><td>The worst failures return HTTP 200: wrong, ungrounded, unsafe or off-brand answers</td></tr>
+      <tr><td>Cost is mostly fixed infrastructure</td><td>Cost is per token and can jump with a one-line prompt edit</td></tr>
+      <tr><td>Dependencies are versioned libraries</td><td>Hosted models get updated and retired by the provider on their schedule</td></tr>
+    </table></div>
+    <div class="flow"><div>Develop prompt + eval</div>→<div>CI: evals + gates</div>→<div>Deploy behind flag / canary</div>→<div>Trace + monitor + online eval</div>→<div>Feedback → new eval cases</div>→<div>Develop…</div></div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section id="tracing">
+    <h2>2. Tracing</h2>
+    <p>A single user question may cause a guardrail call, a query rewrite, an embedding, a vector search, a rerank, several LLM calls and tool calls. Logs per service can’t explain a bad answer; a <b>trace</b> with one span per step can. Record for each LLM span: model and version, prompt template version, input and output tokens, latency and TTFT, finish reason, and — subject to privacy rules — the prompt and completion.</p>
+    <p><b>OpenTelemetry GenAI semantic conventions</b> standardise the attribute names so any backend can read them: <code>gen_ai.operation.name</code> (chat, embeddings, execute_tool, invoke_agent), <code>gen_ai.request.model</code>, <code>gen_ai.response.model</code>, <code>gen_ai.usage.input_tokens</code>, <code>gen_ai.usage.output_tokens</code>, <code>gen_ai.response.finish_reasons</code>, <code>gen_ai.tool.name</code>. Semantic Kernel, Microsoft.Extensions.AI, the OpenAI and Azure SDKs, LangChain (via OpenLLMetry / OpenInference) and Strands can emit them.</p>
+<pre><span class="kw">// .NET — export GenAI spans to Application Insights (Azure Monitor)</span>
+AppContext.SetSwitch("Microsoft.SemanticKernel.Experimental.GenAI.EnableOTelDiagnosticsSensitive", false); <span class="kw">// no prompt text</span>
+builder.Services.AddOpenTelemetry()
+    .UseAzureMonitor()                                   <span class="kw">// connection string from config</span>
+    .WithTracing(t =&gt; t.AddSource("Microsoft.SemanticKernel*")
+                       .AddSource("Microsoft.Extensions.AI*")
+                       .AddSource("MyApp.Rag"));
+
+<span class="kw">// custom span for the retrieval step</span>
+using var span = RagSource.StartActivity("retrieve");
+span?.SetTag("rag.top_k", 10);
+span?.SetTag("rag.top_score", results[0].Score);
+span?.SetTag("prompt.version", "support-v14");</pre>
+    <div class="callout"><b>Privacy:</b> prompts and answers often contain personal data. Decide what to store: redact PII before logging, store full text only for a sample or for opted-in users, apply retention limits and access controls to trace storage, and keep a user or session ID so you can delete on request.</div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section id="traces">
+    <h2>3. Trace explorer ▶</h2>
+    <p class="lead">Three real-looking traces from the support assistant. Pick one, read the spans and attributes, and find the problem.</p>
+    <div class="form"><label>Trace<select id="t-sel"><option value="0">A · normal RAG answer (3.4 s)</option><option value="1">B · slow agent run (12.1 s)</option><option value="2">C · answer the user marked 👎</option></select></label></div>
+    <div id="t-view"></div>
+    <div class="simnote" id="t-note"></div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section id="metrics">
+    <h2>4. What to monitor</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Category</th><th>Signals</th></tr>
+      <tr><td><b>Operational</b></td><td>Request rate, error rate, 429s, latency and TTFT p50/p95/p99, timeouts, per-step latency, model endpoint health</td></tr>
+      <tr><td><b>Cost</b></td><td>Input, cached and output tokens per request, cost per feature, tenant and day, agent steps per task, budget burn</td></tr>
+      <tr><td><b>Quality</b></td><td>Sampled online evaluation (groundedness, relevance, task success) with an LLM judge, refusal / “I don’t know” rate, answer length distribution, format validation failures</td></tr>
+      <tr><td><b>Retrieval</b></td><td>Top similarity score distribution, no-result rate, citation rate, index freshness and document count, ingestion job failures</td></tr>
+      <tr><td><b>Safety</b></td><td>Guardrail block rate by category, prompt-attack detections, PII detections, tool calls needing approval and approvals denied</td></tr>
+      <tr><td><b>User</b></td><td>Thumbs up/down rate, comments, regenerate and copy events, escalations to humans, retention</td></tr>
+    </table></div>
+    <p>Alert on <b>changes</b> (a 30% jump in tokens per request, a drop in mean groundedness, a spike in blocks) as well as absolute thresholds; segment by prompt version, model version and category so a regression in one slice isn’t hidden by the average.</p>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section id="monitor">
+    <h2>5. Monitoring coverage ▶</h2>
+    <p class="lead">Five incidents hit the assistant over a quarter. Choose what you monitor and how sensitive alerts are. Incidents nobody detects are eventually reported by customers — or by finance at month end.</p>
+    <div class="sigs" id="m-sigs"></div>
+    <div class="form"><label>Alert sensitivity<select id="m-sens"><option value="low">Low — few alerts, slower detection</option><option value="med" selected>Medium</option><option value="high">High — fast detection, more noise</option></select></label></div>
+    <div class="row"><button class="btn sec" id="m-ops">Ops metrics only</button><button class="btn" id="m-full">Full LLM observability</button></div>
+    <div class="kpis" id="m-kpis"></div>
+    <div id="m-inc"></div>
+    <div class="simnote" id="m-note"></div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section id="lifecycle">
+    <h2>6. Prompt and model lifecycle</h2>
+    <ul>
+      <li><b>Prompts are code</b>: store them in the repo (or a prompt registry such as Langfuse, MLflow Prompt Registry, Bedrock Prompt Management) with versions; every trace records the prompt version. Changes go through review and the eval gate.</li>
+      <li><b>Configuration, not deployment</b>: model deployment name, prompt version, temperature, top-k and feature flags in config (Azure App Configuration, AWS AppConfig) so you can roll back in seconds.</li>
+      <li><b>Safe rollout</b>: shadow (run the new version on copies of traffic, compare offline), canary (5% of users), A/B with quality, cost and business metrics, then ramp. Keep the old version deployable.</li>
+      <li><b>Model upgrades</b>: pin explicit model versions; hosted models are retired on a published schedule (Azure OpenAI and Bedrock both publish retirement dates). Treat an upgrade like a dependency major version: run the full eval suite, compare cost and latency, re-tune prompts, canary.</li>
+      <li><b>Data and index changes</b>: version the embedding model and chunking config with the index; re-embedding with a new model means a new index and a cut-over (blue/green with an alias).</li>
+      <li><b>Feedback loop</b>: triage thumbs-down and escalated conversations weekly, label root causes (retrieval, prompt, model, data missing, out of scope), and add them to the eval set.</li>
+      <li><b>Incident runbook</b>: kill switch per feature, rollback of prompt / model / index, safe fallback response, and trace queries for “what did the model see and do”.</li>
+    </ul>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section id="tools">
+    <h2>7. Tools on Azure, AWS and open source</h2>
+    <div class="tablewrap"><table>
+      <tr><th>Need</th><th>Azure</th><th>AWS</th><th>Open source / vendor</th></tr>
+      <tr><td>Tracing</td><td>Foundry tracing → Application Insights (OpenTelemetry), Azure Monitor</td><td>Bedrock model invocation logging, AgentCore Observability, CloudWatch, X-Ray / ADOT</td><td>Langfuse, Arize Phoenix, MLflow Tracing, LangSmith, OpenLLMetry</td></tr>
+      <tr><td>Online / offline evaluation</td><td>Foundry evaluations and continuous evaluation</td><td>Bedrock evaluations</td><td>Ragas, DeepEval, promptfoo, MLflow GenAI eval</td></tr>
+      <tr><td>Gateway metrics and limits</td><td>API Management AI gateway (token metrics, limits, semantic cache)</td><td>API Gateway, CloudWatch metrics for Bedrock</td><td>LiteLLM proxy, Portkey</td></tr>
+      <tr><td>Prompt management</td><td>Foundry prompt assets, repo + App Configuration</td><td>Bedrock Prompt Management</td><td>Langfuse, MLflow Prompt Registry</td></tr>
+      <tr><td>Safety monitoring</td><td>Content Safety, Defender for Cloud AI threat protection</td><td>Guardrails metrics in CloudWatch</td><td>—</td></tr>
+    </table></div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section id="qa">
+    <h2>8. Interview Q&amp;A</h2>
+    <details><summary>How do you monitor an LLM application in production?</summary>End-to-end tracing with OpenTelemetry GenAI attributes (model, prompt version, tokens, latency per step), operational and cost metrics, retrieval health, guardrail events, sampled online evaluation with a calibrated judge for groundedness and relevance, and user feedback — all segmented by prompt and model version, with alerts on changes. Plus a weekly review of bad conversations that feeds the eval set.</details>
+    <details><summary>Users say answers got worse, but dashboards are green. What do you do?</summary>Green ops dashboards only mean the system returns 200 quickly. Check what changed: model version (auto-upgrade or retirement), prompt deployments, index refresh jobs and document counts, embedding model. Pull traces for the reported conversations and see whether retrieval found the right content or the model ignored it. Run the eval suite against current production config, compare with the last good run, roll back the changed component, and add sampled online evaluation so this is caught automatically next time.</details>
+    <details><summary>How do you version and deploy prompts?</summary>Keep prompts in source control or a prompt registry with versions, review changes, run the eval gate in CI, deploy by changing config (prompt version, model deployment) behind a feature flag, canary with metrics segmented by version, and record the version in every trace so issues map to a change. Rollback is a config change.</details>
+    <details><summary>How do you handle a model version upgrade or retirement?</summary>Track retirement dates, pin versions, and before the date run the full evaluation suite on the new version, compare quality per category, cost, latency and output format, adjust prompts, then canary and ramp. Keep the old deployment until the new one is proven, and avoid automatic version upgrades for critical workloads.</details>
+    <details><summary>What do you log, given privacy concerns?</summary>Always: metadata — IDs, model, prompt version, token counts, latency, scores, guardrail outcomes, tool names. Prompt and completion text only with redaction, sampling, retention limits and restricted access, in the same region and compliance boundary as the data; support deletion by user ID.</details>
+    <details><summary>What is the difference between MLOps and LLMOps?</summary>MLOps centres on training pipelines, feature stores, model registries and drift in models you train. LLMOps usually consumes hosted foundation models, so the focus moves to prompts and retrieval as versioned artifacts, evaluation of open-ended output, tracing multi-step chains and agents, token cost, safety guardrails and provider model lifecycle. Both share CI/CD, registries, monitoring and feedback loops (lesson 18 covers MLOps).</details>
+  </section>
+  </div>
+</div>
+</main>
+
+<script src="../deep.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  // ---------- traces ----------
+  const TRACES = [
+    { total: 3420, spans: [
+      ['POST /chat (APIM gateway)', 0, 3420, 'http', 'http.status_code=200 · user.tier=standard'],
+      ['input guardrail: prompt shields', 12, 58, 'http', 'attack_detected=false'],
+      ['embeddings text-embedding-3-large', 75, 45, 'llm', 'gen_ai.operation.name=embeddings · gen_ai.usage.input_tokens=18'],
+      ['vector search (AI Search, hybrid)', 122, 138, 'http', 'rag.top_k=50 · rag.top_score=0.86'],
+      ['rerank (semantic ranker)', 262, 160, 'http', 'rag.kept=6'],
+      ['chat gpt-4.1 (prompt support-v14)', 430, 2950, 'llm', 'gen_ai.usage.input_tokens=4210 · cached=2048 · output_tokens=312 · ttft_ms=610 · finish_reason=stop'],
+      ['output guardrail: content safety', 3382, 34, 'http', 'blocked=false']],
+      note: 'Healthy: the LLM call is 86% of the time and most of that is generating 312 tokens. To feel faster, stream the answer (users see text after ~1 s) rather than shaving the 140 ms of search. Half the input tokens were served from the prompt cache.' },
+    { total: 12100, spans: [
+      ['POST /agent (APIM gateway)', 0, 12100, 'http', 'http.status_code=200'],
+      ['invoke_agent refund-agent', 20, 12060, 'llm', 'gen_ai.operation.name=invoke_agent · steps=3'],
+      ['chat gpt-4.1 (plan)', 40, 1700, 'llm', 'input_tokens=3120 · output_tokens=96 · finish_reason=tool_calls'],
+      ['execute_tool search_orders', 1750, 280, 'tool', 'gen_ai.tool.name=search_orders · rows=2'],
+      ['chat gpt-4.1', 2040, 1650, 'llm', 'input_tokens=3480 · output_tokens=88 · finish_reason=tool_calls'],
+      ['execute_tool get_invoice (attempt 1)', 3700, 2000, 'err', 'http.status_code=504 · timeout'],
+      ['execute_tool get_invoice (attempt 2)', 5900, 2000, 'err', 'http.status_code=504 · timeout'],
+      ['execute_tool get_invoice (attempt 3)', 8100, 1300, 'tool', 'http.status_code=200 · billing-api.latency_ms=1290'],
+      ['chat gpt-4.1 (final answer)', 9420, 2660, 'llm', 'input_tokens=4050 · output_tokens=240 · finish_reason=stop']],
+      note: 'The model is not the bottleneck: 5.6 s of the 12.1 s is the billing API timing out twice before succeeding. Fix the downstream dependency or its timeout (2 s × 3 attempts), show progress (“checking your invoice…”), and alert on tool latency — an LLM-only dashboard would never show this.' },
+    { total: 2980, spans: [
+      ['POST /chat (APIM gateway)', 0, 2980, 'http', 'http.status_code=200 · feedback=thumbs_down · comment="that’s the old policy"'],
+      ['input guardrail: prompt shields', 10, 55, 'http', 'attack_detected=false'],
+      ['embeddings text-embedding-3-large', 70, 40, 'llm', 'input_tokens=21'],
+      ['vector search (AI Search, hybrid)', 112, 130, 'http', 'rag.top_k=50 · rag.top_score=0.44 · index.last_refresh=19 days ago'],
+      ['rerank (semantic ranker)', 244, 150, 'http', 'rag.kept=6 · rerank.top_score=0.31'],
+      ['chat gpt-4.1 (prompt support-v14)', 400, 2540, 'llm', 'input_tokens=3980 · output_tokens=260 · finish_reason=stop'],
+      ['online eval: groundedness (sampled)', 2950, 25, 'llm', 'groundedness=2/5 · reason="claims 14-day window; context has no return policy"']],
+      note: 'Fast and HTTP 200 — but wrong. Retrieval scores are low (0.44 / rerank 0.31) and the index was last refreshed 19 days ago: the new return policy was never ingested, and the model answered from its own knowledge. Fixes: alert on index freshness and ingestion failures, and instruct the model to say it doesn’t know when retrieval scores are low.' }
+  ];
+  function drawTrace() {
+    const t = TRACES[+$('t-sel').value || 0];
+    $('t-view').innerHTML = '<div class="tr" style="color:var(--muted)"><span>span</span><span>0 ms → ' + t.total.toLocaleString('en-US') + ' ms</span></div>' + t.spans.map(s => {
+      const l = 100 * s[1] / t.total, w = 100 * s[2] / t.total;
+      return '<div class="tr"><span class="nm" title="' + s[0] + '">' + s[0] + '</span><div class="lane"><div class="' + s[3] + '" style="left:' + l.toFixed(2) + '%;width:' + w.toFixed(2) + '%"></div><span style="' + (l + w > 70 && w > 20 ? 'right:' + (100 - l - w + 0.8).toFixed(1) + '%;color:#fff' : l + w > 70 ? 'right:' + (100 - l + 1).toFixed(1) + '%' : 'left:' + (l + w + 1).toFixed(1) + '%') + '">' + s[2].toLocaleString('en-US') + ' ms</span></div><div class="at">' + s[4] + '</div></div>';
+    }).join('');
+    $('t-note').innerHTML = t.note;
+    return t;
+  }
+  $('t-sel').onchange = drawTrace;
+  drawTrace();
+
+  // ---------- monitoring coverage ----------
+  const SIGNALS = [
+    { id: 'ops', n: 'Latency, errors, 429s', d: 'Standard APM dashboards', cost: 0, ops: true },
+    { id: 'tok', n: 'Tokens and cost per request', d: 'From gen_ai.usage attributes', cost: 0 },
+    { id: 'guard', n: 'Guardrail block rate', d: 'Content Safety / Guardrails events', cost: 0 },
+    { id: 'ret', n: 'Retrieval health', d: 'Top scores, no-hit rate, index freshness', cost: 0 },
+    { id: 'eval', n: 'Sampled online evaluation', d: 'LLM judge on 2% of traffic', cost: 900 },
+    { id: 'fb', n: 'User feedback', d: 'Thumbs-down rate and comments', cost: 0 }
+  ];
+  const INCIDENTS = [
+    { n: 'Prompt edit makes answers twice as long', det: { tok: 1, ops: 3 }, late: 21, late_by: 'finance at month end', impact: 'cost +$1,900 per day' },
+    { n: 'Model version auto-upgraded; groundedness drops 9 points', det: { eval: 1, fb: 6 }, late: 14, late_by: 'enterprise customer complaint', impact: 'about 1 in 10 answers less accurate' },
+    { n: 'Index refresh job failing silently; answers go stale', det: { ret: 1, eval: 3, fb: 6 }, late: 10, late_by: 'support escalations', impact: 'policy answers out of date' },
+    { n: 'Regional quota exhausted at peak; 429s and timeouts', det: { ops: 0.02 }, late: 0.5, late_by: 'users on social media', impact: '8% of requests fail at peak' },
+    { n: 'Prompt-injection campaign through uploaded files', det: { guard: 0.2, eval: 2 }, late: 30, late_by: 'security review (or never)', impact: 'attempted data exfiltration' }
+  ];
+  const SENS = { low: [1.7, 0.5], med: [1, 1.5], high: [0.6, 4] };
+  function monitor(on, sens) {
+    const [mul, noise] = SENS[sens] || SENS.med;
+    const nOn = SIGNALS.filter(s => on[s.id]).length;
+    const rows = INCIDENTS.map(i => {
+      const hits = Object.entries(i.det).filter(([k]) => on[k]).map(([k, d]) => [k, d * mul]).sort((a, b) => a[1] - b[1]);
+      return hits.length ? { ...i, by: hits[0][0], days: hits[0][1], detected: true } : { ...i, by: null, days: i.late, detected: false };
+    });
+    const mttd = rows.reduce((s, r) => s + r.days, 0) / rows.length;
+    return { rows, detected: rows.filter(r => r.detected).length, mttd, alerts: +(noise * nOn / 2).toFixed(1), cost: SIGNALS.filter(s => on[s.id]).reduce((s, x) => s + x.cost, 0) };
+  }
+  $('m-sigs').innerHTML = SIGNALS.map(s => '<label id="ml-' + s.id + '"><input type="checkbox" id="ms-' + s.id + '"' + (s.ops ? ' checked' : '') + '><span><b>' + s.n + '</b><small>' + s.d + (s.cost ? ' · ~$' + s.cost + '/month in judge tokens' : '') + '</small></span></label>').join('');
+  const fmtD = d => d < 1 ? Math.max(1, Math.round(d * 24 * 60)) >= 60 ? Math.round(d * 24) + ' hours' : Math.max(1, Math.round(d * 24 * 60)) + ' minutes' : d.toFixed(d < 10 ? 1 : 0) + ' days';
+  function drawMon() {
+    const on = {}; SIGNALS.forEach(s => { const c = $('ms-' + s.id); on[s.id] = !!(c && c.checked); const l = $('ml-' + s.id); if (l) l.className = on[s.id] ? 'on' : ''; });
+    const sens = $('m-sens').value || 'med', r = monitor(on, sens), nm = id => SIGNALS.find(s => s.id === id).n;
+    $('m-kpis').innerHTML = '<div class="kpi"><small>Incidents detected by monitoring</small><b>' + r.detected + ' / 5</b></div><div class="kpi"><small>Mean time to detect</small><b>' + fmtD(r.mttd) + '</b></div><div class="kpi"><small>False alerts per week</small><b>' + r.alerts + '</b><i>alert fatigue above ~5</i></div><div class="kpi"><small>Extra monitoring cost</small><b>$' + r.cost + '/mo</b></div>';
+    $('m-inc').innerHTML = r.rows.map(i => '<div class="inc ' + (!i.detected ? 'miss' : i.days <= 1.5 ? 'fast' : 'slow') + '"><div>' + i.n + '<small>Impact: ' + i.impact + (i.detected ? ' · caught by ' + nm(i.by) : ' · not monitored — found by ' + i.late_by) + '</small></div><div class="st">' + (i.detected ? '✓ ' : '✗ ') + fmtD(i.days) + '</div></div>').join('');
+    const opsOnly = on.ops && SIGNALS.filter(s => on[s.id]).length === 1;
+    $('m-note').innerHTML = opsOnly ? 'Classic APM catches the outage in minutes and nothing else. Four of five incidents return fast HTTP 200 responses — the system is up and wrong, expensive or under attack. That is the core difference between monitoring a web API and an LLM application.' :
+      r.detected === 5 && r.mttd < 1.5 ? 'Every incident caught within about a day. The online evaluation costs ~$900 a month in judge tokens — small next to two weeks of degraded answers. ' + (r.alerts > 5 ? 'But ' + r.alerts + ' false alerts a week will train the team to ignore pages; lower the sensitivity or route quality alerts to a daily review rather than paging.' : 'Alert noise is manageable.') :
+      'User feedback alone is slow (days) and sparse — most unhappy users just leave. Quality and retrieval signals catch silent regressions; cost signals catch prompt changes before the invoice does.';
+    return r;
+  }
+  SIGNALS.forEach(s => $('ms-' + s.id).onchange = drawMon); $('m-sens').onchange = drawMon;
+  const setM = ids => { SIGNALS.forEach(s => $('ms-' + s.id).checked = ids.includes(s.id)); drawMon(); };
+  $('m-ops').onclick = () => setM(['ops']);
+  $('m-full').onclick = () => setM(SIGNALS.map(s => s.id));
+  drawMon();
+
+  window.__opsSim = { monitor, TRACES, INCIDENTS, SIGNALS };
+})();
+</script>
+</body>
+</html>
